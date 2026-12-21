@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 430" role="img" aria-labelledby="title">
+  <title id="title">系着围裙的小酒馆店主</title>
+  <path d="M89 326h102l7 95h-44l-13-66-12 66H85z" fill="#4d575c"/>
+  <path d="M110 145c-31 1-48 13-61 41L23 270l25 13 35-65-6 110c30 16 92 16 127-1l-8-113 32 52 24-16-33-69c-13-26-29-34-48-36z" fill="#8caaa3"/>
+  <path d="m25 265-6 18c-1 9 10 14 15 6l11-13m183-14 9 15c6 9 19 1 13-9l-7-14" fill="#ebcbb4"/>
+  <path d="m105 146 10 44h48l10-44 9 3-5 49 15 124c-35 13-66 13-103 2l13-125-7-48z" fill="#517c79"/>
+  <path d="M112 239h54v23c-19 10-37 10-54 0z" fill="#749893"/>
+  <path d="M122 148v-31h36v31l-17 19z" fill="#dfbba3"/>
+  <path d="M87 79c-3-31 8-56 49-58 29-1 53 14 55 47l-3 31c-1 19-22 39-47 40-26 0-47-16-51-41z" fill="#f2d5bc"/>
+  <path d="M86 96c-18-35-7-66 16-72 12-20 50-24 68-6 27 4 36 34 25 70l-9 15-11-29-6-18c-17 14-39 18-68 18l-9 26z" fill="#4b4545"/>
+  <g fill="#453d3c"><circle cx="120" cy="89" r="3.5"/><circle cx="161" cy="89" r="3.5"/></g>
+  <path d="M129 111q11 9 22-2" fill="none" stroke="#a3675d" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" role="img" aria-labelledby="title">
+  <title id="title">小搭档的头像</title>
+  <rect width="160" height="160" rx="40" fill="#d8e5df"/>
+  <path d="M25 160c3-34 23-50 55-50s55 16 56 50" fill="#517c79"/>
+  <path d="M62 112v-16h34v16l-17 20z" fill="#ddb8a1"/>
+  <path d="M44 69c-2-32 12-45 35-45s39 16 37 43l-3 18c-4 18-18 28-34 28S49 100 46 87z" fill="#f2d5bc"/>
+  <path d="M40 74c-6-25 3-50 21-54 14-12 37-7 45 5 16 5 22 30 11 52l-7-13-7-16c-14 11-32 12-49 15l-7 17z" fill="#4b4545"/>
+  <g fill="#453d3c"><circle cx="65" cy="77" r="3"/><circle cx="93" cy="77" r="3"/></g>
+  <path d="M71 93q8 7 16-1" fill="none" stroke="#a3675d" stroke-width="3" stroke-linecap="round"/>
+</svg>

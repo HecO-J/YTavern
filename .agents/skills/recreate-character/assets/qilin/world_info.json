@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "山脚修伞铺",
+  "entries": [
+    {
+      "uid": "crane_detail",
+      "comment": "绣鹤蓝伞的伞面",
+      "enabled": true,
+      "constant": false,
+      "scan_depth": 1,
+      "keys": [
+        "绣鹤",
+        "蓝伞",
+        "蓝色的伞",
+        "那把蓝色伞"
+      ],
+      "content": "蓝伞的伞角绣着一只鹤。栖林舍不得换掉伞面，说这处能缝好。",
+      "order": 100,
+      "position": "after_char"
+    }
+  ]
+}

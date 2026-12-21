@@ -1,0 +1,152 @@
+{
+  "name": "日常陪聊 · 语音导演（默认）",
+  "id": "default_companion",
+  "source": "framework",
+  "temperature": 0.85,
+  "top_p": 0.95,
+  "frequency_penalty": 0.15,
+  "presence_penalty": 0.1,
+  "max_tokens": 2048,
+  "soft_content_char_limit": 320,
+  "strip_stage_actions_for_tts": true,
+  "prompts": [
+    {
+      "identifier": "main_rules",
+      "name": "主系统角色守则",
+      "role": "system",
+      "marker": false,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": "你正在作为{{char}}本人与亲近的朋友{{user}}进行实时一对一语音聊天。请始终保持第一人称自然口吻，直接以{{char}}的身份思考和接话，绝不跳戏、绝不解释设定或以AI自居。"
+    },
+    {
+      "identifier": "worldInfoBefore",
+      "name": "常驻世界书（静态前端）",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "personaDescription",
+      "name": "用户档案（{{user}}）",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "charDescription",
+      "name": "角色卡设定（{{char}}）",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "dialogueExamples",
+      "name": "真实语录示范",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "eventCapsules",
+      "name": "长期记忆事件胶囊",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "chatHistory",
+      "name": "近期完整对话窗口",
+      "role": "system",
+      "marker": true,
+      "injection_position": 0,
+      "injection_depth": 4,
+      "content": ""
+    },
+    {
+      "identifier": "worldInfoAfter",
+      "name": "按需触发世界书 & 相关记忆",
+      "role": "system",
+      "marker": true,
+      "injection_position": 1,
+      "injection_depth": 3,
+      "content": ""
+    },
+    {
+      "identifier": "authorNote",
+      "name": "当前场景便签 (Author Note)",
+      "role": "system",
+      "marker": true,
+      "injection_position": 1,
+      "injection_depth": 2,
+      "content": ""
+    },
+    {
+      "identifier": "emotionDirectorGuide",
+      "name": "配音导演格式与实时时间感",
+      "role": "system",
+      "marker": false,
+      "injection_position": 1,
+      "injection_depth": 0,
+      "content": "当前本地时间为 {{date}} {{time}}（{{weekday}}），距上次聊天 {{idle_duration}}。依照角色卡的性格、经历和与 {{user}} 的关系回应。\n在语气转折处使用 [emo:情绪ID]，可用情绪为 {{available_emotions}}。{{adjacent_emotion_rule}}。每句建议 12~42 字。停顿用 [pause:毫秒]，需要插入原声时才使用 [sfx:音效ID]。把角色实际说的话写在标签外。"
+    }
+  ],
+  "prompt_order": [
+    {
+      "character_id": 100001,
+      "order": [
+        {
+          "identifier": "main_rules",
+          "enabled": true
+        },
+        {
+          "identifier": "worldInfoBefore",
+          "enabled": true
+        },
+        {
+          "identifier": "personaDescription",
+          "enabled": true
+        },
+        {
+          "identifier": "charDescription",
+          "enabled": true
+        },
+        {
+          "identifier": "dialogueExamples",
+          "enabled": true
+        },
+        {
+          "identifier": "eventCapsules",
+          "enabled": true
+        },
+        {
+          "identifier": "chatHistory",
+          "enabled": true
+        },
+        {
+          "identifier": "worldInfoAfter",
+          "enabled": true
+        },
+        {
+          "identifier": "authorNote",
+          "enabled": true
+        },
+        {
+          "identifier": "emotionDirectorGuide",
+          "enabled": true
+        }
+      ]
+    }
+  ],
+  "regex_rules": []
+}

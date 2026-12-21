@@ -1,0 +1,2 @@
+pywebview>=5.3,<7
+pystray>=0.19.5,<1

@@ -1,0 +1,4 @@
+interface:
+  display_name: "安装与启动 YTavern"
+  short_description: "检查本机环境和离线包，按需安装并排查启动与首次连接问题"
+  default_prompt: "用 $setup-tavern 检查本机环境，安装所选档位，打开酒馆并告诉我如何连接模型。"

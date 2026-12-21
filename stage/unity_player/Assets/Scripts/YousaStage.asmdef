@@ -1,0 +1,21 @@
+{
+    "name": "YousaStage",
+    "rootNamespace": "YousaStage",
+    "references": [
+        "UniGLTF",
+        "UniGLTF.Utils",
+        "VRM",
+        "VRM10",
+        "SpringBoneJobs",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

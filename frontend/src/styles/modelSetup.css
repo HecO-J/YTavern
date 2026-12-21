@@ -1,0 +1,59 @@
+.top-banner-warn.model-setup-prompt {
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+  border-inline-start: 3px solid var(--accent-primary);
+  box-shadow: var(--surface-rim), var(--shadow-bubble);
+  font-size: .875rem;
+  flex-wrap: wrap;
+  gap: .35rem .75rem;
+}
+.model-setup-prompt > span { flex: 1 1 14rem; }
+.model-setup-prompt > span > span { color: var(--text-muted); }
+.model-setup-prompt > div { display: flex; gap: .45rem; margin-inline-start: auto; }
+.model-setup-prompt button { min-height: 32px; padding: 4px 10px; }
+.model-setup-prompt button:not(.primary-btn) { background: transparent; border-color: transparent; }
+
+.model-setup-guide, .model-test-result {
+  border-inline-start: 2px solid var(--accent-primary);
+  background: var(--accent-soft);
+  border-radius: var(--radius-control);
+  padding: .5rem .8rem;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+.model-setup-guide summary { cursor: pointer; font-weight: 600; }
+.model-setup-guide p { margin: .25rem 0 0; }
+.model-test-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .8rem;
+}
+.model-test-result > span { flex: 1 1 12rem; }
+.model-test-result[role="alert"] { border-inline-start-color: var(--text-danger); }
+
+/* Put setup between the conversation and composer, clear of the portrait's face. */
+@media (max-width: 650px) and (orientation: portrait) {
+  html:not([data-desktop-mode="mini"]) .capsule-toolbar:not(:has(.capsule-live-dot, .capsule-stop-btn)) .corner-model-tag[data-missing-key] {
+    display: inline-flex;
+    padding-inline: 2px;
+    gap: 0;
+  }
+  .app-shell[data-portrait="true"] .chat-stage-full:has(> .model-setup-prompt) {
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+  .app-shell[data-portrait="true"] .chat-stage-full:has(> .model-setup-prompt):has(> .singing-bar[data-anchor="composer"]) {
+    grid-template-rows: minmax(0, 1fr) auto auto auto;
+  }
+  .app-shell[data-portrait="true"] .chat-stage-full > .model-setup-prompt {
+    grid-row: 2;
+    margin-block: 0 4px;
+  }
+}
+
+@media (max-width: 480px) {
+  .top-banner-warn.model-setup-prompt { width: calc(100% - 24px); padding: 6px 9px; }
+  .model-setup-prompt > span { flex-basis: 8rem; }
+  .model-setup-prompt > span > span { display: none; }
+  .model-setup-prompt button { min-height: 36px; }
+}

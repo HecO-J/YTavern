@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src 'self' file:; form-action 'none'">
+<title>YTavern · 音色盲听</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:32px 4% 72px;max-width:900px;color:#203b38;background:#f5f3ec;font:16px/1.65 system-ui,sans-serif}
+header,section{margin:0 0 24px}small{color:#246855;letter-spacing:.08em}h1,h2,p{margin:0 0 12px}h1{font-size:30px}h2{font-size:20px}
+section{background:white;border:1px solid #d6ded6;border-radius:18px;padding:clamp(16px,4vw,28px)}
+article{display:flex;align-items:center;flex-wrap:wrap;gap:14px;padding:16px 0;border-top:1px solid #dae4db}
+b{font-size:22px;color:#17624e}audio{width:calc(100% - 40px);height:42px}label{display:flex;align-items:center;gap:6px;cursor:pointer}
+select,input,button{font:inherit;accent-color:#21604d}select,input[type=text]{border:1px solid #91a89e;background:#fff;color:inherit;border-radius:8px;padding:6px;max-width:100%}
+input[type=text]{width:100%}input[type=checkbox]{width:19px;height:19px}button{border:0;border-radius:32px;background:#175744;color:white;padding:12px 26px;cursor:pointer}
+section>label{font-weight:600;background:#edf4ef;border-radius:10px;padding:12px;justify-content:space-between}
+output{display:block;margin-top:12px}p{overflow-wrap:anywhere}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #bb632a}
+</style>
+<header>
+<small>YTavern　/　听感记录</small><h1>哪一版更像这个角色？</h1>
+<p>先听熟悉的目标声音，再在安静环境里用相同音量听完各版。每题都重新打乱顺序。可以平手。</p>
+<p>音色看像不像本人，自然度看停顿和连贯性，表达看语气是否合适。1 分很差，3 分可用，5 分贴近目标。漏字、错读、复读、爆音或断尾请勾选异常。</p>
+<small>本页离线运行。刷新或关闭会清空未保存的评分。</small>
+</header>
+<form>
+@@CASES@@
+<button>保存本地评分</button>
+<output aria-live="polite"></output>
+</form>
+<script>
+const form = document.querySelector('form')
+const cases = [...form.querySelectorAll('section')]
+const submission = crypto.randomUUID()
+function choose(root, title, field, options) {
+  const label = document.createElement('label')
+  label.textContent = title
+  const select = document.createElement('select')
+  select.required = true
+  select.name = field
+  select.add(new Option('请选择',''))
+  for (const [value, name] of options) select.add(new Option(name,value))
+  label.append(select)
+  root.append(label)
+}
+for (const group of cases) {
+  const list = []
+  for (const item of group.querySelectorAll('article')) {
+    const code = item.dataset.code
+    list.push([code, code])
+    for (const [id, title] of [['identity','音色'],['natural','自然度'],['delivery','表达']]) {
+      choose(item, title, id, [1,2,3,4,5].map(n => [n,n]))
+    }
+    item.insertAdjacentHTML('beforeend','<label><input type="checkbox">有异常</label><input type="text" aria-label="异常时间或听感" placeholder="可选，记下时间和听到的差别">')
+  }
+  choose(group, '这题更喜欢', 'choice', [...list,['tie','平手']])
+}
+form.addEventListener('submit', event => {
+  event.preventDefault()
+  const data = {round:'@@ROUND@@', submission, cases:{}}
+  for (const group of cases) {
+    const ratings = {}
+    for (const item of group.querySelectorAll('article')) {
+      const scores = Object.fromEntries([...item.querySelectorAll('select')].map(el => [el.name, Number(el.value)]))
+      ratings[item.dataset.code] = {...scores, fault:item.querySelector('[type=checkbox]').checked, note:item.querySelector('[type=text]').value}
+    }
+    data.cases[group.id] = {choice:group.querySelector('[name=choice]').value, ratings}
+  }
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], {type:'application/json'}))
+  a.download = 'ratings-' + submission + '.json'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000)
+  document.querySelector('output').textContent = '已请求保存。请确认下载目录中有评分文件。'
+})
+</script>
+</html>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "导入 YTavern 3D 衣装"
+  short_description: "将 VRM 或 PMX 导入角色衣橱，在 Unity 舞台检查动作与外观"
+  default_prompt: "用 $import-3d-outfit 为指定角色导入新衣装，检查缩略图与舞台效果，保留原衣装。"

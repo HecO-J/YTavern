@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tavern_bg">#F8F7F4</color>
+    <color name="tavern_surface">#FDFCFA</color>
+    <color name="tavern_surface_alt">#EFF3F5</color>
+    <color name="tavern_text_primary">#262E38</color>
+    <color name="tavern_text_secondary">#5A6570</color>
+    <color name="tavern_accent">#B8863B</color>
+    <color name="tavern_accent_text">#FAF8F4</color>
+    <color name="tavern_teal">#3B768B</color>
+    <color name="tavern_border">#DFDBD1</color>
+    <color name="tavern_banner_bg">#FFF4E2</color>
+    <color name="tavern_banner_text">#6E4E1B</color>
+    <color name="tavern_danger">#B63E3E</color>
+</resources>

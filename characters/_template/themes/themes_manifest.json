@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "shared": {
+    "avatar_url": "/assets/pack/themes/shared/avatar.svg",
+    "cutout_url": "/assets/pack/themes/shared/cutout.svg",
+    "portrait_default": "/assets/pack/themes/shared/cutout.svg"
+  },
+  "packs": [
+    {
+      "id": "light",
+      "name": "浅色",
+      "themeMode": "light",
+      "wallpaper_url": "",
+      "alt_wallpapers": [],
+      "portrait_url": "/assets/pack/themes/shared/cutout.svg",
+      "focalPoint": "50% 50%"
+    },
+    {
+      "id": "dark",
+      "name": "深色",
+      "themeMode": "dark",
+      "wallpaper_url": "",
+      "alt_wallpapers": [],
+      "portrait_url": "/assets/pack/themes/shared/cutout.svg",
+      "focalPoint": "50% 50%"
+    }
+  ]
+}

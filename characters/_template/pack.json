@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "_template",
+  "display_name": "模板角色",
+  "app_title": "YTavern",
+  "subtitle": "",
+  "character_nickname": "小搭档",
+  "default_user_name": "旅人",
+  "default_session_title": "日常闲聊",
+  "card_file": "card.json",
+  "world_info_file": "world_info.json",
+  "default_preset_id": "default_companion",
+  "presets_dir": "presets",
+  "default_emotion": "default_warm",
+  "audition_sample_text": "你好呀，今天过得怎么样？我们来聊聊吧。",
+  "hotword_rules": [],
+  "cover_image": "themes/shared/avatar.svg",
+  "cutout_image": "themes/shared/cutout.svg",
+  "themes_manifest": "themes/themes_manifest.json",
+  "emotions_file": "emotions/emotion_presets.json",
+  "soundboard_dir": "soundboard",
+  "stage_outfits_dir": "stage/outfits",
+  "default_stage_outfit_id": "",
+  "cosyvoice3_lora_dir": "voice_lora",
+  "gsv_gpt_weight": "",
+  "gsv_sovits_weight": "",
+  "corner_mascot_enabled": false,
+  "quick_replies": [
+    {
+      "id": "qr_hello",
+      "label": "打个招呼",
+      "text": "今天心情怎么样呀？",
+      "category": "日常",
+      "enabled": true,
+      "send_mode": "send"
+    }
+  ],
+  "is_default_pack": false,
+  "legacy_data_fallback": false,
+  "legacy_default_user_name": ""
+}

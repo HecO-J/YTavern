@@ -1,0 +1,4 @@
+interface:
+  display_name: "用 YTavern 还原角色"
+  short_description: "从可用素材制作角色档案和记忆，按需训练声音与接入舞台"
+  default_prompt: "用 $recreate-character 根据我提供的素材，在 YTavern 里制作并验收独立角色。"

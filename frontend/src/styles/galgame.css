@@ -1,0 +1,775 @@
+/* Galgame / Visual Novel Theater Mode (剧场字幕 · 1:1 V5 Sculpted Nameplate & Stage Craft)
+ * Strictly preserves 3D touch pass-through (warudoPointer.ts):
+ * - .galgame-stage & .galgame-stage-aura & .galgame-top-ridge have pointer-events: none
+ * - only .galgame-nameplate, .galgame-ridge-tools, and .galgame-panel accept pointer events at z-index: 10
+ * - history / thought / lightbox use native <dialog> (intercepted by warudoPointer OVERLAY) */
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .app-shell[data-stage-mode="3d"] {
+  --layout-bar-space: 0px;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .app-shell[data-stage-mode="3d"] .chat-stage-full {
+  padding-top: 0;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .portrait-stage-layout-bar {
+  display: none;
+}
+
+/* Center Unity 3D proportionally (never object-fit: cover), and center 2D / Live2D cleanly */
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .unity-stage-canvas,
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .warudo-stage-canvas {
+  left: 50%;
+  right: auto;
+  bottom: 0;
+  top: auto;
+  width: auto;
+  height: min(var(--cutout-scale, 78vh), 84dvh);
+  transform: translateX(-50%);
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .portrait-stage-img {
+  left: 50%;
+  right: auto;
+  bottom: 0;
+  top: auto;
+  translate: -50% 0;
+  height: min(var(--cutout-scale, 78vh), 82dvh);
+  mask-image: none;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .live2d-stage-frame {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+}
+
+/* Fuse singleton ComposerBar seamlessly into the bottom of the VN box (V5 single-box silhouette) */
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .app-shell :is(.composer-inner, .top-banner-warn) {
+  max-width: min(var(--chat-max-width, 780px), 780px);
+  width: 100%;
+  margin-inline: auto;
+  translate: 0 0;
+  gap: 6px;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-dock-floating {
+  padding-top: 0;
+  padding-bottom: max(14px, calc(8px + env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-inner > .composer-capsule {
+  order: 1;
+  flex-direction: row;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 14px 9px;
+  border-radius: 0 0 clamp(8px, calc(var(--bubble-radius, 18px) * var(--theme-radius-scale, 1)), 22px) clamp(8px, calc(var(--bubble-radius, 18px) * var(--theme-radius-scale, 1)), 22px);
+  border-top: 1px solid var(--border-hairline);
+  background: color-mix(in oklab, var(--surface-ai-solid) calc(var(--bubble-opacity, 0.90) * 100%), transparent);
+  backdrop-filter: blur(22px) saturate(1.32);
+  -webkit-backdrop-filter: blur(22px) saturate(1.32);
+  box-shadow: var(--shadow-popover);
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-inner > .composer-context {
+  order: 2;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .composer-resize-handle {
+  display: none;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .attachment-preview-strip {
+  order: -1;
+  flex-basis: 100%;
+  padding-right: 0;
+  padding-bottom: 2px;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .growable-textarea {
+  order: 2;
+  flex: 1 1 200px;
+  min-width: 0;
+  width: auto;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .composer-textarea {
+  min-height: 32px;
+  min-block-size: 1.5lh;
+  max-block-size: 3.5lh;
+  padding: 5px 6px;
+  font-size: 14px;
+  line-height: 1.42;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .capsule-toolbar {
+  display: contents;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .capsule-left-tools {
+  order: 1;
+  flex: none;
+  gap: 5px;
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-capsule .capsule-right-tools {
+  order: 3;
+  flex: none;
+  gap: 6px;
+}
+
+html[data-layout="galgame"][data-ui-style="starlight"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-inner > .composer-capsule {
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border-color: color-mix(in oklab, var(--accent-primary) 30%, var(--border-strong));
+  border-top-color: var(--border-hairline);
+}
+
+html[data-layout="galgame"][data-ui-style="porcelain"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-inner > .composer-capsule {
+  border-color: var(--porcelain-gold-border);
+  border-top-color: var(--border-hairline);
+}
+
+html[data-layout="galgame"][data-ui-style="ephemera"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-inner > .composer-capsule {
+  border-radius: 0 0 4px 4px;
+  border-color: var(--ephemera-brass-line);
+  border-top: 1px dashed var(--ephemera-brass-soft);
+  box-shadow:
+    inset 3px 0 0 color-mix(in oklab, var(--surface-ai-solid) 58%, transparent),
+    inset -3px 0 0 color-mix(in oklab, var(--surface-ai-solid) 58%, transparent),
+    inset 0 -3px 0 color-mix(in oklab, var(--surface-ai-solid) 58%, transparent),
+    inset 4px 0 0 var(--ephemera-brass-soft),
+    inset -4px 0 0 var(--ephemera-brass-soft),
+    inset 0 -4px 0 var(--ephemera-brass-soft),
+    var(--shadow-popover);
+}
+
+html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .quick-replies-strip {
+  justify-content: center;
+}
+
+/* Soft protagonist stage spotlight behind character (zero touch blocking, disabled on OBS) */
+.galgame-stage-aura {
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 44% 56% at 50% 42%,
+      color-mix(in srgb, var(--accent-primary) 16%, transparent) 0%,
+      color-mix(in srgb, var(--accent-soft) 10%, transparent) 46%,
+      transparent 76%
+    ),
+    linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg-canvas) 44%, transparent) 0%,
+      transparent 34%
+    );
+}
+
+:root[data-ui-style="starlight"] .galgame-stage-aura {
+  background:
+    radial-gradient(
+      ellipse 46% 58% at 50% 40%,
+      color-mix(in srgb, var(--accent-primary) 22%, transparent) 0%,
+      color-mix(in srgb, var(--starlight-accent-2) 11%, transparent) 46%,
+      transparent 74%
+    ),
+    linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg-canvas) 50%, transparent) 0%,
+      transparent 36%
+    );
+}
+
+html.character-only .galgame-stage-aura {
+  display: none;
+}
+
+/* Main theater stage container — transparent & non-blocking above the dialogue box */
+.galgame-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  min-height: 0;
+  min-width: 0;
+  padding: 8px max(20px, env(safe-area-inset-right, 0px)) 0 max(20px, env(safe-area-inset-left, 0px));
+  pointer-events: none;
+}
+
+@keyframes galgameBoxEnter {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.galgame-dialogue-box {
+  position: relative;
+  z-index: 10;
+  pointer-events: none;
+  width: 100%;
+  max-width: min(var(--chat-max-width, 780px), 780px);
+  display: flex;
+  flex-direction: column;
+  animation: surfaceFadeIn 180ms var(--ease-calm) both;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .galgame-dialogue-box {
+    animation: galgameBoxEnter 380ms var(--ease-spring-snappy) both;
+  }
+}
+
+/* V5 Top Ridge: Sculpted Name Plaque on Left + Floating Ridge Controls on Right */
+.galgame-top-ridge {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 18px;
+  margin-bottom: -1px;
+  pointer-events: none;
+}
+
+.galgame-nameplate {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 18px 7px 14px;
+  border-radius: 14px 14px 0 0;
+  background: linear-gradient(
+    135deg,
+    var(--surface-ai-solid) 0%,
+    color-mix(in srgb, var(--surface-ai-solid) 82%, var(--accent-soft) 18%) 100%
+  );
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 34%, var(--border-strong));
+  border-bottom: none;
+  box-shadow: var(--surface-rim), 0 -4px 14px -6px rgba(15, 22, 36, 0.14);
+  min-width: 0;
+}
+
+.galgame-nameplate.role-user {
+  background: linear-gradient(
+    135deg,
+    var(--surface-user) 0%,
+    color-mix(in srgb, var(--surface-user) 84%, var(--surface-ai-solid) 16%) 100%
+  );
+  border-color: var(--border-strong);
+}
+
+.galgame-nameplate-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  flex-shrink: 0;
+}
+
+.galgame-nameplate.role-user .galgame-nameplate-dot {
+  background: var(--text-muted);
+  box-shadow: none;
+}
+
+.galgame-speaker {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.galgame-speaker.role-user {
+  color: var(--surface-user-fg);
+}
+
+.galgame-status-tag {
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  white-space: nowrap;
+}
+
+.galgame-ridge-tools {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-bottom: 6px;
+}
+
+/* Main Commercial VN Dialogue Box Panel (fused seamlessly to single-row reply bar below) */
+.galgame-panel {
+  position: relative;
+  pointer-events: auto;
+  padding: 13px 20px 10px;
+  border-radius: clamp(8px, calc(var(--bubble-radius, 18px) * var(--theme-radius-scale, 1)), 22px) clamp(8px, calc(var(--bubble-radius, 18px) * var(--theme-radius-scale, 1)), 22px) 0 0;
+  background: color-mix(in oklab, var(--surface-ai-solid) calc(var(--bubble-opacity, 0.90) * 100%), transparent);
+  backdrop-filter: blur(22px) saturate(1.32);
+  -webkit-backdrop-filter: blur(22px) saturate(1.32);
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  box-shadow:
+    var(--surface-rim),
+    0 -1px 0 color-mix(in oklab, var(--accent-primary) 16%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 4-Theme Bespoke VN Framing */
+:root[data-ui-style="porcelain"] .galgame-nameplate {
+  background: linear-gradient(
+    135deg,
+    var(--surface-ai-solid) 0%,
+    color-mix(in srgb, var(--surface-ai-solid) 86%, var(--porcelain-gold-soft) 14%) 100%
+  );
+  border-color: var(--porcelain-gold-border);
+  background-image: var(--theme-paper-grain);
+}
+
+:root[data-ui-style="porcelain"] .galgame-nameplate-dot {
+  background: var(--porcelain-gold);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--porcelain-gold) 55%, transparent);
+}
+
+:root[data-ui-style="porcelain"] .galgame-panel {
+  background-image: var(--theme-paper-grain);
+  border-color: var(--porcelain-gold-border);
+}
+
+:root[data-ui-style="starlight"] .galgame-nameplate {
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--surface-capsule) 92%, transparent) 0%,
+    color-mix(in srgb, var(--accent-soft) 55%, var(--surface-capsule)) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent-primary) 40%, var(--border-strong));
+  box-shadow: inset 0 1px 0 var(--starlight-rim-top), 0 -4px 18px color-mix(in srgb, var(--accent-primary) 16%, transparent);
+}
+
+:root[data-ui-style="starlight"] .galgame-nameplate-dot {
+  background: linear-gradient(135deg, var(--accent-primary), var(--starlight-accent-2));
+  box-shadow: 0 0 10px var(--accent-primary);
+}
+
+:root[data-ui-style="starlight"] .galgame-panel {
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border-color: color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong));
+  box-shadow:
+    inset 0 1px 0 var(--starlight-rim-top),
+    inset 0 -1px 0 var(--starlight-rim-bottom),
+    var(--shadow-popover);
+}
+
+:root[data-ui-style="ephemera"] .galgame-top-ridge {
+  padding: 0 14px;
+}
+
+:root[data-ui-style="ephemera"] .galgame-nameplate {
+  border-radius: 4px 4px 0 0;
+  background: var(--bg-canvas-elevated);
+  background-image: var(--theme-paper-grain);
+  border: 1px solid var(--ephemera-brass-line);
+  border-top: 2px solid var(--seal-accent);
+  border-bottom: none;
+}
+
+:root[data-ui-style="ephemera"] .galgame-nameplate-dot {
+  border-radius: 2px;
+  background: var(--seal-accent);
+  box-shadow: none;
+}
+
+:root[data-ui-style="ephemera"] .galgame-panel {
+  border-radius: 4px 4px 0 0;
+  border: 1px solid var(--ephemera-brass-line);
+  border-bottom: none;
+  background-image: var(--theme-paper-grain);
+  box-shadow:
+    inset 3px 3px 0 color-mix(in oklab, var(--surface-ai-solid) 58%, transparent),
+    inset -3px 0 0 color-mix(in oklab, var(--surface-ai-solid) 58%, transparent),
+    inset 4px 4px 0 var(--ephemera-brass-soft),
+    inset -4px 0 0 var(--ephemera-brass-soft);
+}
+
+:root[data-ui-style="ephemera"] .galgame-panel::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 10px;
+  height: 10px;
+  border-style: solid;
+  border-color: var(--ephemera-brass);
+  border-width: 1.8px 1.8px 0 0;
+  pointer-events: none;
+  opacity: 0.92;
+}
+
+:root[data-ui-style="ephemera"] .galgame-panel::after {
+  display: none;
+}
+
+.galgame-empty {
+  text-align: center;
+  padding: 8px;
+}
+
+.galgame-empty h2 {
+  margin: 0;
+  font: 600 1.25rem/1.5 var(--font-display);
+  color: var(--text-primary);
+}
+
+.galgame-empty p {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.galgame-tool-btn,
+.galgame-icon-btn {
+  min-height: 27px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 550;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-capsule) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  box-shadow: var(--surface-rim), 0 4px 12px -6px rgba(15, 22, 36, 0.16);
+}
+
+:root[data-ui-style="ephemera"] .galgame-tool-btn,
+:root[data-ui-style="ephemera"] .galgame-icon-btn,
+:root[data-ui-style="ephemera"] .galgame-nav-pill {
+  border-radius: 3px;
+  border-color: var(--ephemera-brass-line);
+}
+
+.galgame-tool-btn:hover:not(:disabled),
+.galgame-icon-btn:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+
+.galgame-icon-btn {
+  min-width: 27px;
+  padding: 2px 7px;
+}
+
+.galgame-tool-btn .ui-icon,
+.galgame-icon-btn .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.galgame-voice .seg-pill,
+.galgame-voice .voice-capsule-toggle {
+  min-height: 27px;
+}
+
+.galgame-menu-wrap {
+  position: relative;
+}
+
+.galgame-overflow-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  min-width: 148px;
+  padding: 5px;
+  border-radius: var(--radius-menu);
+  background: var(--surface-menu);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: surfaceFadeIn 120ms var(--ease-calm) both;
+}
+
+.galgame-overflow-menu button {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  justify-content: flex-start;
+  font-size: 12.5px;
+}
+
+.galgame-overflow-menu button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+}
+
+.galgame-overflow-menu button.is-copied {
+  color: var(--text-ok);
+}
+
+.galgame-prompt-echo {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 2px;
+  opacity: 0.86;
+}
+
+.galgame-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 44px;
+  max-height: clamp(64px, min(20dvh, calc(var(--visible-height, 100dvh) - var(--top-bar-height, 60px) - 210px)), 168px);
+  padding-right: 6px;
+}
+
+.galgame-dialogue-box.is-expanded .galgame-body {
+  max-height: min(50dvh, calc(var(--visible-height, 100dvh) - var(--top-bar-height, 60px) - 196px));
+}
+
+.galgame-text {
+  font-family: var(--font-display);
+  font-size: clamp(16px, 1.35vw, 18.5px);
+  line-height: 1.76;
+  letter-spacing: 0.015em;
+  min-height: 1.8em;
+}
+
+.galgame-footer-rail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.galgame-turn-nav,
+.galgame-swipe-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.galgame-nav-pill {
+  min-height: 25px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  background: var(--surface-control);
+  border: 1px solid var(--border-hairline);
+}
+
+.galgame-nav-pill:hover:not(:disabled) {
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+
+.galgame-nav-pill:disabled {
+  opacity: 0.42;
+}
+
+.galgame-seq {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  padding: 0 3px;
+}
+
+.galgame-swipe-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 0 3px;
+}
+
+.galgame-seg-drawer {
+  margin-top: 8px;
+}
+
+.galgame-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.galgame-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Native <dialog> history log, thought viewer & lightbox must restore pointer-events */
+.galgame-stage dialog {
+  pointer-events: auto;
+}
+
+.galgame-history-dialog {
+  width: min(640px, calc(100vw - 24px));
+  max-height: min(78dvh, 660px);
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-modal);
+  background: var(--surface-menu);
+  color: var(--text-primary);
+  box-shadow: var(--surface-rim), var(--shadow-popover);
+  overflow: hidden;
+}
+
+.galgame-history-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.galgame-history-dialog::backdrop {
+  background: var(--backdrop-dim);
+}
+
+.galgame-history-list {
+  padding: 12px 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.galgame-history-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface-group);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.galgame-history-item.is-current {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-soft) 36%, var(--surface-group));
+}
+
+.galgame-history-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.galgame-history-meta strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.galgame-history-actions {
+  margin-inline-start: auto;
+  display: flex;
+  gap: 5px;
+}
+
+.galgame-history-actions button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.galgame-history-text {
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.top-tool.layout-toggle.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 35%, transparent);
+}
+
+@media (max-width: 768px) {
+  .galgame-stage {
+    padding: 4px max(10px, env(safe-area-inset-right, 0px)) 0 max(10px, env(safe-area-inset-left, 0px));
+  }
+  html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .composer-dock-floating {
+    padding-top: 0;
+  }
+  .galgame-top-ridge {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .galgame-nameplate {
+    padding: 4px 13px 5px 10px;
+  }
+  .galgame-speaker {
+    font-size: 14px;
+  }
+  .galgame-panel {
+    padding: 12px 14px 10px;
+    gap: 6px;
+  }
+  .galgame-text {
+    font-size: 15.5px;
+    line-height: 1.68;
+  }
+  .galgame-tool-btn span {
+    display: none;
+  }
+  .galgame-tool-btn,
+  .galgame-icon-btn {
+    min-height: 28px;
+  }
+  html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .portrait-stage-img,
+  html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .unity-stage-canvas,
+  html[data-layout="galgame"]:not([data-desktop-mode="mini"]):not(.character-only) .studio-cutout-layer .warudo-stage-canvas {
+    height: min(var(--cutout-scale, 64vh), 64dvh);
+    top: calc(var(--top-bar-height, 60px) + 4px);
+    bottom: auto;
+  }
+}
+
+@media (max-height: 520px) and (orientation: landscape) {
+  .galgame-panel {
+    padding: 8px 12px 8px;
+    gap: 4px;
+  }
+  .galgame-body {
+    max-height: clamp(44px, 22dvh, 100px);
+  }
+  .galgame-prompt-echo {
+    display: none;
+  }
+}

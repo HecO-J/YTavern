@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TavernRemote" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/tavern_accent</item>
+        <item name="colorOnPrimary">@color/tavern_accent_text</item>
+        <item name="colorSurface">@color/tavern_surface</item>
+        <item name="colorOnSurface">@color/tavern_text_primary</item>
+        <item name="android:colorBackground">@color/tavern_bg</item>
+        <item name="android:statusBarColor">@color/tavern_bg</item>
+        <item name="android:navigationBarColor">@color/tavern_bg</item>
+    </style>
+</resources>

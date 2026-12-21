@@ -1,0 +1,4 @@
+interface:
+  display_name: "训练与盲听 YTavern 音色"
+  short_description: "从授权录音筛选片段，训练 CosyVoice 3 双路 LoRA 并盲听对比"
+  default_prompt: "用 $cosyvoice3-lora-training 核对语料和显存，先做零样本基线，再按需要训练并盲听。"

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YTavern</string>
+    <string name="setup_subtitle">连接电脑端酒馆，出门也能随时语音、看立绘与接收消息通知</string>
+    <string name="setup_guide">请先在电脑端打开「设置 → 远程访问」，开启远程开关后点击「添加手机」，再用下方扫码按钮对准二维码。</string>
+    <string name="btn_scan_qr">扫码配对</string>
+    <string name="btn_paste_pairing">粘贴配对信息</string>
+    <string name="paste_pairing_title">粘贴配对信息</string>
+    <string name="paste_pairing_hint">粘贴电脑端生成的配对 JSON 文本…</string>
+    <string name="btn_paste_clipboard">从剪贴板粘贴</string>
+    <string name="btn_manual_connect">手动输入地址 / 配对码</string>
+    <string name="btn_retry_connect">立即重连</string>
+    <string name="btn_open_settings">连接设置</string>
+    <string name="btn_rescan_qr">重新扫码配对</string>
+    <string name="btn_manual_settings">手动地址设置</string>
+    <string name="btn_battery_whitelist">防杀后台（电池优化白名单）</string>
+    <string name="btn_disconnect_clear">断开并清除本机绑定</string>
+    <string name="btn_back">返回</string>
+    <string name="btn_cancel">取消</string>
+    <string name="btn_confirm">连接</string>
+    <string name="btn_grant_camera">授予相机权限</string>
+    <string name="scanner_title">扫描电脑端配对二维码</string>
+    <string name="scanner_hint">将取景框对准电脑「添加手机」页面的二维码</string>
+    <string name="scanner_permission_denied">需要相机权限才能离线扫描配对二维码，也可返回后手动输入地址与配对码。</string>
+    <string name="manual_address_label">电脑地址（支持 http://IP:端口 或 https://域名）</string>
+    <string name="manual_address_hint">http://电脑地址:18791 或 https://你的域名</string>
+    <string name="manual_pair_code_label">6 位配对码（可选，留空则在网页中填写）</string>
+    <string name="manual_pair_code_hint">000000</string>
+    <string name="manual_device_name_label">本机显示名称</string>
+    <string name="manual_device_name_hint">我的手机</string>
+    <string name="pairing_in_progress">正在验证配对并建立安全通道…</string>
+    <string name="offline_banner_default">暂时无法连接电脑端，正在尝试重连…</string>
+    <string name="connect_title_connecting">正在连接电脑酒馆…</string>
+    <string name="connect_title_offline">暂未连接到电脑端</string>
+    <string name="connect_title_auth_invalid">设备登录已失效</string>
+    <string name="connect_tips">排查提示：\n• 请确认电脑端酒馆已打开\n• 电脑端「设置 → 远程访问」总开关需处于开启状态\n• 局域网直连请确保手机与电脑连接同一 Wi-Fi</string>
+    <string name="btn_manual_lan">手动填地址</string>
+    <string name="notification_channel_connection_name">酒馆连接状态</string>
+    <string name="notification_channel_connection_desc">保持本地安全网关与消息通道低耗运行</string>
+    <string name="notification_channel_messages_name">角色消息推送</string>
+    <string name="notification_channel_messages_desc">后台接收角色新回复与主动问候</string>
+    <string name="notification_action_disconnect">断开</string>
+</resources>

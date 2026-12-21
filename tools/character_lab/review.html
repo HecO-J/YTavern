@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>语料核听 | YTavern</title>
+<style>
+:root{--ink:#302d2b;--muted:#68605c;--accent:#923832;--line:#d9d1c7;--card:#fffefa;--paper:#f6f3ec;--good:#20604f}
+*{box-sizing:border-box}body{max-width:920px;margin:auto;padding:clamp(16px,4vw,40px) 4% 64px;background:var(--paper);color:var(--ink);font:1rem/1.6 "HarmonyOS Sans SC","Microsoft YaHei UI",sans-serif}
+[hidden]{display:none!important}h1,p{margin:0}h1{font:600 1.9rem/1.5 "Noto Serif SC",STZhongsong,serif}header{margin-bottom:20px}
+strong{color:var(--accent);font-size:.875rem;letter-spacing:.08em}small,.tip,output{font-size:.875rem;color:var(--muted)}
+section,details{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:clamp(14px,3vw,24px)}
+summary{font-weight:600;cursor:pointer;overflow-wrap:anywhere}.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}
+input,button,select,textarea{color:var(--ink);font:inherit;max-width:100%}
+input,textarea,select,button{border-radius:7px;border:1px solid #b1a497;background:white;min-height:42px;padding:7px 11px}
+input[type=file]{width:100%;font-size:.875rem}input::file-selector-button{border:none;background:#eee9de;color:inherit;border-radius:4px;padding:6px 9px;cursor:pointer}
+button{cursor:pointer;font-weight:600;white-space:nowrap}button:hover:not(:disabled){border-color:var(--accent);color:var(--accent);background:#f8edea}
+button:disabled{cursor:default;opacity:.5}button.primary{border-color:var(--accent);background:var(--accent);color:#fff}
+:focus-visible{outline:3px solid #28608e;outline-offset:3px}label{display:block;font-weight:600;min-width:0}
+select,textarea,label>input{width:100%;margin-top:5px;font-weight:400}select{min-width:0;text-overflow:ellipsis}textarea{display:block;resize:vertical;line-height:1.6}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}.trio{display:flex;gap:6px;align-items:center;min-width:0}
+.trio button{font-family:"Cascadia Mono",Consolas,monospace;min-width:44px;padding:6px}.trio input{flex:1;min-width:0;width:0}
+output{display:block;margin-top:8px;overflow-wrap:anywhere}output.error{color:var(--accent);font-weight:600}
+#editor,.space{margin-top:16px}#stat{font-size:.875rem;color:var(--good);font-weight:600}
+#position{flex:1;width:0;margin:0}#status{font-size:.875rem;border-radius:4px;background:#f7ebe5;color:var(--accent);padding:2px 9px}
+#duration,input[type=number]{font-variant-numeric:tabular-nums}#wave{width:100%;height:100px;display:block;background:#f8f6ef;border-radius:7px;margin:12px 0}
+#kind{width:auto;margin:0;font-size:.875rem}#decisions{border-top:1px solid var(--line);padding-top:16px}#accept{flex:1}
+footer{margin-top:16px}#tip{min-height:1.6em}
+@media(max-width:650px){.pair{grid-template-columns:1fr;gap:9px}.bar{gap:8px}#wave{height:75px}#position{order:-1;flex-basis:100%}#accept{order:-1;flex-basis:100%}#decisions button{flex-grow:1}#duration{width:100%}input,button,select{min-height:44px}}
+</style>
+<header class="bar">
+  <div><strong>YTavern</strong><h1>语料核听</h1></div>
+  <small>全程离线，原录音保持不变</small>
+</header>
+<details id="files" open>
+  <summary id="title">打开片段表和录音</summary>
+  <p class="tip space">选取工坊用 <code>ingest --audio</code> 生成的 JSONL，或上次导出的核听进度。录音需与生成片段表时完全一致。</p>
+  <div class="pair">
+    <label>片段表<input id="sheet" type="file" accept=".jsonl"></label>
+    <label>原录音<input id="wav" type="file" accept=".wav"></label>
+  </div>
+  <div class="bar"><button id="open" class="primary">校验并打开</button><small>单声道 WAV，最大 96 MiB</small></div>
+  <output id="message" role="status"></output>
+</details>
+<main hidden id="main">
+  <section id="editor">
+    <div class="bar">
+      <span id="stat" role="status"></span>
+      <button id="find">下一条待核听</button>
+    </div>
+    <div class="bar space">
+      <button id="prev">上一条</button>
+      <select aria-label="跳转到片段" id="position"></select>
+      <button id="next">下一条</button>
+    </div>
+    <canvas id="wave" aria-label="原录音波形，深色区域为选段，浅色为前后各一秒"></canvas>
+    <div class="bar">
+      <div class="trio"><button id="play" class="primary">播放选段</button><button id="around">连同前后各 1 秒</button></div>
+      <small id="duration"></small>
+    </div>
+    <div class="pair">
+      <div><label for="start">起点（秒）</label><div class="trio">
+        <button data-cut="start" data-d="-0.05" aria-label="起点提前 0.05 秒">−.05</button>
+        <input id="start" type="number" min="0" step="0.001">
+        <button data-cut="start" data-d="0.05" aria-label="起点延后 0.05 秒">+.05</button>
+      </div></div>
+      <div><label for="end">终点（秒）</label><div class="trio">
+        <button data-cut="end" data-d="-0.05" aria-label="终点提前 0.05 秒">−.05</button>
+        <input id="end" type="number" min="0" step="0.001">
+        <button data-cut="end" data-d="0.05" aria-label="终点延后 0.05 秒">+.05</button>
+      </div></div>
+    </div>
+    <div class="bar">
+      <label for="text">逐字稿 <span id="status"></span></label>
+      <select aria-label="录音来源" id="kind"><option value="raw_dry">原始干声</option><option value="separated">人声分离</option></select>
+    </div>
+    <textarea id="text" rows="2" maxlength="500" spellcheck="false"></textarea>
+    <output id="tip" role="status"></output>
+    <div class="bar space" id="decisions">
+      <button id="pending">保留待审</button><button id="reject">弃用</button>
+      <button id="accept" class="primary">确认人声和逐字稿，采用</button>
+    </div>
+  </section>
+  <footer>
+    <div class="bar"><button id="save">导出核听进度</button><small id="saved" role="status"></small></div>
+    <p class="tip space">可随时导出。关闭页面前请确认已下载 JSONL。修改过的片段需要重新确认，只有采用的片段会被提取。</p>
+  </footer>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const labels={pending:"待核听",accept:"已采用",reject:"已弃用"};
+const groups={build:"训练",reference:"参考",holdout:"留出"};
+let rows=[],index=0,ctx,buffer,source,dirty=false,heard=false,playing=false,raf;
+const current=()=>rows[index];
+function message(id,text,error=false){
+  $(id).textContent=text;
+  $(id).classList.toggle("error",error);
+}
+function validate(data,sha){
+  const ids=new Set();
+  for (const [n,r] of data.entries()){
+    if(!r || typeof r.id!=="string" || ids.has(r.id) || typeof r.text!=="string" ||
+       typeof r.source!=="string" || typeof r.file!=="string" || !Object.hasOwn(groups,r.split) ||
+       !Object.hasOwn(labels,r.review) || !["separated","raw_dry"].includes(r.audio_kind) ||
+       ![r.start,r.end].every(Number.isFinite) || r.source!==data[0].source ||
+       r.file!==data[0].file || r.split!==data[0].split)
+      throw Error("第 "+(n+1)+" 条格式异常、重复或混入了其他场次。请选择一份原始片段表或其核听进度。");
+    if(r.input_sha256!==sha) throw Error("录音校验值不匹配。请找回原 WAV，或用新录音重新生成片段表。");
+    ids.add(r.id);
+  }
+}
+$("open").onclick=async()=>{
+  const a=$("sheet").files[0],b=$("wav").files[0];
+  if(!a||!b) return message("message","请同时选择片段表和对应的 WAV 录音。",true);
+  if(a.size>16*1024*1024||b.size>96*1024*1024)
+    return message("message","文件太大。请按原时间轴分段，使用 --audio-start 重新生成片段表。",true);
+  if(dirty && !confirm("当前修改尚未导出。放弃修改并打开另一份片段表？")) return;
+  stop();
+  $("open").disabled=true;
+  message("message","正在核对文件并读取音频…");
+  try{
+    if(!globalThis.crypto?.subtle) throw Error("请用新版桌面 Chrome 或 Edge 在本地直接打开此页。");
+    const data=(await a.text()).split(/\r?\n/).filter(line=>line.trim()).map(line=>JSON.parse(line));
+    if(!data.length) throw Error("片段表为空。请检查导入时的字幕时间。");
+    const bytes=await b.arrayBuffer();
+    const sha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),n=>n.toString(16).padStart(2,"0")).join("");
+    validate(data,sha);
+    ctx??=new AudioContext();
+    const decoded=await ctx.decodeAudioData(bytes);
+    if(decoded.numberOfChannels!==1) throw Error("请用单声道 WAV 重新生成片段表。");
+    rows=data; buffer=decoded; dirty=false;
+    const options=rows.map((r,i)=>new Option("",i));
+    $("position").replaceChildren(...options);
+    rows.forEach((_,i)=>updateOption(i));
+    $("title").textContent=groups[rows[0].split]+"录音　"+b.name+"　更换文件";
+    $("main").hidden=false;
+    $("files").open=false;
+    message("message",""); message("saved","");
+    show(Math.max(0,rows.findIndex(r=>r.review==="pending")));
+  } catch(e) {
+    message("message",e instanceof SyntaxError?"片段表读不出来。请选择 UTF-8 JSONL 文件。":
+      e instanceof DOMException?"无法解码。请核对文件是否完整，并转换成单声道 PCM WAV。":e.message,true);
+  } finally {$("open").disabled=false}
+};
+
+function updateOption(i){
+  const r=rows[i];
+  $("position").options[i].textContent=(i+1)+"　"+labels[r.review]+"　"+r.text.slice(0,44);
+}
+function show(i){
+  stop(); index=i; heard=false;
+  const r=current();
+  $("start").value=r.start;
+  $("end").value=r.end;
+  $("text").value=r.text;
+  $("kind").value=r.audio_kind;
+  $("position").value=i;
+  $("prev").disabled=i===0;
+  $("next").disabled=i===rows.length-1;
+  refresh();
+}
+function nextPending(){
+  for(let j=1;j<=rows.length;j++){
+    const i=(index+j)%rows.length;
+    if(rows[i].review==="pending") return show(i);
+  }
+}
+$("prev").onclick=()=>show(index-1);
+$("next").onclick=()=>show(index+1);
+$("find").onclick=nextPending;
+$("position").onchange=e=>show(Number(e.target.value));
+function limits(r){
+  return r.split==="build"?[2.5,10.5]:[1,30];
+}
+function rangeOK(r){
+  return r.start>=0 && r.start<r.end && r.end<=buffer.duration+.00005;
+}
+function issue(r){
+  if(!rangeOK(r)) return "请把起止点设在录音内，终点应晚于起点。录音共 "+buffer.duration.toFixed(3)+" 秒。";
+  const [lo,hi]=limits(r),span=r.end-r.start;
+  if(span<lo-.000001||span>hi+.000001) return groups[r.split]+"片段需 "+lo+"–"+hi+" 秒。请调整切点或弃用。";
+  if(!/[\p{L}\p{N}]/u.test(r.text)||r.text.trim().length>500) return "请填写 1–500 字的逐字稿。";
+  const overlap=rows.findIndex(t=>t!==r && t.review==="accept" && t.start<r.end && r.start<t.end);
+  return overlap===-1?"":"与已采用的第 "+(overlap+1)+" 条重叠。请调整切点或只选一条。";
+}
+function refresh(){
+  const r=current(), problem=issue(r);
+  const left=rows.filter(t=>t.review==="pending").length,used=rows.filter(t=>t.review==="accept").length;
+  $("stat").textContent="共 "+rows.length+" 条　待核听 "+left+"　已采用 "+used+"　已弃用 "+(rows.length-left-used);
+  $("find").disabled=left===0||(left===1&&r.review==="pending");
+  $("duration").textContent=rangeOK(r)?"选段 "+(r.end-r.start).toFixed(3)+" 秒":"时间范围无效";
+  $("status").textContent=labels[r.review];
+  $("accept").disabled=!!problem||!heard||r.review==="accept";
+  $("play").disabled=$("around").disabled=!rangeOK(r)||r.end-r.start>120;
+  message("tip",problem||(r.review==="accept"?"已采用。编辑后需重新确认。":
+    r.review==="reject"?"已弃用。可重新播放并采用。":heard?"请核对说话人、音质和逐字稿后再采用。":"完整播放选段后才能采用。"),!!problem);
+  updateOption(index);
+  draw();
+}
+function changed(){
+  dirty=true; message("saved","有未导出的修改");
+}
+function cut(){
+  stop();
+  const a=$("start").valueAsNumber,b=$("end").valueAsNumber;
+  if(!Number.isFinite(a)||!Number.isFinite(b)){
+    $("play").disabled=$("around").disabled=$("accept").disabled=true;
+    message("tip","请输入起点和终点。离开片段时会恢复最近一次有效的数字。",true);
+    return;
+  }
+  Object.assign(current(),{start:a,end:b,review:"pending"});
+  heard=false; changed(); refresh();
+}
+for(const id of ["start","end"]){
+  $(id).oninput=cut;
+  $(id).onblur=()=>{
+    if(!Number.isFinite($(id).valueAsNumber)) {$(id).value=current()[id]; refresh()}
+  };
+}
+document.querySelectorAll("[data-cut]").forEach(button=>button.onclick=()=>{
+  const {cut:id,d}=button.dataset;
+  $(id).value=Math.max(0,Math.min(buffer.duration,current()[id]+Number(d))).toFixed(3);
+  cut();
+});
+$("text").oninput=$("kind").onchange=()=>{
+  Object.assign(current(),{text:$("text").value,audio_kind:$("kind").value,review:"pending"});
+  changed(); refresh();
+};
+function decide(value){
+  if(value==="accept" && (issue(current())||!heard)) return;
+  stop();
+  current().review=value;
+  changed(); refresh();
+  if(value!=="pending") nextPending();
+}
+Object.keys(labels).forEach(value=>$(value).onclick=()=>decide(value));
+
+// Cache a peak envelope so the animation only paints one line per screen pixel.
+let peaks,frameKey="";
+function draw(cursor){
+  if(!buffer) return;
+  const canvas=$("wave"),g=canvas.getContext("2d");
+  const w=Math.round(canvas.clientWidth*devicePixelRatio),h=Math.round(canvas.clientHeight*devicePixelRatio);
+  if(!w||!h) return;
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w; canvas.height=h}
+  g.clearRect(0,0,w,h);
+  const r=current();
+  if(!rangeOK(r)||r.end-r.start>120) return;
+  const a=Math.max(0,r.start-1),b=Math.min(buffer.duration,r.end+1);
+  const x=t=>(t-a)/(b-a)*w;
+  const key=[r.input_sha256,w,a,b].join("-");
+  if(key!==frameKey){
+    const data=buffer.getChannelData(0);
+    peaks=new Float32Array(w);
+    const step=(b-a)*buffer.sampleRate/w;
+    for(let i=0;i<w;i++){
+      const first=Math.floor(a*buffer.sampleRate+i*step),last=Math.min(data.length,Math.ceil(first+step));
+      let peak=0;
+      for(let j=first;j<last;j++) peak=Math.max(peak,Math.abs(data[j]));
+      peaks[i]=peak;
+    }
+    frameKey=key;
+  }
+  const l=x(r.start),u=x(r.end);
+  g.fillStyle="#ede0d6"; g.fillRect(l,0,u-l,h);
+  for(let i=0;i<w;i++){
+    const level=Math.max(1,Math.sqrt(peaks[i])*h*.46);
+    g.fillStyle=i>=l&&i<u?"#843832":"#9e978b";
+    g.fillRect(i,h/2-level,1,2*level);
+  }
+  g.fillStyle="#923832";
+  for(const v of [l,u]) g.fillRect(v-1,0,2,h);
+  if(cursor!=null){g.fillStyle="#085e57"; g.fillRect(x(cursor)-2,0,4,h)}
+}
+window.addEventListener("resize",()=>draw());
+function stop(){
+  cancelAnimationFrame(raf);
+  if(source){source.onended=null;source.stop();source.disconnect();source=null}
+  playing=false; $("play").textContent="播放选段"; $("around").textContent="连同前后各 1 秒";
+  draw();
+}
+async function play(id){
+  const last=playing; stop();
+  if(last===id) return;
+  const r=current(),pad=id==="around"?1:0;
+  const a=Math.max(0,r.start-pad),b=Math.min(buffer.duration,r.end+pad);
+  playing=id;
+  try{
+    await ctx.resume();
+    if(playing!==id||current()!==r) return;
+    source=ctx.createBufferSource();
+    source.buffer=buffer;
+    source.connect(ctx.destination);
+    source.onended=()=>{
+      if(!pad) heard=true;
+      stop(); refresh();
+    };
+    const begin=ctx.currentTime;
+    source.start(begin,a,b-a);
+    $(id).textContent="停止播放";
+    function tick(){draw(Math.min(b,a+ctx.currentTime-begin));raf=requestAnimationFrame(tick)}
+    tick();
+  }catch(e){stop();message("tip","播放失败。请检查声音设备，然后重试。",true)}
+}
+for(const id of ["play","around"]) $(id).onclick=()=>play(id);
+window.addEventListener("keydown",e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||!buffer||e.target.matches("input,select,textarea")) return;
+  if(e.key==="Escape") stop();
+  if(e.code==="Space" && !e.target.matches("button")){e.preventDefault();$("play").click()}
+});
+$("save").onclick=()=>{
+  const invalid=rows.findIndex(r=>r.review==="accept"&&issue(r));
+  if(invalid>=0){show(invalid);return}
+  const blob=new Blob([rows.map(r=>JSON.stringify(r)).join("\n")+"\n"],{type:"application/x-ndjson"});
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(blob); link.download="review-"+current().id.split("_").slice(0,2).join("_")+".jsonl";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  dirty=false;
+  message("saved","已请求下载，请检查下载目录。");
+};
+window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=true}});
+</script>
+</html>

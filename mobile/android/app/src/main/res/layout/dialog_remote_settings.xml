@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/settingsSummaryText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/tavern_surface_alt"
+            android:lineSpacingMultiplier="1.35"
+            android:padding="12dp"
+            android:textColor="@color/tavern_text_primary"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnSettingsRescan"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:backgroundTint="@color/tavern_accent"
+            android:text="@string/btn_rescan_qr"
+            android:textColor="@color/tavern_accent_text" />
+
+        <Button
+            android:id="@+id/btnSettingsPastePairing"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/btn_paste_pairing"
+            android:textColor="@color/tavern_accent" />
+
+        <Button
+            android:id="@+id/btnSettingsManual"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/btn_manual_settings"
+            android:textColor="@color/tavern_teal" />
+
+        <Button
+            android:id="@+id/btnSettingsBattery"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/btn_battery_whitelist"
+            android:textColor="@color/tavern_text_primary" />
+
+        <Button
+            android:id="@+id/btnSettingsDisconnect"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/btn_disconnect_clear"
+            android:textColor="@color/tavern_danger" />
+    </LinearLayout>
+</ScrollView>

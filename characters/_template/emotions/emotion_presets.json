@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "anchor_id": "default_warm",
+  "_说明": "模板以文字聊天启动。添加自己的参考音频后，把相对角色包的路径填入 ref_wav_rel，并填写对应原文。",
+  "presets": [
+    {
+      "id": "default_warm",
+      "label": "日常",
+      "ref_wav_rel": "",
+      "ref_text": "",
+      "anchor_alpha": 0.0,
+      "default_speed": 1.0,
+      "description": "普通对话所用的语气。"
+    }
+  ]
+}

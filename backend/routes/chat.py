@@ -1,0 +1,582 @@
+# -*- coding: utf-8 -*-
+"""实时 SSE 事件流、可插拔附件上传、发送/重抽/急停、Prompt 透视检查与音频静态路由（0 SQL）。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import mimetypes
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from backend.attachments.registry import get_attachment_registry
+from backend.core.config_manager import load_user_config
+from backend.core.events import AvatarStateEvent, PlaybackTarget
+from backend.core.logging_setup import attach_task_exception_logger
+from backend.core.paths import AUDIO_CACHE_DIR, EXPORTS_DIR, UPLOADS_DIR
+from backend.core.security import is_safe_upload_url, read_bounded_body
+from backend.services.prompt_service import compile_session_prompt
+from backend.services.connection_resolver import resolve_session_connection
+from backend.services.runtime import AppRuntime, public_voice_state
+from backend.services.turn_runner import run_chat_turn_task
+from backend.prompt.preset_manager import PrefixCacheError
+from backend.core.memory_profile import ProfileCapacityError
+from backend.prompt.regex_pipeline import RuleLimitError
+from backend.services.vision_service import sanitize_vision_frame
+from backend.services.voice_service import ReadingConflict, enqueue_swipe_synthesis
+from backend.storage.upload_owners import STORED_NAME, check_uploads, discard_draft_upload, owns_upload, save_upload, upload_receipt
+from backend.storage.repositories.session_repo import ActiveBranchChanged, CheckpointReadOnly
+from backend.storage.repositories.primary_timeline import PrimaryTimelineConflict
+
+router = APIRouter(prefix="/api", tags=["chat"])
+
+
+def _rt(request: Request) -> AppRuntime:
+    return request.app.state.rt
+
+
+def _require_active_session(rt: AppRuntime, session_id: str, *, check_model: bool = False) -> Dict[str, Any]:
+    session = rt.sessions.get_session(session_id)
+    if not session:
+        raise HTTPException(404, "会话不存在")
+    if session["character_id"] and session["character_id"] != rt.active_pack.id:
+        raise HTTPException(409, "请先切换到此会话所属的角色包")
+    if check_model:
+        # Reject stale tabs before writing a user message or a new swipe.
+        resolve_session_connection(load_user_config(), session)
+    return session
+
+
+class PlaybackReq(BaseModel):
+    playback_client: str = Field("", max_length=64)
+
+
+class ChatSendReq(PlaybackReq):
+    live_voice_call: bool = False
+    session_id: str
+    branch_id: Optional[str] = None
+    text: str = ""
+    attachments: List[Dict[str, Any]] = []
+    enable_tts: Optional[bool] = None
+    turn_source: Literal["chat", "proactive", "screen_watch"] = "chat"
+    proactive_reason: str = Field("", max_length=500)
+    vision_frames: list[dict] = Field(default_factory=list, max_length=2)
+    capture_screen: bool = False
+
+
+class ChatRegenerateReq(PlaybackReq):
+    live_voice_call: bool = False
+    session_id: str
+    branch_id: Optional[str] = None
+    message_id: str
+    enable_tts: Optional[bool] = None
+
+
+class ChatAbortReq(PlaybackReq):
+    session_id: str
+    turn_id: Optional[int] = Field(None, ge=1)
+    truncated_message_id: Optional[str] = None
+    truncated_swipe_id: Optional[str] = None
+    last_completed_seg_idx: Optional[int] = Field(None, ge=0)
+    last_played_seg_idx: Optional[int] = Field(None, ge=0)
+    active_seg_idx: Optional[int] = Field(None, ge=1)
+    played_ratio: float = Field(0, ge=0, le=1)
+
+
+class PlaybackProgressReq(PlaybackReq):
+    session_id: str
+    message_id: str
+    swipe_id: str
+    turn_id: int = Field(ge=1)
+    last_completed_seg_idx: int = Field(ge=1)
+
+
+class PromptInspectReq(BaseModel):
+    session_id: str
+    draft_text: str = ""
+    attachments: List[Dict[str, Any]] = []
+
+
+class VoiceSynthesizeReq(PlaybackReq):
+    session_id: str
+    message_id: str
+    swipe_id: Optional[str] = None
+    seg_idx: Optional[int] = None
+    emotion_id: Optional[str] = None
+    speed: Optional[float] = None
+    seed: Optional[int] = Field(None, ge=0, le=2147483647,
+                                description="本次重读每个语音段的合成种子。省略时沿用随机读法。")
+
+
+@router.get("/events/{session_id}")
+async def stream_session_events(request: Request, session_id: str, playback_client: str = "") -> StreamingResponse:
+    """浏览器 EventSource 订阅单会话全部流式增量、语音分段与形象状态协议。"""
+    rt = _rt(request)
+    key = (session_id, playback_client)
+
+    async def event_gen():
+        if getattr(rt, "shutting_down", False):
+            return
+        sub_q = rt.broker.subscribe(session_id)
+        if playback_client:
+            rt.playback_subscribers[key] = sub_q
+        try:
+            generating = rt.guard.is_generating(session_id, include_readings=False)
+            reply = rt.broker.current_reply(session_id) if generating else None
+            if reply and not rt.guard.is_valid(session_id, reply["turn_id"], reply["epoch"]):
+                reply = None
+            hello = json.dumps(
+                {
+                    "type": "connected",
+                    "server_id": rt.song_runtime_id,
+                    "session_id": session_id,
+                    "tts_ready": rt.tts_ready,
+                    "asr_enabled": getattr(rt, "asr_enabled", True),
+                    "asr_epoch": getattr(rt, "asr_epoch", 0),
+                    "voice_state": public_voice_state(rt),
+                    "generating": generating,
+                    "reply": reply,
+                    "memory_sleep_notice": await asyncio.to_thread(rt.sleep_scheduler.paused_notice, session_id),
+                },
+                ensure_ascii=False,
+            )
+            yield f"data: {hello}\n\n"
+            while not getattr(rt, "shutting_down", False):
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(sub_q.get(), timeout=15.0)
+                    sub_q.task_done()
+                    if getattr(rt, "shutting_down", False):
+                        break
+                    payload = json.dumps(evt, ensure_ascii=False)
+                    yield f"data: {payload}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            rt.broker.unsubscribe(session_id, sub_q)
+            if playback_client and rt.playback_subscribers.get(key) is sub_q:
+                del rt.playback_subscribers[key]
+                # Serialize connection close with turn admission and the final audio writer.
+                rt.guard.disconnect_deferred(session_id, playback_client)
+                async def finish_playback():
+                    cuts = await asyncio.to_thread(
+                        rt.messages.close_listener, session_id, playback_client, rt.cancel_disconnected_playback,
+                        still_disconnected=lambda: key not in rt.playback_subscribers,
+                    )
+                    for cut in cuts:
+                        rt.broker.publish_threadsafe(session_id, cut)
+                # The hosting ASGI task can be cancelled while disconnecting.
+                cleanup = asyncio.create_task(finish_playback())
+                rt.track_task(cleanup)
+                attach_task_exception_logger(cleanup, "close_playback_listener")
+                await asyncio.shield(cleanup)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+_SAFE_INLINE_UPLOAD_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_SCRIPT_CAPABLE_UPLOAD_SUFFIXES = frozenset({".html", ".htm", ".xml", ".xhtml", ".svg", ".js", ".mjs"})
+
+
+@router.post("/chat/upload")
+async def upload_chat_attachment(request: Request, filename: str = "attachment.txt", pack: str = "",
+                                 draft: bool = False) -> Dict[str, Any]:
+    """通过开放附件解析注册表校验并保存图片/文本/.docx 文件至隔离目录。"""
+    rt = _rt(request)
+    target = rt.active_pack
+    character = target.id
+    if pack and pack != character:
+        raise HTTPException(409, "角色已切换，请向当前角色重新上传。")
+    raw = await read_bounded_body(request, 15 * 1024 * 1024, "文件为空或超过 15MB 限制", status_code=400)
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件为空或超过 15MB 限制")
+
+    reg = get_attachment_registry()
+    try:
+        parser, parsed = await asyncio.to_thread(reg.parse_upload, filename, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    clean_stem = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff-]+", "_", Path(filename).stem).strip("_") or "file"
+    if rt.active_pack is not target:
+        raise HTTPException(409, "角色已切换，请向当前角色重新上传")
+    att_id = f"att_{uuid.uuid4().hex}"
+    stored_name = f"{att_id}_{clean_stem[:40]}{parsed.suffix}"
+    token = uuid.uuid4().hex if draft and pack else ""
+    device = _remote_device_id(request)
+    try:
+        await asyncio.to_thread(save_upload, rt.db, UPLOADS_DIR / stored_name, character, raw,
+                                draft_token=token, device=device)
+        if token and await request.is_disconnected():
+            await asyncio.to_thread(discard_draft_upload, rt.db, UPLOADS_DIR, stored_name, character, token, device)
+            raise HTTPException(409, "上传已取消。")
+    except OSError:
+        raise HTTPException(503, "附件未能保存，请检查磁盘空间和写入权限。") from None
+    descriptor = parser.to_descriptor(att_id, filename, stored_name, parsed, len(raw))
+    if token:
+        descriptor["draft_token"] = token
+    if not pack:
+        descriptor["upload_receipt"] = upload_receipt(stored_name, character, _remote_device_id(request))
+    return descriptor
+
+
+class DiscardDraftReq(BaseModel):
+    stored_name: str = Field(max_length=256)
+    draft_token: str = Field(pattern=r"^[0-9a-f]{32}$")
+    character_id: str = Field(min_length=1, max_length=150)
+
+
+@router.post("/chat/discard-draft-upload")
+def discard_chat_attachment(request: Request, body: DiscardDraftReq):
+    rt = _rt(request)
+    if rt.active_pack.id != body.character_id:
+        raise HTTPException(409, "角色已切换，已保留原附件。")
+    try:
+        removed = discard_draft_upload(rt.db, UPLOADS_DIR, body.stored_name, body.character_id,
+                                       body.draft_token, _remote_device_id(request))
+    except OSError:
+        raise HTTPException(503, "本地副本暂时无法清理。") from None
+    return {"removed": removed}
+
+
+@router.get("/uploads/{filename}")
+def get_uploaded_attachment(request: Request, filename: str) -> FileResponse:
+    rt = _rt(request)
+    pack = rt.active_pack
+    with rt.db.connect() as conn:
+        if not owns_upload(conn, filename, pack.id, legacy=pack.legacy_data_fallback):
+            raise HTTPException(404, "附件不存在")
+    target = _resolve_safe_file(UPLOADS_DIR, filename)
+    suffix = target.suffix.lower()
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    if suffix in _SAFE_INLINE_UPLOAD_SUFFIXES:
+        mt = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        return FileResponse(path=str(target), media_type=mt, headers=headers)
+    headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    mt = "application/octet-stream" if suffix in _SCRIPT_CAPABLE_UPLOAD_SUFFIXES else (
+        mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    )
+    return FileResponse(
+        path=str(target),
+        media_type=mt,
+        filename=target.name,
+        content_disposition_type="attachment",
+        headers=headers,
+    )
+
+
+def _sanitize_attachments(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("附件格式无效")
+        url = str(item.get("url") or "").strip()
+        if url.startswith("/uploads/"):
+            url = "/api" + url
+        name = str(item.get("stored_name") or "")
+        if url:
+            if not is_safe_upload_url(url):
+                raise ValueError("附件地址仅允许本站已上传的本地文件")
+            from_url = url.removeprefix("/api/uploads/")
+            if name and from_url != name:
+                raise ValueError("附件信息不一致，请移除后重新上传。")
+            name = from_url
+        if not name:
+            cleaned.append(item)  # Older inline previews do not read a local file.
+            continue
+        if not STORED_NAME.fullmatch(name) or ".." in name:
+            raise ValueError("附件文件名无效，请重新上传。")
+        cleaned.append({**item, "url": f"/api/uploads/{name}", "stored_name": name})
+    return cleaned
+
+
+def _remote_device_id(request: Request) -> Optional[str]:
+    dev = request.scope.get("tavern_remote_device")
+    if dev is None:
+        return None
+    dev_id = dev.get("id") if isinstance(dev, dict) else getattr(dev, "id", None)
+    clean = str(dev_id or "").strip()
+    return clean or None
+
+
+def _record_local_chat_activity(request: Request, origin_device_id: Optional[str]) -> None:
+    if request.scope.get("tavern_remote_listener") or origin_device_id is not None:
+        return
+    remote_mgr = getattr(request.app.state, "remote_manager", None)
+    if remote_mgr is not None:
+        remote_mgr.record_local_activity()
+
+
+@router.post("/chat/send")
+async def chat_send(request: Request, body: ChatSendReq) -> Dict[str, Any]:
+    rt = _rt(request)
+    session = await asyncio.to_thread(_require_active_session, rt, body.session_id,
+                                      check_model=not body.text.lstrip().startswith("/"))
+    if body.capture_screen:
+        raise HTTPException(400, "请先通过 /api/vision/frame 取得已授权的画面")
+    origin_device_id = _remote_device_id(request)
+    try:
+        safe_attachments = _sanitize_attachments(body.attachments)
+        frames = (await asyncio.to_thread(lambda: [sanitize_vision_frame(frame) for frame in body.vision_frames])
+                  if body.vision_frames else [])
+        if len({frame.source for frame in frames}) != len(frames):
+            raise ValueError("每轮最多使用一张屏幕画面和一张摄像头画面")
+        if body.turn_source == "chat":
+            _record_local_chat_activity(request, origin_device_id)
+        return await run_chat_turn_task(
+            rt,
+            session_id=body.session_id,
+            expected_character_id=session.get("character_id") or rt.active_pack.id,
+            expected_branch_id=body.branch_id if body.branch_id is not None else session["active_branch_id"],
+            user_text=body.text,
+            attachments=safe_attachments,
+            enable_tts=body.enable_tts,
+            playback_client=body.playback_client,
+            live_voice_call=body.live_voice_call,
+            turn_source=body.turn_source,
+            # Older browser timers send a playback client without a reason. Direct API callers
+            # and explicitly requested call events also use the proactive message source.
+            client_idle_timer=(body.turn_source == "proactive" and bool(body.playback_client)
+                               and not body.live_voice_call and not body.proactive_reason.strip()),
+            proactive_hint=body.proactive_reason,
+            vision_frames=frames,
+            origin_device_id=origin_device_id,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ActiveBranchChanged, CheckpointReadOnly) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/chat/regenerate")
+async def chat_regenerate(request: Request, body: ChatRegenerateReq) -> Dict[str, Any]:
+    rt = _rt(request)
+    session = await asyncio.to_thread(_require_active_session, rt, body.session_id, check_model=True)
+    origin_device_id = _remote_device_id(request)
+    _record_local_chat_activity(request, origin_device_id)
+    try:
+        return await run_chat_turn_task(
+            rt,
+            session_id=body.session_id,
+            expected_character_id=session.get("character_id") or rt.active_pack.id,
+            expected_branch_id=body.branch_id if body.branch_id is not None else session["active_branch_id"],
+            regenerate_message_id=body.message_id,
+            enable_tts=body.enable_tts,
+            playback_client=body.playback_client,
+            live_voice_call=body.live_voice_call,
+            origin_device_id=origin_device_id,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ActiveBranchChanged, CheckpointReadOnly, PrimaryTimelineConflict) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/chat/playback-progress")
+def playback_progress(request: Request, body: PlaybackProgressReq):
+    rt = _rt(request)
+    _require_active_session(rt, body.session_id)
+    try:
+        rt.messages.confirm_playback(body.session_id, body.message_id, body.swipe_id, body.turn_id,
+                                     body.playback_client, body.last_completed_seg_idx)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@router.post("/chat/abort")
+def chat_abort(request: Request, body: ChatAbortReq) -> Dict[str, Any]:
+    rt = _rt(request)
+    _require_active_session(rt, body.session_id)
+    identity = {}
+    if body.model_fields_set - {"session_id", "playback_client", "turn_id"}:
+        completed = body.last_completed_seg_idx if body.last_completed_seg_idx is not None else body.last_played_seg_idx
+        if not body.truncated_message_id or not body.truncated_swipe_id or completed is None:
+            raise HTTPException(422, "播放进度缺少楼层、版本或已播段号")
+        active = body.active_seg_idx
+        if (body.last_completed_seg_idx is None and active is None and completed > 0
+                and "played_ratio" in body.model_fields_set and body.played_ratio < 1):
+            active, completed = completed, completed - 1
+
+        if active is not None and active > completed and body.played_ratio == 1:
+            completed, active = active, None
+        receipt = (rt.db.maintenance.restore_revision, body.playback_client, body.turn_id, body.truncated_message_id,
+                   body.truncated_swipe_id, completed, active, body.played_ratio)
+        previous = rt.guard.previous_cut_epoch(body.session_id, receipt)
+        if previous is not None:
+            return {"ok": True, "epoch": previous}
+
+        def cancel(branch, pending, unwritten):
+            target = PlaybackTarget(branch, body.truncated_message_id, body.truncated_swipe_id,
+                                    rt.db.maintenance.restore_revision, body.playback_client)
+            return rt.guard.abort_playback(body.session_id, target, body.turn_id, pending=pending, unwritten=unwritten)
+        try:
+            turn, new_epoch, text = rt.messages.truncate_playback(
+                body.session_id, body.truncated_message_id, body.truncated_swipe_id, completed,
+                active, body.played_ratio, cancel,
+            )
+        except (ValueError, CheckpointReadOnly) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        rt.guard.remember_cut(body.session_id, new_epoch, receipt)
+        identity = {"turn_id": turn, "message_id": body.truncated_message_id, "swipe_id": body.truncated_swipe_id}
+        rt.broker.publish_threadsafe(body.session_id, {"type": "message_truncated", **identity,
+            "last_completed_seg_idx": completed, "display_text": text, "raw_content": text})
+    else:
+        try:
+            turn, new_epoch = rt.messages.stop_without_cut(
+                body.session_id, lambda sid: rt.guard.stop_turn(sid, body.turn_id), rt.broker.current_reply,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if turn is not None:
+            identity = {"turn_id": turn, "keep_generated": True}
+    rt.broker.publish_threadsafe(body.session_id, {"type": "turn_aborted", "epoch": new_epoch, **identity})
+    rt.broker.publish_threadsafe(
+        body.session_id,
+        {"type": "avatar_state", "epoch": new_epoch,
+         "data": AvatarStateEvent(state="idle", emotion="default_warm", turn_id=turn or 0).to_dict()},
+    )
+    return {"ok": True, "epoch": new_epoch}
+
+
+@router.post("/chat/inspect")
+def inspect_prompt(request: Request, body: PromptInspectReq) -> Dict[str, Any]:
+    """实时透视本次发送的完整 Prompt（含草稿与待发附件、只读不扣减记忆粘性及世界书冷却）。"""
+    rt = _rt(request)
+    if body.attachments:
+        pack = rt.active_pack
+        _require_active_session(rt, body.session_id)
+        try:
+            attachments = _sanitize_attachments(body.attachments)
+            with rt.db.connect() as conn:
+                attachments = check_uploads(conn, attachments, pack.id, legacy=pack.legacy_data_fallback,
+                                            device=_remote_device_id(request))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        attachments = []
+    try:
+        bundle, compiled = compile_session_prompt(
+            rt,
+            body.session_id,
+            draft_user_text=body.draft_text,
+            pending_attachments=attachments,
+            commit_wi_state=False,
+            read_only=True,
+        )
+    except PrefixCacheError as e:
+        raise HTTPException(status_code=422, detail=e.result) from e
+    except (ProfileCapacityError, RuleLimitError) as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    profile = bundle["profile"]
+    previous_prefix = bundle.get("previous_static_prefix_sha256")
+    readable_msgs = []
+    for m in compiled.messages:
+        c = m.get("content", "")
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    parts.append(str(p.get("text") or ""))
+                elif isinstance(p, dict) and p.get("type") == "image_url":
+                    parts.append("[多模态图片附件]")
+            c = "\n".join(parts)
+        readable_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+    return {
+        "model_id": profile.model_id,
+        "provider_type": profile.provider_type,
+        "token_scale": round(float(bundle.get("token_scale", 1.0)), 4),
+        "total_estimated_tokens": compiled.total_estimated_tokens,
+        "static_prefix_tokens": compiled.static_prefix_tokens,
+        "static_prefix_message_count": compiled.static_prefix_message_count,
+        "static_prefix_sha256": compiled.static_prefix_sha256,
+        "previous_static_prefix_sha256": previous_prefix,
+        "static_prefix_matches_previous": (compiled.static_prefix_sha256 == previous_prefix
+                                           if previous_prefix is not None else None),
+        "cache_lint": compiled.cache_lint,
+        "retrieval": bundle["retrieval"],
+        "token_breakdown": compiled.token_breakdown,
+        "activated_world_info": compiled.activated_world_info,
+        "activated_world_info_details": compiled.activated_world_info_details,
+        "activated_capsules": compiled.activated_capsules,
+        "activated_capsule_details": compiled.activated_capsule_details,
+        "cache_lint_warnings": compiled.cache_lint_warnings,
+        "messages": readable_msgs,
+    }
+
+
+@router.post("/voice/synthesize")
+async def synthesize_existing_message(request: Request, body: VoiceSynthesizeReq) -> Dict[str, Any]:
+    rt = _rt(request)
+    # Wait for an ongoing switch, but don't hold it up while a full queue drains.
+    async with rt.tts_switch_lock:
+        await asyncio.to_thread(_require_active_session, rt, body.session_id)
+    return await asyncio.to_thread(_enqueue_message, rt, body)
+
+
+def _enqueue_message(rt: AppRuntime, body: VoiceSynthesizeReq) -> Dict[str, Any]:
+    try:
+        return enqueue_swipe_synthesis(
+            rt,
+            session_id=body.session_id,
+            message_id=body.message_id,
+            swipe_id=body.swipe_id,
+            single_seg_idx=body.seg_idx,
+            emotion_override=body.emotion_id,
+            speed_override=body.speed,
+            fixed_seed=body.seed,
+            playback_client=body.playback_client,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ActiveBranchChanged, CheckpointReadOnly, ReadingConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuleLimitError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+def _resolve_safe_file(base_dir: Path, filename: str) -> Path:
+    clean_name = Path(filename).name
+    if not clean_name or clean_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="非法文件名")
+    target = (base_dir / clean_name).resolve()
+    if target.parent != base_dir.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return target
+
+
+@router.get("/audio/{filename}")
+def get_audio_file(filename: str) -> FileResponse:
+    target = _resolve_safe_file(AUDIO_CACHE_DIR, filename)
+    return FileResponse(path=str(target), media_type="audio/wav")
+
+
+@router.get("/exports/{filename}")
+def get_export_file(filename: str) -> FileResponse:
+    target = _resolve_safe_file(EXPORTS_DIR, filename)
+    suffix = target.suffix.lower()
+    mt = "audio/wav" if suffix == ".wav" else ("text/plain; charset=utf-8" if suffix == ".srt" else "application/octet-stream")
+    return FileResponse(path=str(target), media_type=mt, filename=target.name)

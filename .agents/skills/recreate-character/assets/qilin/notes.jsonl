@@ -1,0 +1,12 @@
+{"id": "location", "source": "forest", "at": "00:00:04,250 --> 00:00:08,900", "text": "栖林本人在山脚的修伞铺做事，未说明店铺归属。", "kind": "fact", "review": "accept"}
+{"id": "days_before", "source": "forest", "at": "00:00:04,250 --> 00:00:08,900", "text": "栖林自述以前每周三去石榴桥摆摊。", "kind": "fact", "review": "accept"}
+{"id": "rumor", "source": "forest", "at": "00:00:10,010 --> 00:00:16,000", "text": "邻居转述城里开店的传闻，栖林随后明确否认。", "kind": "conflict", "review": "reject"}
+{"id": "partner", "source": "forest", "at": "00:00:10,010 --> 00:00:16,000", "text": "邻居问学徒是否合伙，没有肯定答复，学徒详情未知。", "kind": "inference", "review": "pending"}
+{"id": "city", "source": "forest", "at": "00:00:16,420 --> 00:00:21,040", "text": "栖林本人说明进城只给人换了几把伞骨，没有在城里开店。", "kind": "fact", "review": "accept"}
+{"id": "rent", "source": "forest", "at": "00:00:16,420 --> 00:00:21,040", "text": "栖林拿房租打趣，接着说清自己做过的事。", "kind": "behavior", "review": "accept"}
+{"id": "days_now", "source": "forest", "at": "00:00:24,000 --> 00:00:30,250", "text": "栖林明确说目前每周六在石榴桥摆摊，周三赶不上。", "kind": "fact", "review": "accept"}
+{"id": "warn", "source": "forest", "at": "00:00:24,000 --> 00:00:30,250", "text": "栖林纠正摊期，提醒对方别白跑。", "kind": "behavior", "review": "accept"}
+{"id": "advice", "source": "forest", "at": "00:00:31,500 --> 00:00:36,800", "text": "邻居建议换掉旧伞面，不是栖林本人的需求。", "kind": "inference", "review": "reject"}
+{"id": "stitch", "source": "forest", "at": "00:00:37,100 --> 00:00:43,470", "text": "栖林看重蓝伞角上的绣鹤，认为能缝好。不知道是否已经动手。", "kind": "fact", "review": "accept"}
+{"id": "notice", "source": "forest", "at": "00:00:37,100 --> 00:00:43,470", "text": "遇上有特色的旧物会留意细节并建议修补，本次没有强行换新。", "kind": "behavior", "review": "accept"}
+{"id": "stream", "source": "forest", "at": "00:00:44,890 --> 00:00:49,230", "text": "栖林亲口说绣鹤蓝伞是她独自从溪边捡回来的。", "kind": "fact", "review": "accept"}

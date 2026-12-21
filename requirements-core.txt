@@ -1,0 +1,15 @@
+fastapi
+python-multipart
+uvicorn[standard]
+pydantic
+httpx
+websockets
+numpy
+soundfile
+scipy
+Pillow>=11.2.1
+jieba
+onnxruntime
+# The CPU memory embedder uses Tokenizer.enable_truncation and enable_padding.
+tokenizers>=0.21,<1
+regex>=2024.11.6

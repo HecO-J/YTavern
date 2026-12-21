@@ -1,0 +1,4 @@
+{"id": "old", "topic": "stall", "refs": ["days_before"], "cues": ["石榴桥", "摆摊", "出摊", "摊期", "小摊", "哪天出摊"], "text": "我以前每周三去石榴桥出摊。", "embed_text": "以前每周三去石榴桥摆摊，改期前哪天出摊。", "superseded_by": "today"}
+{"id": "today", "topic": "stall", "refs": ["days_now"], "cues": ["石榴桥", "摆摊", "出摊", "摊期", "小摊", "哪天出摊"], "text": "我现在每周六去石榴桥出摊。", "embed_text": "现在每周六去石榴桥摆摊，哪天出摊。"}
+{"id": "blue", "topic": "umbrella", "refs": ["stream", "stitch"], "cues": ["绣鹤", "蓝伞", "溪边捡", "溪边那把", "捡到的伞", "蓝色的伞", "蓝色伞"], "text": "那把蓝伞，伞面一角绣着鹤，是我一个人从溪边捡回来的。", "category": "one_off_event"}
+{"id": "city", "topic": "visit", "refs": ["city"], "cues": ["进城", "城里开", "城里那家", "城里的店", "城里换", "开新店", "城里的铺", "合伙开", "开了新铺"], "text": "我那趟进城只给人换了几把伞骨，没在城里开店。", "category": "one_off_event"}

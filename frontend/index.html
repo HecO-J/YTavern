@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-ui-style="ephemera">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f8f7f1" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a1118" media="(prefers-color-scheme: dark)" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="YTavern" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" href="/tavern.ico" sizes="any" />
+    <title>YTavern</title>
+    <script>
+      try {
+        var savedTheme = function (key) {
+          return localStorage.getItem("ytavern_" + key) || localStorage.getItem("yousa_" + key);
+        };
+        var mode = savedTheme("appearance") || "light";
+        if (mode === "system") {
+          mode = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        } else if (mode === "day_night") {
+          var hour = new Date().getHours();
+          mode = hour >= 7 && hour < 19 ? "light" : "dark";
+        }
+        var root = document.documentElement;
+        root.dataset.theme = mode === "dark" ? "dark" : "light";
+        root.dataset.accent = savedTheme("accent") || "apple_blue";
+        var uiStyle = savedTheme("ui_style");
+        if (/^(classic|porcelain|starlight|ephemera)$/.test(uiStyle)) root.dataset.uiStyle = uiStyle;
+        var topBar = savedTheme("top_bar_style") || "pinned";
+        root.dataset.topBar = topBar === "floating" ? "floating" : "pinned";
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
