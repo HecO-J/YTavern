@@ -4,6 +4,8 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
+from backend.storage.repositories.library_schema import library_revision
+
 
 # Character-wide reminders may omit a source. An explicit source must still exist on its owner's timeline.
 _SESSION_OWNS_PROMISE = """
@@ -12,10 +14,14 @@ _SESSION_OWNS_PROMISE = """
         AND m.session_id=s.id AND m.branch_id=s.active_branch_id
     ))
 """
-PRIMARY_PROMISE_SCOPE = f"""
+PRIMARY_PROMISE_OWNER = f"""
     EXISTS (SELECT 1 FROM sessions s WHERE s.id=:session AND s.active_branch_id=:branch
             AND s.character_id=open_promises.character_id AND s.is_primary_companion=1 AND s.is_test_session=0
             AND {_SESSION_OWNS_PROMISE})
+"""
+PRIMARY_PROMISE_SCOPE = PRIMARY_PROMISE_OWNER + """
+    AND NOT EXISTS (SELECT 1 FROM memory_control mc WHERE mc.character_id=open_promises.character_id
+                    AND mc.kind='promise' AND mc.record_id=open_promises.id AND mc.disabled=1)
 """
 _DUE = """status='pending' AND trim(content)<>'' AND julianday(trigger_at)<=julianday(:stamp)
           AND (expires_at='' OR julianday(expires_at)>julianday(:stamp))"""
@@ -79,7 +85,9 @@ def expire_promises(conn, character_id: str, session_id: str, branch_id: str, no
 
 def due_promise(conn, character_id: str, session_id: str, branch_id: str, now: datetime, *, scheduled_only=False):
     return conn.execute(f"""
-        SELECT id,content,trigger_at,promise_type,(SELECT COALESCE(MAX(seq),-1) FROM messages
+        SELECT id,content,trigger_at,promise_type,updated_at,
+               COALESCE((SELECT version FROM library_clock WHERE character_id=:character),0) AS library_version,
+               (SELECT COALESCE(MAX(seq),-1) FROM messages
                                      WHERE session_id=:session AND branch_id=:branch AND role='user') AS last_user_seq
         FROM open_promises
         WHERE character_id=:character AND {PRIMARY_PROMISE_SCOPE} AND {_DUE}
@@ -90,14 +98,14 @@ def due_promise(conn, character_id: str, session_id: str, branch_id: str, now: d
 
 def record_delivery(conn, promise, character_id: str, session_id: str, branch_id: str, now: datetime, limit: int) -> bool:
     """Called inside the transaction that inserts the visible assistant message."""
-    if not remaining_today(conn, now, limit):
+    if promise["library_version"] != library_revision(conn, character_id) or not remaining_today(conn, now, limit):
         return False
     params = {**_scope(character_id, session_id, branch_id, now), **dict(promise)}
     row = conn.execute(f"""
         UPDATE open_promises SET status='notified',session_id=:session,notified_count=notified_count+1,
                                  last_notified_at=:stamp,updated_at=:stamp
         WHERE id=:id AND content=:content AND trigger_at=:trigger_at AND character_id=:character
-          AND promise_type=:promise_type
+          AND promise_type=:promise_type AND updated_at=:updated_at
           AND {PRIMARY_PROMISE_SCOPE} AND {_DUE}
           AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=:session AND branch_id=:branch
                           AND role='user' AND seq>:last_user_seq)

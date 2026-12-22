@@ -2,19 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timezone
+from itertools import accumulate, islice
 import json
+import threading
 
-from backend.core.config_manager import load_user_config
+from backend.core.config_manager import context_limits, load_user_config
 from backend.core.logging_setup import get_logger
 from backend.core.security import get_profile_api_key, is_local_model_url
 from backend.llm.base import ConnectionProfile, GenerationParams
 from backend.core.model_selection import ModelSelectionError
 from backend.memory.retriever_v2 import _plain
+from backend.memory.sleep_budget import completed_turns, consolidation_messages
 from backend.memory.sleep_consolidator import SleepConsolidator
+from backend.prompt.context_budget import input_limit
 from backend.prompt.preset_manager import PromptSources, estimate_tokens_offline
 from backend.services.connection_resolver import get_llm_adapter, resolve_connection_from_config
 from backend.storage.backup import DatabaseBackups
+from backend.storage.repositories.sleep_repo import iter_sleep_messages, progress_held
 
 
 _LOG = get_logger("memory.sleep")
@@ -37,28 +43,21 @@ def _utc_stamp(value):
 
 
 def _visible_text(row):
-    return _plain(row["display_text"] or row["raw_content"])
+    return _plain(row.get("display_text") or row.get("raw_content") or row.get("content"))
 
 
 def _turn_ends(rows):
-    ends = []
-    waiting_for_reply = False
-    for index, row in enumerate(rows):
-        if row["role"] == "user":
-            waiting_for_reply = True
-        elif (waiting_for_reply and row["role"] == "assistant" and row["source"] == "chat"
-              and _visible_text(row)):
-            ends.append(index)
-            waiting_for_reply = False
-    return ends
+    return [end - 1 for end in accumulate(map(len, completed_turns(rows)))]
 
 
 def _window_tokens(row):
     text = _visible_text(row)
-    try:
-        attachments = json.loads(row.get("attachments_json") or "[]")
-    except (ValueError, TypeError):
-        attachments = []
+    attachments = row.get("attachments")
+    if attachments is None:
+        try:
+            attachments = json.loads(row.get("attachments_json") or "[]")
+        except (ValueError, TypeError):
+            attachments = []
     if isinstance(attachments, list):
         for item in attachments:
             if isinstance(item, dict):
@@ -67,15 +66,8 @@ def _window_tokens(row):
 
 
 def _window_limits(settings):
-    def value(key, default):
-        try:
-            return int(settings.get(key, default))
-        except (TypeError, ValueError, OverflowError):
-            return default
-
-    keep = max(6, value("min_keep_turns_v2", 6))
-    turns = max(12, keep + 1, value("max_window_turns", 40))
-    return keep, turns, max(1, value("max_window_tokens", 10000))
+    limits = context_limits(settings)
+    return limits["min_keep_turns_v2"], limits["max_window_turns"], limits["max_window_tokens"]
 
 
 def recent_prompt_window(rows, settings):
@@ -105,6 +97,10 @@ def _fragment(rows, settings, reason):
     if reason != "window":
         minimum = 1 if reason in ("startup", "manual") else 2
         return rows[:ends[-1]+1] if len(ends) >= minimum else []
+    return _window_fragment(rows, settings, ends)
+
+
+def _window_fragment(rows, settings, ends):
     keep, limit, budget = _window_limits(settings)
     if len(ends) < max(12, keep + 1):
         return []
@@ -119,10 +115,16 @@ def _fragment(rows, settings, reason):
             break
     else:
         return []
-    # Cut on a reply boundary. Keep at least six complete rounds and twelve visible rows.
-    halfway = min(len(rows)//2, len(rows)-12)
-    cut = next((i for i in reversed(ends[:-keep]) if i+1 <= halfway), None)
-    return rows[:cut+1] if cut is not None else []
+    # Greeting and proactive rows belong to their group but do not count as extra replies.
+    cut_turns = min(len(ends) // 2, len(ends) - keep)
+    return rows[:ends[cut_turns - 1] + 1]
+
+
+def preview_window_status(rows, settings):
+    """Count completed turns and check the same cut threshold without enqueuing a job."""
+    eligible = [row for row in rows if row["role"] in ("user", "assistant")]
+    ends = _turn_ends(eligible)
+    return len(ends), bool(_window_fragment(eligible, settings, ends))
 
 
 def _world_terms(world):
@@ -144,6 +146,8 @@ class SleepScheduler:
         self._last_backup = None
         self._backup_task = None
         self._jobs = {}
+        self._sealing = Counter()
+        self._sealing_lock = threading.Lock()
         self._watch = None
         self._loop = None
 
@@ -225,11 +229,21 @@ class SleepScheduler:
     def enqueue_window(self, session_id, branch_id):
         self._enqueue(session_id, branch_id, "window")
 
+    def window_pending(self, session_id, branch_id):
+        """Both queued and directly started window cuts can be seen by prompt workers."""
+        revision = self.rt.db.maintenance.restore_revision
+        key = (session_id, branch_id, revision)
+        job = self._jobs.get((session_id, branch_id, "window", revision))
+        with self._sealing_lock:
+            return (job is not None and not job.done()) or self._sealing[key] > 0
+
     def paused_notice(self, session_id):
         session = self.rt.sessions.get_session(session_id)
         if not session or not session["is_primary_companion"] or session["is_test_session"]:
             return ""
         char = session["character_id"]
+        if progress_held(self.rt.db, char):
+            return "已有小结需要核对。请到「记忆」处理后再整理。"
         state = self.rt.memory_v2.get("rolling_context_state", char, char) or {}
         return _PAUSED if state.get("pending_retry_count", 0) >= 3 else ""
 
@@ -249,6 +263,8 @@ class SleepScheduler:
             char = session["character_id"]
             versions = self.rt.db.maintenance.memory_revision(char)
             if revision is not None and revision != versions[0]:
+                return None
+            if progress_held(self.rt.db, char):
                 return None
             state = self.rt.memory_v2.get("rolling_context_state", char, char) or {}
             if state.get("primary_session_id") not in (None, "", session_id) or state.get("primary_branch_id") not in (None, "", branch_id):
@@ -278,13 +294,17 @@ class SleepScheduler:
                 if not allow_short and not (reason == "idle" and state.get("pending_retry_count", 0)):
                     return None
             start = state.get("last_settled_seq", -1)
-            rows = self.rt.memory.get_active_branch_messages(session_id, branch_id, after_seq=start)
-            visible = [r for r in rows if not r["is_hidden"]]
+            limits = context_limits(settings)
+            limit = limits["max_window_turns"]
+            with self.rt.db.connect() as conn:
+                rows = iter_sleep_messages(conn, session_id, branch_id, start)
+                turns = list(islice(completed_turns(rows), limit + 1))
+            visible = [row for turn in turns for row in turn]
             # Ordinary idle/startup extraction must validate the latest reply
             # (including playback) before committing. Only seal the older half
             # for a window request, explicit repair, retry or an oversized backlog.
             window_due = (reason == "window" or manual or bool(state.get("pending_retry_count"))
-                          or len(_turn_ends(visible)) > _window_limits(settings)[1])
+                          or len(turns) > limit)
             selected = _fragment(visible, settings, "window") if window_due else []
             seal = bool(selected)
             if not selected and allow_short:
@@ -300,29 +320,43 @@ class SleepScheduler:
             raise ModelSelectionError()
         _, profile = resolve_connection_from_config(cfg, cfg.get("summarizer_provider_id") or active.id,
                                                      cfg.get("summarizer_model_id") or active.model_id)
-        return selected, versions, profile, _world_terms(bundle["world_info"]), seal, recovering
+        return (selected, versions, profile, _world_terms(bundle["world_info"]), seal, recovering,
+                limits["max_context_tokens"])
 
     async def run_due(self, session_id, branch_id, reason, *, now=None, restore_revision=None):
         selected = await asyncio.to_thread(self._prepare, session_id, branch_id, reason,
                                            now or datetime.now().astimezone(), restore_revision)
         if not selected:
             return False
-        messages, versions, profile, terms, seal, recovering = selected
+        messages, versions, profile, terms, seal, recovering, target = selected
+        params = _consolidation_params(profile)
+        budget = input_limit(profile, params.max_tokens, target)
 
         async def complete(stage, instructions, payload):
             credential = get_profile_api_key(profile.id, base_url=profile.base_url)
             if not credential and not is_local_model_url(profile.base_url):
                 raise ValueError("后台睡眠整理模型尚未配置凭据")
-            parts = [{"role": "system", "content": instructions},
-                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+            parts = consolidation_messages(instructions, payload)
             result = await get_llm_adapter(profile.provider_type).complete_once(
-                profile, credential, parts, _consolidation_params(profile))
+                profile, credential, parts, params)
             return result.get("content", "")
 
-        engine = SleepConsolidator(self.rt.memory_v2, self.rt.memory.embedder, now=(lambda: now) if now else None)
-        committed = await engine.consolidate(session_id, branch_id, messages, seal=seal,
-                                             complete_json=complete, world_terms=terms, revision=versions,
-                                             manual=reason == "manual", recovering=recovering)
+        engine = SleepConsolidator(self.rt.memory_v2, self.rt.memory.embedder, now=(lambda: now) if now else None,
+                                   input_budget=budget)
+        key = (session_id, branch_id, versions[0])
+        if seal:
+            with self._sealing_lock:
+                self._sealing[key] += 1
+        try:
+            committed = await engine.consolidate(session_id, branch_id, messages, seal=seal,
+                                                 complete_json=complete, world_terms=terms, revision=versions,
+                                                 manual=reason == "manual", recovering=recovering)
+        finally:
+            if seal:
+                with self._sealing_lock:
+                    self._sealing[key] -= 1
+                    if not self._sealing[key]:
+                        del self._sealing[key]
         if not committed:
             notice = await asyncio.to_thread(self.paused_notice, session_id)
             if notice:

@@ -69,6 +69,31 @@ async function openMemory(t, permission, tab) {
   return {page, writes, reads, other};
 }
 
+test("context limits validate the whole form before saving one partial patch", async t => {
+  const {page, writes} = await openMemory(t, "local", "备份与迁移");
+  const region = page.getByRole("form", {name:"对话上下文"});
+  await region.waitFor({timeout:4000});
+  const total = region.getByRole("spinbutton", {name:"整轮输入上限"});
+  const rounds = region.getByRole("spinbutton", {name:"原话轮数"});
+  assert.equal(await total.inputValue(), "32000");
+  assert.equal(await rounds.inputValue(), "80");
+  await region.getByRole("button", {name:"沿用旧窗口"}).click();
+  assert.equal(await rounds.inputValue(), "40");
+  assert.equal(await region.getByRole("spinbutton", {name:"原话长度"}).inputValue(), "10000");
+  assert.equal(writes.length, 0);
+  await region.getByRole("button", {name:"填入默认值"}).click();
+  const save = region.getByRole("button", {name:"保存预算"});
+  await rounds.fill("11");
+  await save.click();
+  assert.equal(writes.length, 0);
+  await rounds.fill("48");
+  await total.fill("24000");
+  await save.click();
+  await t.waitFor(() => assert.equal(writes.length, 1));
+  assert.deepEqual(writes[0].body.memory_settings, {max_context_tokens:24000, max_window_turns:48});
+  assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+});
+
 for (const permission of ["local", "full_control", "chat_only"]) {
   test(`unfinished topic reminders default off and respect ${permission} permissions`, async t => {
     const {page, writes} = await openMemory(t, permission, "备份与迁移");
@@ -163,13 +188,19 @@ test("full control switches the primary conversation, changes the sleeping model
   await page.getByRole("button", {name: "导入旧印象", exact: true}).click();
   await page.getByText(/已导入 2 条旧印象/).waitFor();
   assert.equal(writes.find(row => row.path === "migrate_legacy").body.mode, "import_impressions");
+  assert.equal(await page.getByRole("button", {name: "清空并重新开始", exact: true}).count(), 0);
+  assert.equal(reads.includes("backups"), false);
+});
+
+test("only a local device can start fresh, and clearing still requires explicit confirmation", async t => {
+  const {page, writes} = await openMemory(t, "local", "备份与迁移");
   await page.getByRole("button", {name: "清空并重新开始", exact: true}).click();
   await page.getByRole("button", {name: "先保留", exact: true}).click();
-  assert.equal(writes.filter(row => row.path === "migrate_legacy").length, 1);
+  assert.equal(writes.length, 0);
   await page.getByRole("button", {name: "清空并重新开始", exact: true}).click();
   await page.getByRole("button", {name: "确认清空", exact: true}).click();
   await t.waitFor(() => assert.equal(writes.at(-1).body?.mode, "fresh_start"));
-  assert.equal(reads.includes("backups"), false);
+  assert.equal(writes.length, 1);
 });
 
 test("local snapshots can be created and restored only after choosing and confirming the named file", async t => {

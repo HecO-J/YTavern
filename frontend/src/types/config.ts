@@ -250,6 +250,11 @@ export interface UserConfig {
   };
   memory_settings: {
     engine_version?: "v2" | "legacy";
+    seed_memory_enabled?: boolean;
+    recall_flow?: import("./context").RecallFlow;
+    max_context_tokens?: number;
+    max_window_tokens?: number;
+    max_window_turns?: number;
     revisit_thought_enabled?: boolean;
     min_keep_turns: number;
     max_keep_turns: number;

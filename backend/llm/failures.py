@@ -11,6 +11,7 @@ import httpx
 from backend.core.local_data import LocalDataError
 from backend.core.model_selection import ModelSelectionError
 from backend.prompt.regex_pipeline import RuleLimitError
+from backend.prompt.context_budget import ContextBudgetError
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ _MESSAGES = {
     "context": "发给模型的内容过长，请缩短消息或减少附件。",
     "request": "模型拒收了这次请求，请检查模型和接口设置。",
     "storage_busy": "对话库正在忙，请稍后重试。",
+    "memory_updated": "记忆已更新，请重新发送。",
     "storage": "对话未能保存，请检查磁盘空间和写入权限。",
     "vision": "本轮视觉请求失败，请检查模型配置后重试。",
     "preset_rule": str(RuleLimitError("preset_rule")),
@@ -64,6 +66,8 @@ def model_failure(error: object, status: int = 0) -> ModelFailure:
     """Never reflect the provider's error text. It can include prompts, images and headers."""
     if isinstance(error, LocalDataError):
         return ModelFailure("storage", str(error))
+    if isinstance(error, ContextBudgetError):
+        return ModelFailure("context", str(error))
     if isinstance(error, RuleLimitError):
         return ModelFailure(error.code, str(error))
     # A streaming provider can report an HTTP-style code in an SSE error

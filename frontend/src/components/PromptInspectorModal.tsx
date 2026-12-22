@@ -66,6 +66,8 @@ export function PromptInspectorModal(props: PromptInspectorModalProps) {
           if (controller.signal.aborted || reqSeqRef.current !== seq) return;
           if (e?.status === 422 && e.detail?.passed === false && Array.isArray(e.detail.issues)) {
             setFailedLint(e.detail);
+          } else if (e?.status === 422 && typeof e.detail === "string" && e.detail.startsWith("上下文长度超出本轮预算")) {
+            setErr("上下文长度超出本轮预算，请缩短消息、减少附件或检查模型容量与回复上限。");
           } else {
             setErr(uiError("预览失败，请重试。", e));
           }
@@ -108,6 +110,7 @@ export function PromptInspectorModal(props: PromptInspectorModalProps) {
   const boundaryIdx = data?.static_prefix_message_count ?? -1;
   const fourLayers = data && "l1" in data.token_breakdown;
   const segments = fourLayers ? LAYERS : SEG_COLORS;
+  const budget = data?.context_budget;
 
   return (
     <dialog
@@ -146,6 +149,18 @@ export function PromptInspectorModal(props: PromptInspectorModalProps) {
                 </span>
               </div>
 
+              {budget && <div class="field-hint">
+                <strong>输入预算 {budget.estimated_input} / {budget.input_limit} tokens</strong>
+                {budget.input_limit < budget.target && "（已按模型容量收紧）"}
+                <div>已计入消息格式与图片余量，实际用量以服务商回执为准。</div>
+                <div>保留 {budget.retained_user_messages} 条用户侧消息（含本轮和自动提示）。
+                  {budget.summary_pending && "后台整理中。"}
+                  {budget.removed_for_window > 0 && `原话窗口移出 ${budget.removed_for_window} 轮。`}
+                  {budget.removed_for_capacity > 0 && `整轮预算另移出 ${budget.removed_for_capacity} 轮。`}
+                  {budget.song_reduced && "已精简歌单。"}
+                  {budget.plugin_omitted && "本轮略去插件补充内容。"}
+                </div>
+              </div>}
               <div class="token-stack-bar" role="img" aria-label="各部分占比">
                 {segments.map((seg) => {
                   const val = data.token_breakdown[seg.key] || 0;
@@ -167,7 +182,7 @@ export function PromptInspectorModal(props: PromptInspectorModalProps) {
                   return (
                     <span key={seg.key} style="display:inline-flex;align-items:center;gap:5px;">
                       <span style={`width:9px;height:9px;border-radius:2px;background:${seg.color};display:inline-block;`} />
-                      {seg.label} <span class="mono">{val}</span>
+                      {seg.label} <span class="mono">{val} · {Math.round(val * 100 / total)}%</span>
                     </span>
                   );
                 })}

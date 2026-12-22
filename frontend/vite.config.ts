@@ -12,9 +12,10 @@ export default defineConfig({
     // Keep settings cacheable independently without deferring the first dialog interaction.
     rollupOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes("/node_modules/preact/") || id.includes("/node_modules/@preact/")) return "preact";
-          if (id.includes("/components/settings/") || id.endsWith("/components/SettingsDrawer.tsx")) return "settings";
+        manualChunks: {
+          preact: ["preact", "preact/hooks", "preact/jsx-runtime"],
+          memory: ["./src/components/settings/LivingMemoryTab.tsx"],
+          settings: ["./src/components/SettingsDrawer.tsx"],
         },
       },
     },

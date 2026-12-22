@@ -23,7 +23,7 @@ def unit_vector(value):
 
 def _confirmed_live(row):
     return bool(row and row["source_type"] == "live" and row["confidence"] == "confirmed"
-                and not row["superseded_by"] and not row["is_archived_dormant"])
+                and not row["superseded_by"] and not row.get("historical") and not row["is_archived_dormant"])
 
 
 class CharacterIndex:

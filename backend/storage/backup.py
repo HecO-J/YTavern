@@ -26,6 +26,7 @@ class DatabaseMaintenance:
         self.restoring = False
         self.snapshots = threading.RLock()
         self.restore_revision = 0
+        self.library_instance = uuid.uuid4().hex
         self.character_revisions = {}
         self.index_revisions = {}
         self.recall_revisions = {}
@@ -221,12 +222,13 @@ class DatabaseBackups:
                     from backend.storage.repositories.sleep_repo import missing_sleep_columns, upgrade_sleep_columns
                     from backend.storage.repositories.playback import has_playback_column, settle_disconnected, upgrade_playback
                     from backend.storage.repositories.promise_delivery import has_delivery_state, upgrade_delivery_state
+                    from backend.storage.repositories.library_schema import has_library, upgrade_library
                     has_playback = has_playback_column(source)
                     pending = has_playback and source.execute("SELECT 1 FROM swipes WHERE playback_pending_json<>'' LIMIT 1").fetchone()
                     mismatched = mismatched_primary_cursors(source)
                     if (missing_recall_columns(source) or missing_sleep_columns(source) or not has_playback
                             or not has_delivery_state(source) or not has_history_stamps(source)
-                            or missing_history_columns(source) or pending or mismatched):
+                            or missing_history_columns(source) or pending or mismatched or not has_library(source)):
                         folder = resources.enter_context(tempfile.TemporaryDirectory(prefix=".restore-", dir=self.directory))
                         upgraded = resources.enter_context(closing(sqlite3.connect(Path(folder) / "upgraded.db")))
                         source.backup(upgraded)
@@ -239,6 +241,7 @@ class DatabaseBackups:
                             upgrade_playback(upgraded)
                             install_history_stamps(upgraded)
                             upgrade_delivery_state(upgraded)
+                            upgrade_library(upgraded)
                             settle_disconnected(upgraded)
                             for row in mismatched:
                                 bind_companion_timeline(upgraded, *row)

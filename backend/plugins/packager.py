@@ -61,6 +61,13 @@ SCOPES = {"sessions": "character_id=?", "branches": SESSION_SCOPE, "messages": S
           "swipes": f"message_id IN ({MESSAGE_IDS})", "speech_segments": f"swipe_id IN ({SWIPE_IDS})",
           "memory_capsules": SESSION_SCOPE, "global_impressions": "character_id=?", "song_performances": "character_id=?",
           **{table: "character_id=?" for table in ROW_IDS}}
+# Only an explicit private backup may include these decisions. Never copy
+# management history, suggestions, receipts, trace rows or local revision counters.
+LIBRARY_FIELDS = {
+    "memory_control": ("character_id", "kind", "record_id", "disabled", "historical", "favorite",
+                       "manual", "override_text", "original_hash", "updated_at"),
+    "memory_guards": ("character_id", "kind", "record_id", "fact_key", "source_key", "topic_key", "updated_at"),
+}
 PERSONA_SETTINGS = ("name", "description", "avatar_url", "injection_mode", "injection_depth")
 PERSONA_COLUMNS = ("id", *PERSONA_SETTINGS, "created_at", "updated_at")
 PRIVATE_NAMES = {"secrets.local.json", ".env", "config.json.bak", "plugins_registry.json", "tavern.db"}
@@ -149,6 +156,12 @@ def snapshot(conn, character):
                 if row["embedding_blob"] is not None:
                     row["embedding_blob"] = base64.b64encode(row["embedding_blob"]).decode("ascii")
         result[table] = rows
+    controls = {}
+    for table, fields in LIBRARY_FIELDS.items():
+        controls[table] = [dict(row) for row in conn.execute(
+            f"SELECT {','.join(fields)} FROM {table} WHERE character_id=?", (character,))]
+    if any(controls.values()):
+        result.update(controls)
     from backend.storage.repositories.playback import acknowledged_text
     cutoffs = {}
     for swipe in result["swipes"]:
@@ -229,6 +242,7 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
     parents = [p.id for p in list_character_packs(APP_ROOT, user_data_dir, include_plugins=False)]
     character = ensure_owner(user_data_dir, root, doc, parents)
     secrets = secret_values(user_data_dir)
+    version = 1
     out, hashes, size = io.BytesIO(), {}, 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
         def add(name, raw):
@@ -260,6 +274,8 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
             with _CONFIG_LOCK, db.connect() as conn:
                 conn.execute("BEGIN")
                 rows = snapshot(conn, character)
+                if LIBRARY_FIELDS.keys() <= rows.keys():
+                    version = 2
                 cfg = load_user_config(safe_path(user_data_dir, "config.json"))
                 state = cfg.get("character_states", {}).get(character, {})
                 add("character_state/config_state.json", document({k: v for k, v in state.items() if k in STATE_KEYS}))
@@ -268,7 +284,7 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
                     path = safe_path(user_data_dir, name)
                     if path.is_file():
                         add_file("character_state/media/" + name, path)
-        archive.writestr("bundle_meta.json", document({"schema_version": 1, "plugin_id": plugin_id, "sha256": hashes}))
+        archive.writestr("bundle_meta.json", document({"schema_version": version, "plugin_id": plugin_id, "sha256": hashes}))
     if len(out.getbuffer()) > MAX_BYTES:
         raise ValueError("插件备份超过 200 MB")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")[:-3]
@@ -374,8 +390,13 @@ def unpack(raw, tmp):
     if meta_path.exists():
         meta = json.loads(meta_path.read_bytes())
         hashes.pop("bundle_meta.json")
-        if meta.get("schema_version") != 1 or meta.get("sha256") != hashes:
+        version = meta.get("schema_version")
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("备份版本不受支持，请升级酒馆后再恢复")
+        if meta.get("sha256") != hashes:
             raise ValueError("备份文件校验失败")
+        if version == 2 and "character_state/db_snapshot.json" not in hashes:
+            raise ValueError("个人迁移包缺少记忆管理资料")
         return meta
     return None
 
@@ -417,13 +438,58 @@ def restore_personas(conn, rows, character):
     return mappings
 
 
+def _restore_library(conn, rows, by_id, character):
+    """Validate all ownership and shape constraints inside the existing import transaction."""
+    from backend.storage.repositories.library_schema import bump_library
+    targets = {"live": "memory_items", "slot": "core_profile_slots", "promise": "open_promises"}
+    fixed = {"summary": {"recent_summary", "extracted_summary", "settled_summary"},
+             "glow": {"emotional_afterglow"}}
+    digest = re.compile(r"[0-9a-f]{64}")
+    for table, fields in LIBRARY_FIELDS.items():
+        records = rows.get(table, [])
+        if not isinstance(records, list):
+            raise ValueError("备份的记忆状态格式无效")
+        for record in records:
+            if (not isinstance(record, dict) or record.keys() != set(fields)
+                    or record["character_id"] != character or not isinstance(record["kind"], str)
+                    or not isinstance(record["record_id"], str) or not record["record_id"]
+                    or not isinstance(record["updated_at"], str)):
+                raise ValueError("备份的记忆状态字段或归属无效")
+            kind, rid = record["kind"], record["record_id"]
+            if kind in targets:
+                owner = by_id[targets[kind]].get(rid)
+                if owner is None or (kind == "live" and owner.get("source_type") != "live"):
+                    raise ValueError("备份的记忆状态未关联到本角色条目")
+            elif kind == "seed":
+                # A removed factory item remains addressable as a conflict.
+                if not re.fullmatch(r"seed_[0-9a-f]{12}", rid):
+                    raise ValueError("自带记忆标识无效")
+            elif rid not in fixed.get(kind, ()):
+                raise ValueError("备份的记忆类型无效")
+            if table == "memory_control":
+                text, original = record["override_text"], record["original_hash"]
+                if (any(type(record[f]) is not int or record[f] not in (0, 1) for f in ("disabled", "manual", "favorite"))
+                        or type(record["historical"]) is not int or record["historical"] not in (0, 1, 2)
+                        or not isinstance(text, str) or len(text) > 2000 or not isinstance(original, str)
+                        or (text and not original) or (original and (kind != "seed" or not digest.fullmatch(original)))):
+                    raise ValueError("备份的个人记忆版本无效")
+            elif (kind not in targets or not record["fact_key"]
+                  or any(not isinstance(record[f], str) or record[f] and not digest.fullmatch(record[f])
+                         for f in ("fact_key", "source_key", "topic_key"))):
+                raise ValueError("备份的记忆保护标记无效")
+        conn.executemany(f"INSERT INTO {table} ({','.join(fields)}) VALUES({','.join('?' for _ in fields)})",
+                         (tuple(row[k] for k in fields) for row in records))
+    if any(rows.get(table) for table in LIBRARY_FIELDS):
+        bump_library(conn, character)
+
+
 def restore_rows(conn, db, rows, character):
     if not isinstance(rows, dict):
         raise ValueError("备份的数据表无效")
     tables = set(rows) - {"personas"}
     if tables == SCOPES.keys() - ROW_IDS.keys():
         rows = {**rows, **{table: [] for table in ROW_IDS}}
-    elif tables != SCOPES.keys():
+    elif tables != SCOPES.keys() and tables != SCOPES.keys() | LIBRARY_FIELDS.keys():
         raise ValueError("备份的数据表无效")
     by_id = {}
     for table in SCOPES:
@@ -482,6 +548,7 @@ def restore_rows(conn, db, rows, character):
                                       json.loads(row.get("keywords_json", "[]")))
             elif table == "memory_items":
                 index_memory_item(conn, conn.execute("SELECT * FROM memory_items WHERE id=?", (row["id"],)).fetchone())
+    _restore_library(conn, rows, by_id, character)
     validate_protected_profile(conn, character)
     resolve_primary_in(conn, character)
     for session in rows["sessions"]:
@@ -524,6 +591,13 @@ def import_plugin_bundle(zip_bytes, *, user_data_dir, db, builtin_pack_ids):
                     conn.execute("BEGIN IMMEDIATE")
                     if meta and state.is_dir():
                         rows = json.loads((state / "db_snapshot.json").read_bytes())
+                        if not isinstance(rows, dict):
+                            raise ValueError("备份的数据表无效")
+                        if meta["schema_version"] == 2:
+                            if not LIBRARY_FIELDS.keys() <= rows.keys():
+                                raise ValueError("个人迁移包缺少记忆管理资料，无法保留原来的使用状态")
+                        elif LIBRARY_FIELDS.keys() & rows.keys():
+                            raise ValueError("旧格式无法保存记忆管理状态，请重新导出个人迁移包")
                         cfg_state = json.loads((state / "config_state.json").read_bytes())
                         if not isinstance(cfg_state, dict) or cfg_state.keys() - STATE_KEYS:
                             raise ValueError("角色设置中含有未允许的字段")

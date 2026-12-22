@@ -22,6 +22,7 @@ from backend.core.character_pack import (
 from backend.core.local_data import CONFIG_UNREADABLE, LocalDataError, read_document, write_document
 from backend.core.model_selection import select_provider_model
 from backend.core.performance import startup_device_defaults
+from backend.core.recall_policy import plan_recall_flow
 from backend.core.config_defaults import (
     DEFAULT_CONFIG,
     DEFAULT_PROVIDERS,
@@ -382,6 +383,52 @@ def switch_character_config(target: CharacterPack, path: Path | None = None):
         return save_user_config(cfg, path)
 
 
+def context_limits(settings: dict) -> dict[str, int]:
+    """Validate a window whether it came from a complete config or a partial override."""
+    defaults = DEFAULT_CONFIG["memory_settings"]
+
+    def bounded(key, low, high):
+        value = settings.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,18}", value.strip()):
+            value = int(value)
+        if type(value) is not int:
+            return defaults[key]
+        return max(low, min(high, value))
+
+    turns = bounded("max_window_turns", 12, 512)
+    return dict(max_context_tokens=bounded("max_context_tokens", 2048, 131072),
+                max_window_tokens=bounded("max_window_tokens", 1, 131072),
+                max_window_turns=turns, min_keep_turns_v2=bounded("min_keep_turns_v2", 6, turns - 1))
+
+
+def _migrate_context_policy(memory: dict, saved: dict) -> dict:
+    """Return the old settings with only the reversible policy upgrade applied."""
+    defaults = DEFAULT_CONFIG["memory_settings"]
+    if not isinstance(memory["auto_summarize"], bool):
+        memory["auto_summarize"] = False
+    # A healthy v0.1.0 installation can fail its update health check and roll
+    # back. Defer the new policy on disk until a normal save or another repair.
+    comparable = dict(saved)
+    # The straight-through graph changes no retrieval behavior. Do not rewrite
+    # an older, otherwise valid configuration just to install this default.
+    comparable.setdefault("recall_flow", defaults["recall_flow"])
+    if memory["recall_flow"] != defaults["recall_flow"]:
+        plan_recall_flow(memory["recall_flow"])
+    if "context_policy_version" not in saved and "max_context_tokens" not in saved:
+        for key in ("context_policy_version", "max_context_tokens"):
+            comparable[key] = defaults[key]
+        if (memory["engine_version"] == "v2" and memory["auto_summarize"] is True
+                and saved.get("max_window_tokens") == 10000 and saved.get("max_window_turns") == 40
+                and memory["min_keep_turns_v2"] == 6):
+            for key in ("max_window_tokens", "max_window_turns"):
+                memory[key] = comparable[key] = defaults[key]
+    version = saved.get("context_policy_version")
+    if type(version) is not int or version < defaults["context_policy_version"]:
+        memory["context_policy_version"] = defaults["context_policy_version"]
+    memory.update(context_limits(memory))
+    return comparable
+
+
 def _migrate_in_memory(loaded: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     """在内存中完成版本升级与字段清洗，绝不执行磁盘 I/O。"""
     cfg = deepcopy(DEFAULT_CONFIG)
@@ -421,6 +468,7 @@ def _migrate_in_memory(loaded: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     memory = cfg["memory_settings"]
     loaded_memory = loaded.get("memory_settings")
     memory["engine_version"] = "legacy" if memory["engine_version"] == "legacy" else "v2"
+    comparable = _migrate_context_policy(memory, loaded_memory if isinstance(loaded_memory, dict) else {})
     if not isinstance(memory["revisit_thought_enabled"], bool):
         memory["revisit_thought_enabled"] = False
         changed = True
@@ -428,7 +476,7 @@ def _migrate_in_memory(loaded: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         memory["idle_sleep_minutes"] = max(45, min(60, int(memory["idle_sleep_minutes"])))
     except (ValueError, TypeError, OverflowError):
         memory["idle_sleep_minutes"] = DEFAULT_CONFIG["memory_settings"]["idle_sleep_minutes"]
-    if loaded_memory != memory:
+    if comparable != memory or any(type(comparable[key]) is not type(value) for key, value in memory.items()):
         changed = True
     if not isinstance(loaded.get("live_voice_settings"), dict) or any(
         key not in loaded["live_voice_settings"]

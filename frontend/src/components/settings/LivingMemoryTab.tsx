@@ -1,11 +1,12 @@
 import {useEffect, useLayoutEffect, useRef, useState} from "preact/hooks";
 import {livingMemoryApi as memory, type SnapshotInfo} from "../../services/apiLivingMemory";
-import {requestJson} from "../../services/apiHttp";
+import {useMemoryAccess} from "../../hooks/useMemoryAccess";
 import {captureCharacterContext} from "../../state/appStore";
-import type {LivingStatus, MemoryItem, MemoryPromise, ProfileSlot, RemoteSessionInfo, SessionInfo} from "../../types";
+import type {LivingStatus, MemoryItem, MemoryPromise, ProfileSlot, SessionInfo} from "../../types";
 import {emptyFilters, ItemEditor, ItemFilterFields, ProfileEditor} from "./MemoryEditors";
 import {MaintenancePanel, RemindersPanel} from "./MemoryMaintenance";
 import type {SettingsTabContextProps} from "./SettingsShared";
+import {MemoryLibrary} from "./MemoryLibrary";
 
 const names = {profile:"核心档案",items:"活记忆与出厂记忆",promises:"挂念与提醒",backups:"备份与迁移"};
 type Page = keyof typeof names;
@@ -17,9 +18,34 @@ interface PanelData {
   host_now?: string;
 }
 
-export function LivingMemoryTab({character, sessionId, sessions, config, updateCfg, reloadSession, onSelectSession, flashStatus}:
-    SettingsTabContextProps & {character:string; sessionId: string | null; sessions: SessionInfo[]; reloadSession: () => void;
-      onSelectSession: (id:string) => Promise<boolean | undefined>}) {
+export interface MemoryTabProps extends SettingsTabContextProps {
+  character:string; sessionId:string|null; sessions:SessionInfo[]; reloadSession:()=>void;
+  onSelectSession:(id:string)=>Promise<boolean|undefined>;
+  onOpenSource:(target:"card"|"world_info"|"persona"|"chat")=>void;
+}
+
+export function LivingMemoryTab(props:MemoryTabProps) {
+  const [status,setStatus] = useState<LivingStatus>();
+  const [failed,setFailed] = useState(false);
+  const [revision,retry] = useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const current=captureCharacterContext(props.sessionId);
+    setFailed(false);
+    void memory.status({character:props.character,signal:controller.signal}).then(data=>{
+      if (controller.signal.aborted || !current()) return;
+      if (!data || (data.character_id && data.character_id!==props.character)) {setFailed(true);return;}
+      setStatus(data);
+    }).catch(()=>{if(!controller.signal.aborted && current()) setFailed(true);});
+    return ()=>controller.abort();
+  },[props.character,props.sessionId,revision]);
+  if (failed) return <p role="alert">读取记忆失败。 <button onClick={()=>retry(n=>n+1)}>重新读取</button></p>;
+  if (!status) return <p role="status">正在读取记忆…</p>;
+  // Older local servers use the original editors. Never silently downgrade on an API failure.
+  return status.library_version ? <MemoryLibrary {...props} status={status}/> : <PreviousEditors {...props}/>;
+}
+
+function PreviousEditors({character, sessionId, sessions, config, updateCfg, reloadSession, onSelectSession, flashStatus}:MemoryTabProps) {
   const [tab,setTab] = useState<Page>("profile");
   const [data,setData] = useState<PanelData | null>(null);
   const [filters,setFilters] = useState(emptyFilters);
@@ -32,8 +58,7 @@ export function LivingMemoryTab({character, sessionId, sessions, config, updateC
     if (failed && notice) feedback.current?.scrollIntoView({block:"nearest"});
   }, [failed, notice]);
   const [busy,setBusy] = useState(false);
-  const [access,setAccess] = useState<"local" | "full_control" | "chat_only">("chat_only");
-  const [accessError,setAccessError] = useState(false);
+  const {access,accessError,canEdit,revoke} = useMemoryAccess(character);
   const writing = useRef(false);
   const mounted = useRef(false);
   const context = captureCharacterContext(sessionId);
@@ -41,24 +66,6 @@ export function LivingMemoryTab({character, sessionId, sessions, config, updateC
     mounted.current = true;
     return () => {mounted.current = false;};
   }, []);
-  useEffect(() => {
-    const controller = new AbortController();
-    // Re-read the device's permission when the panel opens or returns to the foreground.
-    let version = 0;
-    function check() {
-      const current = ++version;
-      void requestJson<RemoteSessionInfo>("/api/remote/session",{signal:controller.signal}).then(info => {
-        if (controller.signal.aborted || current !== version) return;
-        setAccess(info?.authenticated === true && info.remote === false && info.permission === "local" ? "local"
-          : info?.authenticated === true && info.remote === true && info.permission === "full_control" ? "full_control" : "chat_only");
-        setAccessError(typeof info?.remote !== "boolean");
-      }).catch(() => {
-        if (!controller.signal.aborted && current === version) {setAccess("chat_only");setAccessError(true);}
-      });
-    }
-    check();window.addEventListener("focus", check);
-    return () => {controller.abort();window.removeEventListener("focus",check);};
-  }, [character]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -82,7 +89,6 @@ export function LivingMemoryTab({character, sessionId, sessions, config, updateC
     document.addEventListener("visibilitychange", refresh);
     return () => { window.clearInterval(timer);document.removeEventListener("visibilitychange", refresh); };
   }, [tab]);
-  const canEdit = access !== "chat_only";
   async function run(work: () => Promise<unknown>,success: string,done?: () => void) {
     if (writing.current || !canEdit || !context()) return;
     writing.current = true;setBusy(true);setNotice("");setFailed(false);
@@ -95,7 +101,7 @@ export function LivingMemoryTab({character, sessionId, sessions, config, updateC
     } catch (reason) {
       if (!mounted.current || !context()) return;
       const e = reason as {status?: number; detail?: unknown};
-      if (e.status === 401 || e.status === 403) setAccess("chat_only");
+      if (e.status === 401 || e.status === 403) revoke();
       setFailed(true);
       setNotice(typeof e.detail === "string" ? e.detail : e.status ? "未能保存，请检查内容后重试。" :
         "未收到保存结果，请检查列表。添加档案、活记忆或挂念时，可在本页原样重试。");

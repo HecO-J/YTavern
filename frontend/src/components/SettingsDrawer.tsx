@@ -40,6 +40,7 @@ import { DiagnosticsTab } from "./settings/DiagnosticsTab";
 import { AboutTab } from "./settings/AboutTab";
 import { InterfaceTab } from "./settings/InterfaceTab";
 import { MemoryTab } from "./settings/MemoryTab";
+import { ContextWorkbench, type WorkbenchLeaveGuard } from "./context/ContextWorkbench";
 import { ModelTab, type ModelEditor, type ModelEditState } from "./settings/ModelTab";
 import { UnsavedChanges, type PendingChange } from "./settings/UnsavedChanges";
 import { PersonaTab } from "./settings/PersonaTab";
@@ -66,6 +67,7 @@ export type SettingsTabId =
   | "world_info"
   | "quick"
   | "memory"
+  | "context"
   | "voice"
   | "songs"
   | "remote"
@@ -92,6 +94,7 @@ export type SettingsCategoryId =
   | "advanced_interaction"
   | "dialogue_management"
   | "memory"
+  | "context"
   | "remote"
   | "plugins"
   | "diagnostics"
@@ -121,6 +124,7 @@ const LEAF_LABELS: Record<SettingsTabId, string> = {
   sessions: "对话管理",
   quick: "快捷回复",
   memory: "记忆",
+  context: "上下文工作台",
   remote: "远程访问",
   preset: "预设",
   world_info: "世界设定",
@@ -222,6 +226,11 @@ const CATEGORY_GROUPS: ReadonlyArray<{
         label: "记忆",
         leaves: [{ id: "memory", label: "记忆" }],
       },
+      {
+        id: "context",
+        label: "上下文工作台",
+        leaves: [{ id: "context", label: "上下文工作台" }],
+      },
     ],
   },
   {
@@ -268,6 +277,7 @@ const NAV_PATHS: Record<SettingsCategoryId | "search", string> = {
   advanced_interaction: "M3 14v-3a9 9 0 1 1 18 0v6q0 4-6 4M3 11h4v7H3Zm14 0h4v7h-4Z",
   dialogue_management: "M3 4v6h6M3 10a9 9 0 1 1 1 7m8-10v6l4 2",
   memory: "M3 7l9-4 9 4-9 4ZM3 12l9 4 9-4M3 17l9 4 9-4",
+  context: "M3 3h7v7H3zM14 14h7v7h-7zM6.5 10v5a2.5 2.5 0 0 0 2.5 2.5h5M17.5 3v7M14 6.5h7",
   remote: "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM11 18h2",
   plugins: "M8 3v5m8-5v5M5 8h14v3a7 7 0 1 1-14 0ZM12 18v4",
   diagnostics: "M2 12h5l3-9 4 18 3-9h5",
@@ -285,6 +295,7 @@ const SEARCH_TERMS: Partial<Record<SettingsTabId, string>> = {
   stage: "衣服 服饰 视角", model: "key 接口地址 密钥 未连接 连不上 聊不了 没有回复 不能聊天 获取模型",
   voice: "tts 音色 语速 没声音 没有声音 听不见 不说话 不朗读 朗读失败 纯文字 纯文本",
   card: "角色卡", world_info: "世界书",
+  context: "工作流 画布 记忆图谱 召回 输入预算 token context",
   songs: "唱歌 点歌 合唱 接唱 歌库", bgm: "bgm", call: "麦克风 asr",
   sessions: "聊天记录 会话", vision: "看屏幕 截图", remote: "手机连接",
   about: "版本 更新 升级 开源 协议 授权 仓库 GitHub Stable Beta",
@@ -424,6 +435,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [statusMsg, setStatusMsg] = useState("");
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const modelEditor = useRef<ModelEditor>(null);
+  const workbenchLeave = useRef<WorkbenchLeaveGuard | null>(null);
   const [modelEdit, setModelEdit] = useState<ModelEditState>("clean");
   const [pendingChange, setPendingChange] = useState<PendingChange | null>(null);
   const [templates, setTemplates] = useState<ProviderTemplate[]>([]);
@@ -595,6 +607,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   }
 
   function requestClose() {
+    if (workbenchLeave.current) return workbenchLeave.current(confirmClose);
+    confirmClose();
+  }
+
+  function confirmClose() {
     if (cardBusy) return;
     beforeModelChange(() => {
       if (!dirtyCard) return closeSettings();
@@ -607,7 +624,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     });
   }
 
-  async function finishSettings() {
+  async function finishSettings(confirmed = false) {
+    if (!confirmed && workbenchLeave.current) return workbenchLeave.current(() => void finishSettings(true));
     if (cardBusy || modelEdit === "saving" || switchingCharacterSignal.peek()) return;
     if (modelEdit === "dirty" && !await modelEditor.current?.save()) return;
     if (dirtyCard && !await saveCardDraft()) return;
@@ -626,6 +644,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
   function navigate(id: SettingsTabId, focus = false, confirmed = false) {
     if (switchingCharacterSignal.peek()) return;
+    if (!confirmed && id !== tab && workbenchLeave.current) {
+      workbenchLeave.current(() => navigate(id, focus, true));
+      return;
+    }
     if (!confirmed && id !== tab && modelEdit !== "clean") {
       beforeModelChange(() => navigate(id, focus, true));
       return;
@@ -803,6 +825,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const effectiveManifests = avatarManifestsSignal.value.length > 0 ? avatarManifestsSignal.value : avatarManifests;
 
   const isLeafVisible = (leafId: SettingsTabId) => {
+    if (leafId === "context" && config?.memory_settings?.engine_version === "legacy") return false;
     if (isRemote && leafId === "vision") return false;
     if (leafId === "diagnostics") return true;
     return Boolean(config && (props.liveCompanion || (leafId !== "call" && leafId !== "vision")));
@@ -985,7 +1008,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           </div>
         ) : (
           <label class="settings-mobile-nav"><span>设置分区</span><select value={activeCategory?.id || ""}
-            onChange={e => selectCategory(e.currentTarget.value as SettingsCategoryId)}>
+            onChange={e => {
+              const next = e.currentTarget.value as SettingsCategoryId;
+              if (activeCategory) e.currentTarget.value = activeCategory.id;
+              selectCategory(next);
+            }}>
             {availableGroups.map(g => <optgroup key={g.group} label={g.group}>
               {g.items.map(cat => <option key={cat.id} value={cat.id}>{cat.label}</option>)}
             </optgroup>)}
@@ -1122,8 +1149,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           {open && config && tab === "memory" && (
             <MemoryTab config={config} health={health} session={session} memStatus={memStatus} capsules={capsules} setMemStatus={setMemStatus} setCapsules={setCapsules} updateCfg={updateCfg} flashStatus={flashStatus}
               onSelectSession={onSelectSession}
+              onOpenSource={target=>target==="chat"?requestClose():navigate(target,true)}
               character={characterId || ""} sessions={sessions} legacyReadOnly={isChatOnlyRemote} reloadSession={() => {onSessionReload();onSessionsChanged();}} />
           )}
+          {open && config && tab === "context" && (characterId ?
+            <ContextWorkbench key={JSON.stringify([characterId,session?.id,session?.active_branch_id])}
+              character={characterId} sessionId={session?.id ?? null} config={config} updateCfg={updateCfg}
+              leaveGuard={workbenchLeave} /> : <p>正在读取角色…</p>)}
           {open && config && tab === "remote" && (
             <RemoteTab
               config={config}

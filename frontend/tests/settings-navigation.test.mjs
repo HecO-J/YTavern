@@ -27,7 +27,9 @@ test("coarse pointer settings expose V2 4-group navigation directly, keep keyboa
   const groups = await nav.locator(".settings-mobile-v2-group-label").allTextContents();
   assert.deepEqual(groups, ["常用", "设定", "聊天", "系统"]);
   const tabs = nav.getByRole("tab");
-  assert.equal(await tabs.count(), 16);
+  assert.equal(await tabs.count(), 17);
+  await tabs.filter({hasText:"上下文工作台"}).tap();
+  await dialog.getByRole("tabpanel", {name:"上下文工作台"}).waitFor();
   await tabs.filter({hasText:"对话模型"}).tap();
   await dialog.getByRole("tabpanel", {name:"对话模型"}).waitFor();
   await page.keyboard.press("ArrowRight");
@@ -48,7 +50,7 @@ test("coarse pointer settings expose V2 4-group navigation directly, keep keyboa
   assert.deepEqual(errors, []);
 });
 
-test("desktop settings expose all 4 groups and 16 categories without scrolling and retain keyboard focus in a short window", async t => {
+test("desktop settings expose all 4 groups and 17 categories without scrolling and retain keyboard focus in a short window", async t => {
   const page = await openApp(t);
   const opener = page.getByRole("button", {name:"设置", exact:true});
   await opener.click();
@@ -60,7 +62,7 @@ test("desktop settings expose all 4 groups and 16 categories without scrolling a
   assert.deepEqual(tabs, [
     "主题", "人物形象", "对话模型", "语音朗读", "音乐库",
     "预设", "角色档案", "世界设定", "我的人设",
-    "高级交互", "对话管理", "记忆",
+    "高级交互", "对话管理", "记忆", "上下文工作台",
     "远程访问", "插件管理", "诊断", "关于",
   ]);
   const first = rail.getByRole("tab", {name:"主题"});

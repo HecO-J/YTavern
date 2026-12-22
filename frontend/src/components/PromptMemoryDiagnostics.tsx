@@ -1,6 +1,7 @@
 import type { CacheLint, PromptInspectResponse, RetrievalInspection } from "../types";
 
-const reasons: Record<string, string> = {
+export const retrievalReasons: Record<string, string> = {
+  flow_filtered: "被召回工作流筛除",
   cooldown: "冷却中", low_mood: "情绪保护", low_confidence: "证据不足", dormant: "已休眠",
   superseded: "已标旧", joke_daily_limit: "今天已用过这条玩笑", below_threshold: "低于门槛",
   insufficient_evidence: "线索不足", topic_limit: "同主题已入选", source_limit: "同来源已满",
@@ -22,7 +23,7 @@ export function CacheCheck({lint}: {lint: CacheLint}) {
 function Candidates({retrieval}: {retrieval: RetrievalInspection}) {
   const key = (entry: {source_type: string; id: string}) => entry.source_type + ":" + entry.id;
   const selected = new Map(retrieval.selected.map(row => [key(row), row]));
-  const blocked = new Map(retrieval.blocked.map(row => [key(row), reasons[row.reason] || row.reason]));
+  const blocked = new Map(retrieval.blocked.map(row => [key(row), retrievalReasons[row.reason] || row.reason]));
   return <details class="inspector-candidates">
     <summary>候选明细（{retrieval.candidates.length}）</summary>
     <ul>{retrieval.candidates.map(row => {
@@ -54,7 +55,7 @@ export function PromptMemoryDiagnostics({data}: {data: PromptInspectResponse}) {
     {lookup && <div>
       <strong>本轮召回</strong> · {lookup.elapsed_ms} ms · 入选 {lookup.selected.length} 条
       {lookup.low_mood_guard && <span> · 情绪保护已开启</span>}
-      {lookup.skip_reason ? <p>已跳过 · {reasons[lookup.skip_reason] || lookup.skip_reason}</p>
+      {lookup.skip_reason ? <p>已跳过 · {retrievalReasons[lookup.skip_reason] || lookup.skip_reason}</p>
         : <p>{lookup.mode === "hybrid" ? "语义与关键词检索" : "关键词检索"}{lookup.query && <> · {lookup.query}</>}</p>}
       {lookup.selected.length > 0 && <div><strong>进入 L4 的记忆</strong>
         <ul aria-label="进入 L4 的记忆">{lookup.selected.map(row =>

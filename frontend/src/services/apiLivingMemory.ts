@@ -6,12 +6,12 @@ type ItemInput = Pick<MemoryItem, "text_full"> & Partial<Pick<MemoryItem, "embed
   | "subject_scope" | "topic_cluster" | "cue_tags" | "importance" | "confidence" | "user_locked">>;
 type SlotInput = Pick<ProfileSlot, "slot_type" | "content"> & Partial<Pick<ProfileSlot, "status" | "user_locked">>;
 type PromiseInput = Pick<MemoryPromise, "content" | "promise_type" | "trigger_at"> & {expires_at?: string};
-type ItemFilters = {source?: string; category?: string; state?: string; q?: string};
+type ItemFilters = {source?: string; category?: string; state?: string; q?: string; limit?: string};
 const idPath = (path: string, id: string) => path + "/" + encodeURIComponent(id);
 export type SnapshotInfo = {kind: "daily" | "manual" | "undo"; saved_at: string};
 type BackupList = {backups: string[]; snapshots?: Record<string, SnapshotInfo>};
 
-function call<T>(scope: Scope, path: string, method = "GET", body?: object, filters: ItemFilters = {}, token?: string) {
+function call<T>(scope: Scope, path: string, method = "GET", body?: object, filters: Record<string,string | undefined> = {}, token?: string) {
   const query = new URLSearchParams({character_id: scope.character});
   for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
   return requestJson<T>(`/api/memory/v2/${path}?${query}`, {
@@ -53,11 +53,18 @@ export const livingMemoryApi = {
   addSlot: (s: Scope, body: SlotInput) => create<{slot: ProfileSlot}>(s, "profile", body),
   editSlot: (s: Scope, id: string, body: Partial<SlotInput>) => call<{slot: ProfileSlot}>(s, idPath("profile", id), "PATCH", body),
   deleteSlot: (s: Scope, id: string) => call<{ok: boolean}>(s, idPath("profile", id), "DELETE"),
-  items: (s: Scope, filters: ItemFilters) => call<{items: MemoryItem[]}>(s, "items", "GET", undefined, filters),
+  items: (s: Scope, filters: ItemFilters) => filters.q?.trim()
+    ? call<{items: MemoryItem[]}>(s, "items/search", "POST", Object.fromEntries(
+      Object.entries(filters).filter(([,value])=>!!value).map(([key,value])=>[key,key==="limit"?Number(value):value])))
+    : call<{items: MemoryItem[]}>(s, "items", "GET", undefined, filters),
   addItem: (s: Scope, body: ItemInput) => create<{item: MemoryItem}>(s, "items", body),
   editItem: (s: Scope, id: string, body: Partial<ItemInput>) => call<{item: MemoryItem}>(s, idPath("items", id), "PATCH", body),
   deleteItem: (s: Scope, id: string) => call<{ok: boolean}>(s, idPath("items", id), "DELETE"),
   history: (s: Scope, id: string) => call<{items: MemoryItem[]}>(s, idPath("items", id) + "/history"),
+  trace: (s: Scope, id:string, session:string|null, branch:string) =>
+    call<{items: MemoryItem[]; evidence?: Array<{date:string; role:string; text:string}>}>(
+      s, idPath("items",id)+"/history", "GET", undefined,
+      session && branch ? {session_id:session,branch_id:branch} : {}),
   promises: (s: Scope) => call<{promises: MemoryPromise[]; host_now?: string}>(s, "promises"),
   addPromise: (s: Scope, body: PromiseInput) => create<{promise: MemoryPromise}>(s, "promises", body),
   cancelPromise: (s: Scope, id: string) => call<{ok: boolean}>(s, idPath("promises", id), "DELETE"),

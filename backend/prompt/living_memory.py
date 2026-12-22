@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from backend.core.config_defaults import BRIDGE_SUMMARY_CHARS
 from backend.prompt.preset_manager import estimate_tokens_offline
 
 HISTORY_LABEL = "（过往经历，现状已更新）"
@@ -28,6 +29,9 @@ class LivingMemoryContext:
     known_subject: str = ""
     known_context: str = ""
     earlier_context: bool = False
+    # Populated on every render, including each pass of the budget fitter.
+    complete_recalls: list[dict] = field(default_factory=list, init=False, repr=False, compare=False)
+    recalls_clipped: bool = field(default=False, init=False, repr=False, compare=False)
 
     def apply_retrieval(self, result):
         self.memories = result.memories
@@ -43,12 +47,13 @@ class _Snapshot:
     day: str
     cursor: int
     revision: tuple[int, int]
+    library_version: int
     slots: list[dict]
     bridge: str
 
 
 class PromptSnapshots:
-    """A runtime owns its snapshots. Only a committed cut or a local day change advances L2."""
+    """Rebuild the bridge after a manual edit, a committed cut or a local day change."""
     def __init__(self):
         self._snapshots = {}
         self._prefixes: dict[tuple[str, str], str] = {}
@@ -61,8 +66,11 @@ class PromptSnapshots:
 
     def refresh_profile(self, repo, character_id):
         """Apply an explicit human correction without replacing the current continuity bridge."""
+        from backend.storage.repositories.sleep_repo import active_slots
+
         with repo.db.maintenance.connection(), self._lock:
-            slots = repo.list_rows("core_profile_slots", character_id, status="active")
+            with repo.db.connect() as conn:
+                slots = active_slots(conn, character_id)
             for scope, snapshot in self._snapshots.items():
                 if scope[0] == character_id:
                     snapshot.slots = slots
@@ -90,10 +98,12 @@ class PromptSnapshots:
             revision = repo.db.maintenance.memory_revision(scope[0])
             previous = self._snapshots.get(scope)
             same_day = previous is not None and previous.day == day and previous.revision == revision
-            cursor, inputs = repo.read_prompt_snapshot(*scope, previous.cursor if same_day else None, now.isoformat())
+            known = previous.library_version if same_day else None
+            cursor, inputs = repo.read_prompt_snapshot(*scope, previous.cursor if same_day else None, now.isoformat(), known)
             if inputs is not None:
                 state, slots, promises = inputs
-                previous = _Snapshot(day, cursor, revision, previous.slots if same_day else slots,
+                version = state["_library_version"]
+                previous = _Snapshot(day, cursor, revision, version, previous.slots if known == version else slots,
                                      render_bridge(state, promises, now))
                 if not read_only:
                     self._snapshots[scope] = previous
@@ -127,7 +137,7 @@ def parse_time(value: str, now: datetime) -> datetime | None:
 
 
 def render_bridge(state: dict, promises: list[dict], now: datetime) -> str:
-    parts = [state.get("recent_summary", "").strip()[:240]]
+    parts = [state.get("recent_summary", "").strip()[:BRIDGE_SUMMARY_CHARS]]
     expiry = parse_time(state.get("afterglow_expires_at", ""), now)
     if expiry and expiry > now:
         parts.append(state.get("emotional_afterglow", "").strip()[:100])
@@ -310,6 +320,8 @@ def _user_fragment(context: LivingMemoryContext) -> str:
 
 def render_tail(context: LivingMemoryContext, last_user_iso: str, dictionary: list[str], scale: float,
                 *, mode="", activity="", grounding="", time_detail="day") -> str:
+    context.complete_recalls.clear()
+    context.recalls_clipped = False
     prefix = "" if time_detail == "clock" else "（背景时间，不必报时）"
     # A visit yesterday does not mean that a remembered episode was mentioned yesterday.
     if time_detail == "period" and last_user_iso and context.memories:
@@ -370,12 +382,25 @@ def render_tail(context: LivingMemoryContext, last_user_iso: str, dictionary: li
                   and (event := parse_time(row.get("event_date"), context.now))}
     if len(event_days) > 1:
         parts.append("不同日子的经历分开想，别把另一次的细节挪过来。")
-    recalls = [line for row in context.memories[:3] if (line := recall_line(row, context.now))]
+    recalls = [(row, line) for row in context.memories[:3] if (line := recall_line(row, context.now))]
     if recalls:
-        parts.append(clip_tokens("\n".join(recalls), 350, scale))
+        start = len("\n".join(parts)) + 1
+        section = clip_tokens("\n".join(line for _, line in recalls), 350, scale)
+        parts.append(section)
     if context.bgm_title:
         parts.append("我听见背景里正放着《" + context.bgm_title + "》。")
     if context.vision_summary:
         parts.append("[当前视觉观察摘要] 我看到" + context.vision_summary)
     parts.extend(dictionary)
-    return clip_tokens("\n".join(parts), 500, scale)
+    tail = clip_tokens("\n".join(parts), 500, scale)
+    if recalls:
+        # Only credit complete groups at their actual position. A matching
+        # phrase in a user's text or world entry is not evidence of inclusion.
+        available = min(len(tail) - start, len(section))
+        for row, line in recalls:
+            if len(line) > available:
+                context.recalls_clipped = True
+                break
+            context.complete_recalls.append(row)
+            available -= len(line) + 1
+    return tail

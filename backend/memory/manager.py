@@ -95,6 +95,46 @@ class MemoryManager:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def prompt_history(self, session_id: str, branch_id: str, *, limit: int,
+                       cutoff_before_seq: Optional[int] = None, history_enabled: bool = True):
+        """Read only the hot suffix of v2 swipe bodies, with branch-wide counters."""
+        # Keep metadata and bodies in one snapshot. Hidden rows cannot consume
+        # the suffix, except when checking the literal last question on opt-out.
+        condition = "m.branch_id = ? AND m.session_id = ?"
+        args = (branch_id, session_id)
+        if cutoff_before_seq is not None:
+            condition += " AND m.seq < ?"
+            args += (cutoff_before_seq,)
+        with self.db.connect() as conn:
+            conn.execute("BEGIN")
+            counts = conn.execute(f"""
+                SELECT COUNT(*) AS messages,
+                       COUNT(CASE WHEN is_hidden=0 AND (role='user' OR
+                           (role='assistant' AND source='proactive')) THEN 1 END) AS turns,
+                       COUNT(CASE WHEN is_hidden=0 AND (role='user' OR
+                           source IN ('proactive','screen_watch','sing_outro')) THEN 1 END) AS world_turns
+                FROM messages m WHERE {condition}
+            """, args).fetchone()
+            if history_enabled:
+                condition += " AND m.is_hidden = 0"
+            rows = conn.execute(f"""
+                SELECT m.id, m.seq, m.role, m.source, m.is_hidden, m.created_at,
+                       s.id AS swipe_id, s.thought_text, s.raw_content, s.display_text, s.attachments_json
+                FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
+                WHERE {condition} ORDER BY m.seq DESC LIMIT ?
+            """, (*args, limit if history_enabled else 2)).fetchall()
+        return [dict(row) for row in reversed(rows)], dict(counts)
+
+    def earlier_world_history(self, session_id: str, branch_id: str, before_seq: int):
+        """Stream older text only for a cold world book with active timers."""
+        with self.db.connect() as conn:
+            for row in conn.execute("""
+                SELECT m.role, m.source, s.raw_content, s.display_text, s.attachments_json
+                FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
+                WHERE m.branch_id=? AND m.session_id=? AND m.seq<? AND m.is_hidden=0 ORDER BY m.seq
+            """, (branch_id, session_id, before_seq)):
+                yield dict(row)
+
     def get_memory_status(
         self,
         session_id: str,

@@ -5,12 +5,12 @@ import type { CapsuleItem, HealthInfo, MemoryStatusInfo, SessionInfo } from "../
 import { useDebouncedSettings } from "../../hooks/useDebouncedSave";
 import { api } from "../../services/api";
 import { captureCharacterContext } from "../../state/appStore";
-import { LivingMemoryTab } from "./LivingMemoryTab";
+import { LivingMemoryTab, type MemoryTabProps as LivingMemoryProps } from "./LivingMemoryTab";
 import { AppleSelect } from "../AppleSelect";
 import { GlobalImpressionsSection } from "./GlobalImpressionsSection";
 import { ConfirmDeleteButton, type SettingsTabContextProps } from "./SettingsShared";
 
-interface MemoryTabProps extends SettingsTabContextProps {
+interface MemoryTabProps extends SettingsTabContextProps, Pick<LivingMemoryProps,"onOpenSource"> {
   onSelectSession: (id: string) => Promise<boolean | undefined>;
   health: HealthInfo | null;
   session: SessionInfo | null;

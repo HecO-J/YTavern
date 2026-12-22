@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ChatAttachment, MessageItem, SpeechSegment, SwipeItem } from "../types";
 import { UiIcon } from "./UiIcon";
-import { EmptyReply, renderStyledContent } from "./MessageBubble";
+import { ChatMemoryActions, EmptyReply, renderStyledContent } from "./MessageBubble";
+import type { MemoryAction } from "../state/memoryLink";
 import {
   characterDisplayName,
   characterNickname,
@@ -16,6 +17,7 @@ import { safeUploadUrl } from "../utils/safeUrl";
 import { handleStarlightSheenLeave, handleStarlightSheenMove } from "../utils/glassSheen";
 
 interface GalgameStageViewProps {
+  onMemoryAction?: (action: MemoryAction) => void;
   canManageHistory: boolean;
   messages: MessageItem[];
   streamingMsgId: string | null;
@@ -355,6 +357,8 @@ export function GalgameStageView(props: GalgameStageViewProps) {
                       >
                         {copiedFeedback ? "✓ 已复制" : "复制文本"}
                       </button>
+                      {props.canManageHistory && !isStreamingThis && swipe &&
+                        <ChatMemoryActions message={focusedMsg} swipe={swipe} close={()=>setMenuOpen(false)} open={props.onMemoryAction}/>}
                       {props.canManageHistory && focusedMsg.role === "assistant" && focusedMsg.seq > 0 && (
                         <button
                           type="button"

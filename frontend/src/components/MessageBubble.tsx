@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChatAttachment, MessageItem, SpeechSegment, SwipeItem } from "../types";
+import type { MemoryAction } from "../state/memoryLink";
 import { UiIcon } from "./UiIcon";
 import {
   activeSessionSignal, configSignal, characterDisplayName, characterNickname, statusNoticeSignal, streamingContentSignal, streamingThoughtSignal,
@@ -60,7 +61,34 @@ export function EmptyReply({swipe, canRetry, hasNotice, onRetry}: {
   );
 }
 
+// Only the visible conversational text is eligible for handoff, never hidden
+// reasoning, raw tags, attachments or unrelated text in another message.
+export function ChatMemoryActions({message, swipe, close, open}: {
+  message: MessageItem; swipe: SwipeItem; close: () => void; open?: (action:MemoryAction) => void;
+}) {
+  const active = activeSessionSignal.value;
+  if (!open || !active?.is_primary_companion || active.is_test_session ||
+      active.id !== message.session_id || active.active_branch_id !== message.branch_id ||
+      message.is_hidden || message.role === "system" || !swipe.display_text?.trim() ||
+      configSignal.value?.memory_settings?.engine_version === "legacy") return null;
+  const selection = window.getSelection();
+  const selected = selection?.toString().trim() ?? "";
+  const parent = selection?.anchorNode?.parentElement?.closest(".bubble-text");
+  const sameMessage = parent?.classList.contains("galgame-text") ||
+    parent?.closest<HTMLElement>("[data-message-id]")?.dataset.messageId === message.id;
+  const excerpt = sameMessage && parent?.contains(selection?.focusNode ?? null) &&
+    swipe.display_text.includes(selected) ? selected : "";
+  return <>
+    <button type="button" onClick={() => {
+      close(); open({mode:"draft",message,swipe,selected:excerpt});
+    }}>{excerpt ? "记住选中文段" : "记住这件事"}</button>
+    {message.role === "assistant" && message.seq > 0 &&
+      <button type="button" onClick={() => {close(); open({mode:"trace",message,swipe});}}>带入的记忆</button>}
+  </>;
+}
+
 interface MessageBubbleProps {
+  onMemoryAction?: (action: MemoryAction) => void;
   canManageHistory: boolean;
   msg: MessageItem;
   swipe: SwipeItem;
@@ -423,6 +451,8 @@ export function MessageBubble(props: MessageBubbleProps) {
           >
             {copiedFeedback ? "✓ 已复制" : "复制文本"}
           </button>
+          {canManageHistory && !isStreamingThis &&
+            <ChatMemoryActions message={msg} swipe={swipe} close={onCloseMenu} open={props.onMemoryAction}/>}
           {canManageHistory && <>
             <button type="button" onClick={() => { onCloseMenu(); onBranchFrom(msg.id, false); }}>从这里分支</button>
             <button type="button" onClick={() => { onCloseMenu(); onBranchFrom(msg.id, true); }}>存为检查点</button>

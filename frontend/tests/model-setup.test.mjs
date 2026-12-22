@@ -240,6 +240,21 @@ test("the first launch prompt leaves the composer usable, can be skipped and reo
   assert.deepEqual(checks, []);
 });
 
+test("manual capacity for an unknown model is local and reversible", async t => {
+  const {page, config, checks} = await setup(t, {first:false});
+  await page.getByRole("button", {name:"设置", exact:true}).click();
+  await selectSettingsTab(page, "model");
+  await page.getByText("窗口未知", {exact:false}).first().click({timeout:2500});
+  const field = page.getByRole("spinbutton", {name:"模型容量"});
+  await field.fill("1048576");
+  await page.getByRole("button", {name:"保存容量"}).click();
+  await t.waitFor(() => assert.equal(config.providers[0].models[0].context_window_override, 1048576));
+  await field.fill("");
+  await page.getByRole("button", {name:"保存容量"}).click();
+  await t.waitFor(() => assert.equal(config.providers[0].models[0].context_window_override, undefined));
+  assert.deepEqual(checks, []);
+});
+
 test("cloud setup waits for an explicit test, keeps failure guidance and never stores the key in browser storage", async t => {
   const {page, checks} = await setup(t);
   await page.getByRole("button", {name:"接入模型"}).click();

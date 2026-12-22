@@ -26,6 +26,22 @@ WEEKDAYS_CN = ["星期一", "星期二", "星期三", "星期四", "星期五", 
 
 
 @dataclass
+class WorldTimerReplay:
+    """One compilation's pre-turn timers. Never cache the current turn's hits."""
+
+    history: Iterable[Dict[str, Any]] = field(repr=False)
+    _initial: WorldInfoState | None = field(default=None, init=False)
+
+    def resolve(self, book: WorldInfoEngine, scope: str, estimate) -> WorldInfoState:
+        if self._initial is None:
+            # Keep archived messages lazy and release their generator after replay.
+            visible = (m for m in self.history if not m.get("is_hidden"))
+            self._initial = book.replay_timers(visible, scope, estimate)
+            self.history = ()
+        return self._initial
+
+
+@dataclass
 class CompiledPromptResult:
     messages: List[Dict[str, Any]]
     token_breakdown: Dict[str, int]
@@ -40,6 +56,7 @@ class CompiledPromptResult:
     activated_capsule_details: List[Dict[str, Any]] = field(default_factory=list)
     static_prefix_sha256: str = ""
     cache_lint: dict = field(default_factory=dict)
+    world_constant_count: int = 0
 
 
 def _prefix_digest(messages, count):
@@ -289,7 +306,7 @@ def compose_prompt(
     plugin_context: str = "",
     world_info_turn: Optional[int] = None,
     world_info_scope: str = "",
-    prior_world_history: Optional[Iterable[Dict[str, Any]]] = None,
+    prior_world_history: Iterable[Dict[str, Any]] | WorldTimerReplay | None = None,
     living_memory: LivingMemoryContext | None = None,
     revisit_thought_enabled: bool = False,
 ) -> CompiledPromptResult:
@@ -365,8 +382,9 @@ def compose_prompt(
         dynamic_wi, next_wi_state = [], WorldInfoState()
     else:
         if prior_world_history is not None:
-            visible_history = [m for m in prior_world_history if not m.get("is_hidden")]
-            wi_state = merged_wi.replay_timers(visible_history, world_info_scope, estimate_world_tokens)
+            replay = (prior_world_history if isinstance(prior_world_history, WorldTimerReplay)
+                      else WorldTimerReplay(prior_world_history))
+            wi_state = replay.resolve(merged_wi, world_info_scope, estimate_world_tokens)
         dynamic_wi, next_wi_state = merged_wi.scan_dynamic_entries(
             recent_plain,
             turn_count=turn_count,
@@ -444,6 +462,8 @@ def compose_prompt(
             history_msgs.append({"role": norm_role, "content": blocks})
             images = len(image_blocks) + sum(part["type"] == "image_url" for part in vision_blocks)
             breakdown["history"] += estimate_tokens_offline(content, token_scale) + 512 * images
+            breakdown["history"] += sum(estimate_tokens_offline(part.get("text", ""), token_scale)
+                                        for part in vision_blocks if part.get("type") == "text")
         else:
             history_msgs.append({"role": norm_role, "content": content})
             breakdown["history"] += estimate_tokens_offline(content, token_scale)
@@ -455,6 +475,7 @@ def compose_prompt(
             stage_performance, engine_norm, paralinguistic_enabled, thought_history, sources, revisit_thought_enabled)
         return CompiledPromptResult(
             messages=messages, static_prefix_message_count=count, static_prefix_sha256=_prefix_digest(messages, count),
+            world_constant_count=len(constant_wi),
             token_breakdown=costs, total_estimated_tokens=sum(costs.values()), static_prefix_tokens=costs["l1"] + costs["l2"],
             activated_world_info=[e["label"] for e in wi_details], activated_world_info_details=wi_details,
             activated_capsules=[], cache_lint_warnings=[], cache_lint={"passed": True, "issues": []}, next_wi_state=next_wi_state)
@@ -610,5 +631,6 @@ def compose_prompt(
         static_prefix_message_count=boundary_idx,
         static_prefix_sha256=_prefix_digest(assembled, boundary_idx),
         activated_world_info_details=wi_details,
+        world_constant_count=len(constant_wi),
         activated_capsule_details=cap_details,
     )

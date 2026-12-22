@@ -414,18 +414,39 @@ export function ModelTab(props: ModelTabProps) {
 
           <div class="model-list">
             {selProvider.models.map((mod) => {
+              const capacity = mod.context_window_override || mod.context_window;
               const isActiveChat = activeProvider?.id === selProvider.id && activeModelId === mod.id;
               const isActiveSum = config.summarizer_provider_id === selProvider.id && config.summarizer_model_id === mod.id;
               const isEye = config.vision_settings?.vision_provider_id === selProvider.id && config.vision_settings?.vision_model_id === mod.id;
               return (
-                <div key={mod.id} class={`model-row ${isActiveChat ? "is-active" : ""}`}>
+                <div key={selProvider.id + ":" + mod.id} class={`model-row ${isActiveChat ? "is-active" : ""}`}>
                   <div class="model-info">
                     <div class="model-name">
                       <strong>{mod.name || mod.id}</strong>
                       {mod.name && mod.name !== mod.id && <span class="mono">{mod.id}</span>}
                     </div>
                     <div class="model-meta">
-                      {mod.context_window ? <span>上下文 {Math.round(mod.context_window / 1024)}K</span> : null}
+                      <details>
+                        <summary style="cursor:pointer">
+                          {capacity ? `上下文 ${capacity.toLocaleString()} tokens` : "窗口未知，按 32K 估算"}
+                        </summary>
+                        <form onSubmit={event => {
+                          event.preventDefault();
+                          const value = Number(new FormData(event.currentTarget).get("window"));
+                          const models = selProvider.models.map(item => item.id !== mod.id ? item :
+                            {...item, context_window_override:value || undefined});
+                          void saveProviderPatch({models}, "模型容量已更新");
+                        }}>
+                          <label class="field-label">
+                            <span>模型容量</span>
+                            <input key={mod.context_window_override || 0} type="number" name="window" min="1"
+                              max="2147483647" step="1" style="width:9em" disabled={saving}
+                              defaultValue={mod.context_window_override || ""}/>
+                          </label>
+                          <p class="field-hint">按服务商标注的{selProvider.protocol === "gemini" ? "输入上限" : "上下文窗口"}填写 token 数。留空恢复自动识别。</p>
+                          <button type="submit" disabled={saving}>保存容量</button>
+                        </form>
+                      </details>
                       <label>
                         <input
                           type="checkbox"

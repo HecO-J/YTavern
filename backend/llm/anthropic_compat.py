@@ -10,7 +10,7 @@ from backend.llm.failures import model_failure
 from backend.llm.base import AdapterCapabilities, ConnectionProfile, GenerationParams, LLMAdapter, StreamChunk
 from backend.llm.transport import (
     TagThoughtSplitter, apply_generation_options, build_async_client, format_http_error, iter_sse_data_lines, read_error_prefix,
-    split_system_context,
+    merge_usage_counts, split_system_context,
 )
 
 
@@ -112,9 +112,7 @@ class AnthropicAdapter(LLMAdapter):
 
         apply_generation_options(payload, {**profile.extra_body, **params.extra_params}, messages, {"messages", "system"})
 
-        prompt_tok = 0
-        cached_tok = 0
-        comp_tok = 0
+        usage: dict[str, int] = {}
         stopped = False
         finish_reason = "stop"
         tag_mode = TagThoughtSplitter()
@@ -135,10 +133,12 @@ class AnthropicAdapter(LLMAdapter):
                         ev = json.loads(data_str)
 
                         ev_type = ev.get("type", "")
-                        if ev_type == "message_start":
-                            u = (ev.get("message") or {}).get("usage") or {}
-                            prompt_tok = int(u.get("input_tokens") or 0)
-                            cached_tok = int(u.get("cache_read_input_tokens") or 0)
+                        if ev_type in ("message_start", "message_delta"):
+                            source = ev.get("message") if ev_type == "message_start" else ev
+                            merge_usage_counts(usage, (source or {}).get("usage"), "input_tokens",
+                                               "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+                            if ev_type == "message_delta":
+                                finish_reason = (ev.get("delta") or {}).get("stop_reason") or finish_reason
                         elif ev_type == "content_block_delta":
                             delta = ev.get("delta") or {}
                             dt = delta.get("type", "")
@@ -149,11 +149,6 @@ class AnthropicAdapter(LLMAdapter):
                                 for skind, stxt in tag_mode.feed(str(delta["text"])):
                                     if stxt:
                                         yield StreamChunk(kind=skind, text=stxt)
-                        elif ev_type == "message_delta":
-                            finish_reason = (ev.get("delta") or {}).get("stop_reason") or finish_reason
-                            u = ev.get("usage") or {}
-                            if u.get("output_tokens"):
-                                comp_tok = int(u["output_tokens"])
                         elif ev_type == "message_stop":
                             stopped = True
                             break
@@ -164,8 +159,12 @@ class AnthropicAdapter(LLMAdapter):
             for tail_kind, tail_txt in tag_mode.flush():
                 if tail_txt:
                     yield StreamChunk(kind=tail_kind, text=tail_txt)
-            if prompt_tok or comp_tok:
-                yield StreamChunk(kind="usage", prompt_tokens=prompt_tok, cached_tokens=cached_tok, completion_tokens=comp_tok)
+            if usage:
+                # input_tokens excludes both cache reads and cache writes on this protocol.
+                reads = usage.get("cache_read_input_tokens", 0)
+                total = usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0) + reads
+                yield StreamChunk(kind="usage", prompt_tokens=total, cached_tokens=reads,
+                                  completion_tokens=usage.get("output_tokens", 0))
             if stopped:
                 yield StreamChunk(kind="done", finish_reason=finish_reason)
         except Exception as e:

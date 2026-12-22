@@ -231,10 +231,12 @@ class WorkshopTests(unittest.TestCase):
             value = "岸边读书会在" + day + "。"
             append(self.work / "notes.jsonl", id=item, source="script", at=item, text=value, kind="fact", review="accept")
             append(memories, id=item, topic="reading", refs=[item], cues=["岸边读书会"], text=value, **extra)
-        append(checks, id="now", ask="岸边读书会现在是周几？", seeds=["latest"], contains=["周五"], excludes=["周二"])
-        append(checks, id="past", ask="岸边读书会改期前是周几？", seeds=["early"], contains=["周二"])
+        # A bare weekday can also come from the current clock in the dynamic tail.
+        append(checks, id="now", ask="岸边读书会现在是周几？", seeds=["latest"],
+               contains=["岸边读书会在周五"], excludes=["岸边读书会在周二"])
+        append(checks, id="past", ask="岸边读书会改期前是周几？", seeds=["early"], contains=["岸边读书会在周二"])
         append(checks, id="both", ask="岸边读书会现在和改期前分别是周几？",
-               seeds=["early", "latest"], contains=["周二", "周五"])
+               seeds=["early", "latest"], contains=["岸边读书会在周二", "岸边读书会在周五"])
         self.lab("check", "--work", self.work)
         docs = rows(memories)
         docs["latest"]["superseded_by"] = "early"

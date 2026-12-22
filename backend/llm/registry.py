@@ -13,6 +13,7 @@ from backend.llm.base import AdapterCapabilities, LLMAdapter
 from backend.llm.gemini_compat import GeminiAdapter
 from backend.llm.openai_compat import OpenAICompatAdapter
 from backend.llm.transport import build_async_client
+from backend.prompt.context_budget import positive_limit
 
 _ADAPTER_REGISTRY: Dict[str, Type[LLMAdapter]] = {}
 
@@ -212,16 +213,14 @@ def _parse_catalogue(body: bytearray, protocol: str) -> List[Dict[str, Any]]:
         if not mid or mid in out:
             continue
         name = m.get("displayName" if gemini else "display_name" if anthropic else "name")
-        context = 200000 if anthropic else m.get("inputTokenLimit" if gemini else "context_window")
-        try:
-            window = int(context or 128000)
-        except (ValueError, TypeError, OverflowError):
-            window = 128000
+        context = m.get("inputTokenLimit" if gemini else "context_window")
+        window = positive_limit(context)
         entry = {
             "id": mid, "name": str(name or mid),
-            "context_window": window if window > 0 else 128000,
             "thinking_mode": "auto", "supports_vision": True, "enabled": True,
         }
+        if window:
+            entry["context_window"] = window
         if not gemini and not anthropic:
             effort = m.get("effort")
             levels = effort.get("supported_levels") if isinstance(effort, dict) else None

@@ -22,6 +22,7 @@ from backend.llm.failures import model_failure
 from backend.llm.stream_parser import DirectorSegment, DirectorStreamParser, SONG_MARKUP, prepare_spoken_text
 from backend.memory.summarizer import summarize_block_async
 from backend.prompt.regex_pipeline import RuleLimitError, apply_regex_rules
+from backend.prompt.context_budget import ContextBudgetError
 from backend.remote.proactive import REMOTE_PROACTIVE_PLAYBACK_CLIENT, PromiseDelivery, build_notification_event
 from backend.services.connection_resolver import get_llm_adapter, resolve_connection_from_config
 from backend.services.prompt_service import compile_session_prompt, load_session_bundle
@@ -31,6 +32,7 @@ from backend.services.singing_director import (
 )
 from backend.services.vision_service import VisionFrame, summarize_frames_with_vision_eye
 from backend.storage.repositories.primary_timeline import require_latest_round
+from backend.storage.repositories.memory_trace import ensure_prompt_current, prompt_stamp, save_receipt
 from backend.storage.repositories.recall_turns import discard_pending_recall, reserve_user_recall
 from backend.storage.repositories.session_repo import ActiveBranchChanged, CheckpointReadOnly, require_active_writable_branch
 from backend.voice.cosyvoice_process import resolve_cosyvoice_speed
@@ -328,6 +330,13 @@ async def _execute_turn_stream(
                 if turn_source == "screen_watch" and not summary:
                     rt.broker.publish_threadsafe(session_id, {"type": "turn_skipped", "turn_id": turn_id})
                     return
+        if scheduled_promise is not None:
+            # A reminder becomes a prompt hint before delivery is committed.
+            # An intervening edit must prevent even the provider from seeing it.
+            current = await asyncio.to_thread(prompt_stamp, rt.db, scheduled_promise.character_id)
+            if rt.active_pack.id != scheduled_promise.character_id or current != scheduled_promise.memory_stamp:
+                rt.broker.publish_threadsafe(session_id, {"type": "turn_skipped", "turn_id": turn_id})
+                return
         bundle, compiled = await asyncio.to_thread(compile_session_prompt,
             rt,
             session_id,
@@ -347,6 +356,9 @@ async def _execute_turn_stream(
             ephemeral_vision_summary=summary,
             bundle=vision_bundle,
         )
+        if scheduled_promise is not None and bundle.get("memory_stamp") != scheduled_promise.memory_stamp:
+            rt.broker.publish_threadsafe(session_id, {"type": "turn_skipped", "turn_id": turn_id})
+            return
         if cancelled():
             return
         cfg = bundle["config"]
@@ -531,6 +543,9 @@ async def _execute_turn_stream(
                 )
             await dispatch(ready_segs)
 
+        memory_stamp = bundle.get("memory_stamp")
+        memory_receipt = bundle.get("memory_receipt")
+        memory_character = (bundle.get("session") or {}).get("character_id")
         async def receive_reply():
             # Reuse the line written in the original chat turn. Automatic text only becomes
             # visible after the normal cancellation, branch and playback checks below.
@@ -543,6 +558,10 @@ async def _execute_turn_stream(
                 return
             adapter = get_llm_adapter(profile.provider_type)
             on_model_accept = bundle.pop("on_model_accept", None)
+            if memory_stamp is not None:
+                await asyncio.to_thread(ensure_prompt_current, rt.db, memory_character, memory_stamp)
+                if cancelled():
+                    return
             async with aclosing(adapter.stream_chat(profile, api_key, compiled_msgs, params)) as stream:
                 async for ch in stream:
                     if cancelled():
@@ -672,6 +691,11 @@ async def _execute_turn_stream(
                             conn.rollback()
                         return "discarded"
                     conn.execute("UPDATE swipes SET model_id = ? WHERE id = ?", (profile.model_id, asst_swipe_id))
+                    if (memory_receipt is not None and memory_stamp is not None and full_disp.strip()
+                            and not cancelled() and not slash_reply and not prepared_after
+                            and prompt_stamp(rt.db, memory_character, conn) == memory_stamp):
+                        save_receipt(conn, memory_character, session_id, branch_id, asst_msg_id, asst_swipe_id,
+                                     full_disp, memory_receipt)
                     if slash_reply and not cancelled():
                         discard_pending_recall(conn, session_id, branch_id, asst_msg_id, asst_swipe_id)
                     rt.sessions.touch_interaction(session_id, connection=conn)
@@ -815,7 +839,8 @@ async def _execute_turn_stream(
             return
         # Never send upstream error bodies to the browser, diagnostics or device logs.
         rule_failed = isinstance(e, RuleLimitError)
-        failure = model_failure("vision" if vision_bundle and not rule_failed and not isinstance(e, ModelSelectionError) else e)
+        vision_failed = vision_bundle and not rule_failed and not isinstance(e, (ModelSelectionError, ContextBudgetError))
+        failure = model_failure("vision" if vision_failed else e)
         if reply_committed and not stream_open:
             _LOGGER.warning("回复已保存，后续任务未完成 (turn=%s): %s", turn_id, type(e).__name__)
             return

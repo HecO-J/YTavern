@@ -7,9 +7,10 @@ from contextlib import ExitStack
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
+from backend.prompt.preset_manager import estimate_tokens_offline
 from backend.services import song_phrases, song_store
 from backend.services.singing_intent import (
-    SongTurn, intent_label, interpret_request, is_singing_request,
+    SongTurn, intent_label, interpret_request, is_singing_request, named_songs,
     positive_request, stated_preferences, suitable_for_spontaneous,
 )
 from backend.storage.repositories.session_repo import require_active_writable_branch, require_writable_branch
@@ -27,6 +28,13 @@ _REPLY_INTRO = re.compile(
 )
 _BRACKET_TAG_RE = re.compile(r"^[【\[（(][^】\]）)]{1,24}[】\]）)]\s*|\s*[【\[（(][^】\]）)]{1,24}[】\]）)]$")
 _WRAP_PUNCT = "《》「」『』“”\"'!?？！。，,、~～ "
+_SONGBOOK_QUERY = re.compile(
+    r"^(?:你的|本地)?(?:歌单|曲库|歌库|点歌台)[！？!?.。\s]*$"
+    r"|(?:看|查|列|给|展示|分享|发|有).{0,6}(?:歌单|曲库|歌库|点歌台)"
+    r"|(?:歌单|曲库|歌库|点歌台).{0,12}(?:有|吗|呢|[？?])|(?:什么|哪些|哪几|多少)(?:首)?(?:歌|曲)"
+    r"|(?:唱|哼|点)(?:什么|哪些|哪几|多少)|会唱.{0,30}(?:吗|么|[?？])"
+    r"|\b(?:song ?list|what songs (?:can|do) you sing)\b", re.I,
+)
 
 
 def _clean_song_title(title: str) -> str:
@@ -224,17 +232,20 @@ def _target_lyric(turn, songs):
 
 
 def prepare_song_turn(db, songs, prefs, *, character_id, session_id, branch_id, cutoff, history,
-                      request, turn_source, continuation=False):
+                      request, turn_source, continuation=False, history_enabled=True):
     """Resolve once before prompting. Recheck the character-wide quota in the writer."""
     names = {song["id"]: song_match_names(song) for song in songs}
     turn = SongTurn(request=request)
     with db.connect() as conn:
-        last = conn.execute("""SELECT song_id,title,mode,start_s,end_s,outcome,played_s,issued_at
-            FROM song_performances WHERE character_id=? AND session_id=? AND branch_id=?
-            AND outcome<>'' AND played_s>0 AND (? IS NULL OR seq<?)
-            ORDER BY issued_at DESC LIMIT 1""",
-            (character_id, session_id, branch_id, cutoff, cutoff)).fetchone()
-        turn.previous = dict(last) if last else None
+        if history_enabled:
+            last = conn.execute("""SELECT song_id,title,mode,start_s,end_s,outcome,played_s,issued_at
+                FROM song_performances WHERE character_id=? AND session_id=? AND branch_id=?
+                AND outcome<>'' AND played_s>0 AND (? IS NULL OR seq<?)
+                ORDER BY issued_at DESC LIMIT 1""",
+                (character_id, session_id, branch_id, cutoff, cutoff)).fetchone()
+            turn.previous = dict(last) if last else None
+        else:
+            history = [request] if request else []
         if turn_source == "chat" and not continuation and request:
             interpret_request(turn, names)
         if not songs or continuation or turn_source not in ("chat", "proactive"):
@@ -246,12 +257,13 @@ def prepare_song_turn(db, songs, prefs, *, character_id, session_id, branch_id, 
             target = next((song for song in songs if song["id"] == turn.target_id), None)
             if target and turn.mode in ("acapella", "hum") and target["kind"] == "song" and not target.get("vocal_audio"):
                 turn.reason = "这首没有可用的清唱音轨，先说明，别直接播放带伴奏版本。"
-        elif (not turn.reason and cutoff is None and prefs.get("spontaneous_enabled", True)
+        elif (history_enabled and not turn.reason and not _SONGBOOK_QUERY.search(request)
+              and cutoff is None and prefs.get("spontaneous_enabled", True)
               and suitable_for_spontaneous(history, turn_source)
               and any(song.get("allow_spontaneous", True) and (song.get("vocal_audio") or song["kind"] == "hum_clip")
                       and turn.preferences.get(song["id"], True) for song in songs)):
             now = time.time()
-            turn.spontaneous = ((not last or last["issued_at"] <= now - 15 * 60)
+            turn.spontaneous = ((not turn.previous or turn.previous["issued_at"] <= now - 15 * 60)
                                 and spontaneous_available(conn, character_id,
                                                           prefs.get("spontaneous_cooldown_min", DEFAULT_COOLDOWN_MIN), now))
     return turn
@@ -294,19 +306,83 @@ def unavailable_song_notice(turn, reply, tagged):
     return "没有匹配的歌曲或片段，本次没有开始演唱。"
 
 
-def songbook_prompt(songs, prefs, turn=None):
+def _song_choices(songs, turn, browsing):
+    """Keep the original indices used by resolve_song_by_ref, even when filtering or reordering."""
+    if turn.target_id:
+        return [(i, s) for i, s in enumerate(songs, 1) if s["id"] == turn.target_id]
+    if browsing:
+        names = {s["id"]: song_match_names(s) for s in songs}
+        quoted = {title.strip().casefold() for title in re.findall(r"《([^》]+)》", turn.request)}
+        if quoted:
+            return [(i, s) for i, s in enumerate(songs, 1)
+                    if any(name.casefold() in quoted for name in names[s["id"]])]
+        hits = set(named_songs(turn.request, names))
+        return [(i, s) for i, s in enumerate(songs, 1) if not hits or s["id"] in hits]
+    choices = []
+    for i, song in enumerate(songs, 1):
+        if not turn.preferences.get(song["id"], True):
+            continue
+        if turn.spontaneous and not song.get("allow_spontaneous", True):
+            continue
+        if ((turn.spontaneous or turn.mode in ("acapella", "hum"))
+                and song["kind"] != "hum_clip" and not song.get("vocal_audio")):
+            continue
+        choices.append((i, song))
+    return sorted(choices, key=lambda pair: not turn.preferences.get(pair[1]["id"]))
+
+
+def _song_index_prompt(guide, choices, turn, budget):
+    """Fit whole JSON records. A large alias list cannot hide the requested recording."""
+    prefix = "\n".join(guide) + "\n["
+    if estimate_tokens_offline(prefix + "]") >= budget:
+        return ""
+    rows = []
+    for no, song in choices:
+        modes = (["hum"] if song["kind"] == "hum_clip" else
+                 ["full", "acapella"] if song.get("vocal_audio") else ["full"])
+        item = {"no": no, "曲名": song["title"], "模式": modes,
+                "允许自发": song.get("allow_spontaneous", True)}
+        if song["id"] in turn.preferences:
+            item["对方明确说过"] = "喜欢" if turn.preferences[song["id"]] else "不想听，未点名时避开"
+        if song.get("aliases"):
+            item["别名"] = song["aliases"]
+        while True:
+            row = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            if estimate_tokens_offline(prefix + ",".join([*rows, row]) + "]") <= budget:
+                rows.append(row)
+                break
+            if not item.pop("别名", None):
+                if rows:
+                    return prefix + ",".join(rows) + "]"
+                break
+    return prefix + ",".join(rows) + "]" if rows else ""
+
+
+def songbook_prompt(songs, prefs, turn=None, *, budget=1500):
     turn = turn or SongTurn()
+    if budget <= 0:
+        return ""
+
+    def fit(*options):
+        return next((s for s in options if estimate_tokens_offline(s) <= budget), "")
+
+    browsing = not turn.allowed and not turn.reason and bool(_SONGBOOK_QUERY.search(turn.request))
+    decline = "本轮别演唱或承诺播放。"
     if not songs:
-        return "当前歌单为空，坦白说暂时没法唱，不要承诺播放或输出演唱标签。" if turn.explicit else ""
-    index = [{"no": idx, "曲名": s["title"], "别名": s.get("aliases", []),
-              "模式": (["hum"] if s["kind"] == "hum_clip" else ["full", "acapella"] if s.get("vocal_audio") else ["full"]),
-              "允许自发": s.get("allow_spontaneous", True),
-              **({"对方明确说过": "喜欢" if turn.preferences[s["id"]] else "不想听，未点名时避开"}
-                 if s["id"] in turn.preferences else {})} for idx, s in enumerate(songs, 1)]
+        return fit("当前歌单为空，坦白说暂时没法唱，不要承诺播放或输出演唱标签。", decline) if turn.explicit or browsing else ""
+    if not turn.allowed and not browsing:
+        if turn.reason:
+            return fit(turn.reason + decline, decline)
+        return fit("这轮不演唱，照常聊。不要承诺播放或输出演唱标签。")
+
+    choices = _song_choices(songs, turn, browsing)
+    if not choices:
+        return fit("歌单中未找到符合要求的曲目，别换歌。" + decline, decline)
     guide = ["【本地歌单】别主动发起猜歌、接唱或合唱。别编造共同经历、对方的品味或听众反应。"]
-    if not turn.allowed:
-        guide.append(turn.reason or "这轮不演唱，照常聊。")
-        guide.append("不要说马上唱、等我找找等让人等待的话，也不要输出演唱标签。")
+    if not turn.target_id:
+        guide.append("以下可能仅列出部分曲目，未列出的歌需按曲名确认。")
+    if browsing:
+        guide.append(f"歌单共 {len(songs)} 首。这轮不演唱，不要承诺播放或输出演唱标签。")
     else:
         guide.append("只有对方要求演唱或点歌才可以选正式唱 full。清唱用 acapella，哼唱用 hum。"
                      "找不到指定歌、版本或歌词片段就直说，先确认，不替换、不承诺、不输出演唱标签。"
@@ -316,8 +392,7 @@ def songbook_prompt(songs, prefs, turn=None):
             guide.append("只有非常合拍才可顺口哼一小段或轻唱两句，限允许自发的曲目，不用收尾。")
         else:
             if turn.target_id:
-                no = next(i for i, song in enumerate(songs, 1) if song["id"] == turn.target_id)
-                guide.append(f"本轮点的是编号 {no}。")
+                guide.append(f"本轮点的是编号 {choices[0][0]}。")
             if turn.mode:
                 guide.append(f"对方指定模式 {turn.mode}。")
             if (intent_label(turn.request, False) == "chat" and re.search(r"边唱边聊|间奏|前奏", turn.request)
@@ -327,7 +402,13 @@ def songbook_prompt(songs, prefs, turn=None):
             if intent_label(turn.request, False) == "chat" and turn.mode not in ("full", "hum"):
                 guide.append("只有清唱后确实需要接话时，可写 [sing:编号|mode:acapella|after:收尾短句]。"
                              "收尾沿用聊天情绪，轻声口语一句，不加标签、不追问。哼唱、睡前或对方想安静时省略 after。")
-    return "\n".join([*guide, json.dumps(index, ensure_ascii=False, separators=(",", ":"))])
+    prompt = _song_index_prompt(guide, choices, turn, budget)
+    if not prompt and turn.explicit:
+        no, target = choices[0]
+        mode = "hum" if target["kind"] == "hum_clip" else turn.mode or "full"
+        tag = f"点歌仅用 [sing:{no}|mode:{mode}]"
+        return fit(f"{json.dumps(target['title'], ensure_ascii=False)} {tag}", tag, decline)
+    return prompt or fit(decline)
 
 
 def issue_song_cue(rt, cue, *, character_id, session_id, branch_id, playback_client, turn_id=None, epoch=None,

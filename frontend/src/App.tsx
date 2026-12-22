@@ -6,6 +6,8 @@ import { ComposerBar } from "./components/ComposerBar";
 import { CornerPetWidget } from "./components/CornerPetWidget";
 import { GalgameStageView } from "./components/GalgameStageView";
 import { MessageList } from "./components/MessageList";
+import { ChatMemoryDialog } from "./components/ChatMemoryDialog";
+import { discardMemoryLink, placeMemoryLink, type MemoryAction, type MemoryLink } from "./state/memoryLink";
 import { ModelSetupPrompt } from "./components/ModelSetupPrompt";
 import { prepareCharacterExtras, type ExtraFailure } from "./services/characterExtras";
 import { PromptInspectorModal } from "./components/PromptInspectorModal";
@@ -418,6 +420,35 @@ export function App() {
   }
   const isRemote = remoteSession.remote;
   const canManageHistory = !isRemote || remoteSession.permission === "full_control";
+  const [memoryAction, setMemoryAction] = useState<MemoryAction | null>(null);
+  const canOpenLibrary = !!activeSession?.is_primary_companion && !activeSession.is_test_session &&
+    canManageHistory && !remoteLocked && !switchingCharacterSignal.value && !!config &&
+    config.memory_settings?.engine_version !== "legacy";
+  const sourceMatches = (action: MemoryAction) => canOpenLibrary && activeSession &&
+    activeSession.id === action.message.session_id && activeSession.active_branch_id === action.message.branch_id &&
+    messages.some(m=>m.id===action.message.id && !m.is_hidden && m.swipes.some(s=>
+      s.swipe_index===m.active_swipe_index && s.id===action.swipe.id && s.display_text===action.swipe.display_text));
+  const activeMemorySource = memoryAction && sourceMatches(memoryAction) ? memoryAction : null;
+  useLayoutEffect(()=>{
+    if (!activeMemorySource && memoryAction) setMemoryAction(null);
+    if (!settingsOpen || !canOpenLibrary) discardMemoryLink();
+  },[memoryAction,activeMemorySource,settingsOpen,canOpenLibrary]);
+  const openLibrary = (link: MemoryLink) => {
+    if (!canOpenLibrary || !activeSession || !currentSession()) return;
+    placeMemoryLink(activeSession.character_id,activeSession.id,link);
+    setMemoryAction(null);
+    setSettingsTab("memory");
+    setSettingsOpen(true);
+  };
+  const onMemoryAction = (action: MemoryAction) => {
+    if (!sourceMatches(action)) return;
+    const text = action.selected || action.swipe.display_text.trim();
+    if (action.mode === "draft" && text.length <= 2000) {
+      openLibrary({kind:"draft",id:"",text,message_id:action.message.id,swipe_id:action.swipe.id});
+    } else {
+      setMemoryAction(action);
+    }
+  };
   const preloadAsr = !!config && !isRemote && !voiceHint && !health?.safe_mode && health?.asr_ready === true &&
     config.voice_settings?.asr_preload !== false && isDesktopApp();
   useEffect(() => {
@@ -926,6 +957,7 @@ export function App() {
         {effectiveLayoutMode === "galgame" ? (
           <GalgameStageView
             canManageHistory={canManageHistory}
+            onMemoryAction={onMemoryAction}
             key={`galgame-${scope}`}
             messages={messages}
             streamingMsgId={streamingMsgIdSignal.value}
@@ -979,6 +1011,7 @@ export function App() {
           />
         ) : (
         <MessageList
+          onMemoryAction={onMemoryAction}
           canManageHistory={canManageHistory}
           key={scope}
           messages={messages}
@@ -1159,6 +1192,10 @@ export function App() {
       {activeSession && (
         <PromptInspectorModal open={inspectorOpen} sessionId={activeSession.id} draftText={composerDraft.value.text} attachments={composerDraft.value.attachments} onClose={() => setInspectorOpen(false)} />
       )}
+
+      {activeSession && activeMemorySource &&
+        <ChatMemoryDialog action={activeMemorySource} close={()=>setMemoryAction(null)}
+          open={openLibrary} character={activeSession.character_id}/>}
 
       {(config || (settingsOpen && settingsTab === "diagnostics")) && (
         <SettingsDrawer

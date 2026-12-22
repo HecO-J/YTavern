@@ -20,6 +20,7 @@ export interface MemoryPromise {
   status: "pending" | "notified" | "resolved" | "expired";
 }
 export interface LivingStatus {
+  library_version?: number;
   primary_memory_enabled?: boolean;
   character_id: string; primary_session_id: string; primary_branch_id: string;
   last_settled_seq: number; last_extracted_seq: number; pending_retry_count: number; next_retry_after: string;

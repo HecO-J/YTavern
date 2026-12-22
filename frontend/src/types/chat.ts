@@ -124,6 +124,7 @@ export interface RetrievalCandidate {
 }
 
 export interface RetrievalInspection {
+  flow?: import("./context").RecallTrace;
   mode: string;
   elapsed_ms: number;
   query: string;
@@ -135,6 +136,17 @@ export interface RetrievalInspection {
 }
 
 export interface PromptInspectResponse {
+  context_budget?: {
+    target: number;
+    input_limit: number;
+    estimated_input: number;
+    retained_user_messages: number;
+    removed_for_window: number;
+    removed_for_capacity: number;
+    summary_pending: boolean;
+    song_reduced: boolean;
+    plugin_omitted: boolean;
+  } | null;
   model_id: string;
   provider_type: string;
   token_scale: number;

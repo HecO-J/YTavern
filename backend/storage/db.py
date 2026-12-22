@@ -373,6 +373,8 @@ class TavernDB:
             upgrade_sleep_columns(conn)
             from backend.storage.repositories.promise_delivery import upgrade_delivery_state
             upgrade_delivery_state(conn)
+            from backend.storage.repositories.library_schema import upgrade_library
+            upgrade_library(conn)
             # Repair a cursor left on a former primary by an older version of automatic election.
             for row in mismatched_primary_cursors(conn):
                 bind_companion_timeline(conn, *row)

@@ -10,7 +10,7 @@ from backend.llm.failures import model_failure
 from backend.llm.base import AdapterCapabilities, ConnectionProfile, GenerationParams, LLMAdapter, StreamChunk
 from backend.llm.transport import (
     TagThoughtSplitter, apply_generation_options, build_async_client, format_http_error, iter_sse_data_lines, read_error_prefix,
-    split_system_context,
+    merge_usage_counts, split_system_context,
 )
 
 
@@ -99,11 +99,16 @@ class GeminiAdapter(LLMAdapter):
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
 
-        apply_generation_options(payload, {**profile.extra_body, **params.extra_params}, messages,
-                                 {"contents", "systemInstruction"})
+        # Partial overrides must not drop the output budget used when fitting the input.
+        for options in (profile.extra_body, params.extra_params):
+            overrides = options.get("generationConfig")
+            if isinstance(overrides, dict):
+                gen_cfg.update((key, value) for key, value in overrides.items() if value is not None)
+            apply_generation_options(payload, options, messages, {"contents", "systemInstruction", "generationConfig"})
 
         tag_mode = TagThoughtSplitter()
         finish_reason = ""
+        usage: dict[str, int] = {}
         try:
             async with await asyncio.to_thread(build_async_client, profile.timeout_s, profile.proxy_url) as client:
                 async with client.stream("POST", url, headers=headers, json=payload) as resp:
@@ -124,13 +129,21 @@ class GeminiAdapter(LLMAdapter):
                         if error is not None or blocked:
                             yield StreamChunk(kind="error", error_message=model_failure(error or "blocked").detail)
                             return
-                        um = obj.get("usageMetadata") or {}
-                        if um:
+                        if obj.get("usageMetadata"):
+                            merge_usage_counts(usage, obj["usageMetadata"], "promptTokenCount", "cachedContentTokenCount",
+                                               "toolUsePromptTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
+                                               "totalTokenCount")
+                            # The prompt already includes cached content. Thinking is separate from candidates.
+                            prompt = usage.get("promptTokenCount", 0)
+                            input_tokens = prompt + usage.get("toolUsePromptTokenCount", 0)
+                            output_tokens = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+                            if prompt:
+                                output_tokens = max(output_tokens, usage.get("totalTokenCount", 0) - input_tokens)
                             yield StreamChunk(
                                 kind="usage",
-                                prompt_tokens=int(um.get("promptTokenCount") or 0),
-                                cached_tokens=int(um.get("cachedContentTokenCount") or 0),
-                                completion_tokens=int(um.get("candidatesTokenCount") or 0),
+                                prompt_tokens=input_tokens,
+                                cached_tokens=min(prompt, usage.get("cachedContentTokenCount", 0)),
+                                completion_tokens=output_tokens,
                             )
 
                         cands = obj.get("candidates") or []

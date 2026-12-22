@@ -9,6 +9,12 @@ from backend.avatar.base import DEFAULT_AVATAR_SETTINGS
 from backend.remote.models import DEFAULT_REMOTE_SETTINGS
 
 DEFAULT_QUICK_REPLIES: List[Dict[str, Any]] = []
+BRIDGE_SUMMARY_CHARS = 500
+
+DEFAULT_RECALL_FLOW = {
+    "nodes": [{"id": "in", "type": "source"}, {"id": "out", "type": "sink"}],
+    "edges": [["in", "out"]],
+}
 
 RETRIEVAL_WEIGHTS = {
     "hybrid_semantic": 0.58, "hybrid_fts": 0.17, "hybrid_recency": 0.13, "hybrid_importance": 0.12,
@@ -228,12 +234,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "memory_settings": {
         "engine_version": "v2",
         "idle_sleep_minutes": 45,
-        "max_window_tokens": 10000,
-        "max_window_turns": 40,
+        "context_policy_version": 1,
+        "max_context_tokens": 32000,
+        "max_window_tokens": 16000,
+        "max_window_turns": 80,
         "min_keep_turns_v2": 6,
         "seed_memory_enabled": True,
         "revisit_thought_enabled": False,
         "retrieval_weights": deepcopy(RETRIEVAL_WEIGHTS),
+        "recall_flow": deepcopy(DEFAULT_RECALL_FLOW),
         "min_keep_turns": 8,
         "max_keep_turns": 24,
         "recent_capsule_limit": 4,

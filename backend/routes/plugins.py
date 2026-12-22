@@ -46,6 +46,8 @@ async def export_bundle(plugin_id: str, request: Request, body: Export):
 
 @router.delete("/{plugin_id}")
 async def uninstall(plugin_id: str, request: Request, purge_data: bool = False):
+    if purge_data and (request.scope.get("tavern_remote_listener") or request.scope.get("tavern_remote_device")):
+        raise HTTPException(403, "请在本机卸载并清除角色数据")
     async with operation(request) as manager:
         return await manager.uninstall_plugin(plugin_id, purge_data=purge_data, request=request)
 

@@ -19,6 +19,7 @@ from backend.memory.impressions import faded_text
 from backend.memory.conversation import conversational_mode, invites_personal_update, joint_recollection
 from backend.memory.living_corpus import LOW_MOOD_ANCHORS, LivingCorpora
 from backend.memory.mood_context import mood_observation
+from backend.memory.recall_flow import DEFAULT_RECALL_FLOW, apply_recall_flow
 from backend.memory.recall_evidence import (
     asks_about_avoided_name, mentions_name_boundary, partner_assignment, requested_values,
 )
@@ -27,7 +28,7 @@ from backend.memory.retriever import _tokenize_zh
 from backend.prompt.living_memory import HISTORY_LABEL, parse_time, recall_line
 from backend.prompt.preset_manager import estimate_tokens_offline
 from backend.storage.repositories.recall_turns import signature
-from backend.storage.repositories.sleep_repo import AfterglowReader, recall_origin
+from backend.storage.repositories.sleep_repo import recall_origin
 
 
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
@@ -190,7 +191,7 @@ def _item_signature(row):
     return signature([row.get(name) for name in ("character_id", "source_type", "id", "created_at",
                       "category", "text_full", "embed_text", "topic_cluster", "cue_tags_json",
                       "subject_scope", "evidence_refs_json", "event_year", "event_date", "source_date",
-                      "superseded_by", "confidence", "is_archived_dormant", "text_fuzzy", "user_locked", "cue_policy")])
+                      "superseded_by", "historical", "confidence", "is_archived_dormant", "text_fuzzy", "user_locked", "cue_policy")])
 
 
 @dataclass(frozen=True)
@@ -321,7 +322,7 @@ def _blocked(row, usage, turn, historical, now, low_mood):
         return "low_confidence"
     if row["is_archived_dormant"]:
         return "dormant"
-    if row["superseded_by"] and not historical:
+    if (row["superseded_by"] or row.get("historical")) and not historical:
         return "superseded"
     if usage["cooldown_until_turn"] > turn:
         return "cooldown"
@@ -364,7 +365,7 @@ def _score(row, usage, sem, pos, now, live_count, weights):
     else:
         score = weights["fts_only_fts"]*fts + weights["fts_only_recency"]*recency + weights["fts_only_importance"]*importance + bias
     return {"id": row["id"], "source_type": row["source_type"], "topic_cluster": row["topic_cluster"],
-            "text_preview": row["text_full"][:120],
+            "text_preview": row["text_full"][:120], "category": row["category"],
             "sem_norm": sem, "fts_pos": pos, "fts_norm": fts, "recency_factor": recency,
             "importance_norm": importance, "source_bias": bias, "final_score": score,
             "threshold": .42 if has_vector else .30, "via": "direct"}
@@ -406,7 +407,7 @@ def _current_revision(index, order, evidence, sims, blocked, turn, now, low_mood
     if evidence[old] < .50 or blocked.get(old) != "superseded":
         return None, None
     row = index.rows[old]
-    if (row["topic_cluster"] in ("", "general")
+    if (not row["superseded_by"] or row["topic_cluster"] in ("", "general")
             or (retry and row["storage_id"] not in retry.candidates)
             or _blocked(row, index.usage[row["storage_id"]], turn, True, now, low_mood)):
         return None, None
@@ -788,7 +789,7 @@ def _rank(index, query_vector, terms, latest_user, now, turn, period, low_mood, 
                                               matched_terms=specific_terms - _VAGUE_CUES, question=latest_user))):
             memory.update(text_full=impression, impression=True, event_date=None, event_year=None,
                           source_date="", created_at="")
-        if row["superseded_by"]:
+        if row["superseded_by"] or row.get("historical"):
             memory["historical"] = True
             memory["text_full"] = HISTORY_LABEL + memory["text_full"]
         return memory
@@ -868,7 +869,7 @@ def _rank(index, query_vector, terms, latest_user, now, turn, period, low_mood, 
             if index.rows[p].get("cue_policy") == "focused" or (titles and not has_evidence(p)):
                 continue
             row = index.rows[p]
-            if row["superseded_by"] or row["topic_cluster"] in topics:
+            if row["superseded_by"] or row.get("historical") or row["topic_cluster"] in topics:
                 continue
             if not (event_cues.intersection(index.cues[p]) or independent_terms.intersection(index.tokens[p])):
                 continue
@@ -904,10 +905,11 @@ def _rank(index, query_vector, terms, latest_user, now, turn, period, low_mood, 
                     diagnostics["known_context"] = _reported_context(row["text_full"], cues)
                 hint_root = p
                 break
-    diagnostics["candidates"] = [scores[p] for p in sorted(scores, key=order)]
-    diagnostics["blocked"] = [{"id": index.rows[p]["id"], "source_type": index.rows[p]["source_type"], "reason": reason}
-                               for p, reason in sorted(blocked.items()) if p in scores]
-    injected = list(chosen)
+    # The user graph can only narrow the already-safe, budgeted selections.
+    # Filter before forming usage writes and retry receipts, treating a time
+    # comparison as one selection with two independently verified source rows.
+    flow = (settings or {}).get("recall_flow", DEFAULT_RECALL_FLOW)
+    items = []
     for p, memory in zip(chosen, output):
         if p == revision_match:
             scores[p]["via"] = "revision"
@@ -915,11 +917,32 @@ def _rank(index, query_vector, terms, latest_user, now, turn, period, low_mood, 
                   "impression": memory.get("impression", False),
                   "subject_scope": memory["subject_scope"]}
         if p in paired:
-            injected.append(paired[p])
             previous = memory["previous"]
             detail.update(previous_id=previous["id"], previous_origin=previous["origin"],
                           text_full=previous["text_full"] + "\n" + memory["text_full"])
-        diagnostics["selected"].append(detail)
+        items.append(detail)
+    kept, diagnostics["flow"] = apply_recall_flow(flow, items)
+    if len(kept) != len(chosen):
+        for i, p in enumerate(chosen):
+            if i not in kept:
+                blocked[p] = "flow_filtered"
+                if p in paired:
+                    blocked[paired[p]] = "flow_filtered"
+        chosen = [chosen[i] for i in kept]
+        output = [output[i] for i in kept]
+        if not any(scores[p]["via"] == "association" for p in chosen):
+            association_root = None
+        diagnostics["missing_requested_detail"] = bool(values and not chosen)
+    # A missing-detail hint must not reintroduce facts from a filtered source.
+    if hint_root is not None and not apply_recall_flow(flow, [scores[hint_root]])[0]:
+        hint_root = None
+        for key in ("known_subject", "known_context", "earlier_context"):
+            diagnostics.pop(key, None)
+    diagnostics["selected"] = [items[i] for i in kept]
+    diagnostics["candidates"] = [scores[p] for p in sorted(scores, key=order)]
+    diagnostics["blocked"] = [{"id": index.rows[p]["id"], "source_type": index.rows[p]["source_type"], "reason": reason}
+                               for p, reason in sorted(blocked.items()) if p in scores]
+    injected = chosen + [paired[p] for p in chosen if p in paired]
     if capture is not None:
         # A root can justify a detail without itself meeting the user's requested value.
         basis = [p for p in (association_root, hint_root) if p is not None and p not in injected]
@@ -939,7 +962,6 @@ class LivingMemoryRetriever:
     def __init__(self, repo, embedder):
         self.repo, self.embedder = repo, embedder
         self.corpora = LivingCorpora(repo, embedder)
-        self._afterglow = AfterglowReader(repo.db)
         self._impression = None
 
     def activate(self, pack, *, seed_enabled=True):
@@ -952,12 +974,10 @@ class LivingMemoryRetriever:
     def close(self):
         self._impression = None
         self.corpora.close()
-        self._afterglow.clear(close=True)
 
     def clear(self):
         self._impression = None
         self.corpora.clear()
-        self._afterglow.clear()
 
     def _low_mood(self, pack, qvec, now, seed_only, session_id, branch_id):
         anchors = self.corpora.anchors
@@ -965,14 +985,14 @@ class LivingMemoryRetriever:
             return True
         if seed_only:
             return False
-        stamp = self._afterglow.negative_until(pack.id, session_id, branch_id)
+        stamp = self.corpora.reader.negative_until(pack.id, session_id, branch_id)
         expires = parse_time(stamp, now) if stamp else None
         return expires is not None and expires > now
 
     def retrieve(self, pack, draft_list, *, current_turn, now=None, read_only=True, seed_only=False,
                  turn_source="chat", proactive_hint="", seed_enabled=True, token_scale=1.0,
                  session_id="", branch_id="", defer_write=False, settings=None, track_request=False,
-                 retry_selection=None):
+                 retry_selection=None, prepare_vectors=True):
         started = perf_counter()
         now = (now or datetime.now().astimezone()).astimezone()
         query, latest_user, observation, evidence_text = _query_parts(draft_list, turn_source, proactive_hint)
@@ -988,7 +1008,8 @@ class LivingMemoryRetriever:
             terms = _tokenize_zh(query)
             # Keep the original token too, for older rows with the same merged segmentation.
             terms += [word[:-1] for word in terms if _NAME_VERB.fullmatch(word) and word+"的" in evidence_text]
-            with self.corpora.open(pack, seed_enabled, seed_only=seed_only) as (index, revision):
+            with self.corpora.open(pack, seed_enabled, seed_only=seed_only,
+                                   prepare_vectors=prepare_vectors) as (index, revision):
                 diagnostics = empty_diagnostics()
                 diagnostics.update(query=query, source_counts=dict(index.source_counts), matrix_rows=len(index.positions))
                 hybrid = qvec is not None and diagnostics["matrix_rows"] > 0
@@ -996,8 +1017,12 @@ class LivingMemoryRetriever:
                 low_mood = self._low_mood(pack, mood_vector, now, seed_only, session_id, branch_id)
                 retry = capture = None
                 if track_request:
-                    query_digest = signature([QUERY_PREFIX, query, latest_user, observation, evidence_text,
-                                              turn_source, seed_enabled, _weights(settings)])
+                    inputs = [QUERY_PREFIX, query, latest_user, observation, evidence_text,
+                              turn_source, seed_enabled, _weights(settings)]
+                    policy = (settings or {}).get("recall_flow", DEFAULT_RECALL_FLOW)
+                    if policy != DEFAULT_RECALL_FLOW:
+                        inputs.append(policy)
+                    query_digest = signature(inputs)
                     model = self.embedder.model_name
                     if isinstance(retry_selection, dict) and retry_selection.get("query") == query_digest:
                         retry = _verified_selection(index, retry_selection, model, qvec is None and evidence_vector is None)

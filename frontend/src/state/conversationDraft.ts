@@ -71,6 +71,10 @@ export function closeConversationDraft(): void {
   showDraft("", empty());
 }
 
+export function peekConversationDraft(characterId: string, sessionId: string | null): Draft {
+  return sessionId && activeKey === draftKey(characterId, sessionId) ? composerDraft.peek() : empty();
+}
+
 export function updateComposerDraft(patch: Partial<Draft>): void {
   if (activeKey) save(activeKey, { ...composerDraft.peek(), ...patch });
 }

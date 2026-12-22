@@ -12,6 +12,7 @@ from backend.llm.failures import model_failure
 from backend.llm.base import AdapterCapabilities, ConnectionProfile, GenerationParams, LLMAdapter, StreamChunk
 from backend.llm.transport import (
     TagThoughtSplitter, apply_generation_options, build_async_client, format_http_error, iter_sse_data_lines, read_error_prefix,
+    merge_usage_counts,
 )
 
 
@@ -128,6 +129,7 @@ class OpenAICompatAdapter(LLMAdapter):
 
         finish_reason = ""
         emitted_chars = 0
+        totals: dict[str, int] = {}
         async for data_str in iter_sse_data_lines(resp):
             if data_str == "[DONE]":
                 finish_reason = finish_reason or "stop"
@@ -142,14 +144,15 @@ class OpenAICompatAdapter(LLMAdapter):
                 return
             usage = obj.get("usage")
             if isinstance(usage, dict):
-                p_tok = int(usage.get("prompt_tokens") or 0)
-                c_tok = int(usage.get("completion_tokens") or 0)
-                cached = int(
-                    usage.get("prompt_cache_hit_tokens")
-                    or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                    or 0
-                )
-                yield StreamChunk(kind="usage", prompt_tokens=p_tok, cached_tokens=cached, completion_tokens=c_tok)
+                merge_usage_counts(totals, usage, "prompt_tokens", "completion_tokens",
+                                   "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+                merge_usage_counts(totals, usage.get("prompt_tokens_details"), "cached_tokens")
+                cached = totals.get("prompt_cache_hit_tokens") or totals.get("cached_tokens", 0)
+                prompt = totals.get("prompt_tokens", 0)
+                if not prompt and "prompt_cache_hit_tokens" in totals and "prompt_cache_miss_tokens" in totals:
+                    prompt = totals["prompt_cache_hit_tokens"] + totals["prompt_cache_miss_tokens"]
+                yield StreamChunk(kind="usage", prompt_tokens=prompt, cached_tokens=min(prompt, cached),
+                                  completion_tokens=totals.get("completion_tokens", 0))
 
             choices = obj.get("choices") or []
             if not choices:

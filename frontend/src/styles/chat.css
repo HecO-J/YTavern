@@ -1777,6 +1777,10 @@ html[data-desktop-mode="mini"] .bubble { padding: .35rem .65rem; font-size: .9re
   color: var(--text-primary);
 }
 .floor-compact-actions { display: none; }
+dialog.modal-dialog.chat-memory-source { width: min(92vw, 520px); }
+.chat-memory-source .memory-record { padding-block: 4px; }
+.chat-memory-source .memory-record small { color: var(--text-muted); }
+.chat-memory-source textarea { width: 100%; min-width: 0; user-select: text; }
 @media (max-width: 768px) {
   .floor-compact-actions { display: contents; }
 }

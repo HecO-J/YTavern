@@ -499,6 +499,9 @@ html.character-only .galgame-stage-aura {
 }
 
 .galgame-overflow-menu {
+  max-height: min(64dvh, 410px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   position: absolute;
   right: 0;
   bottom: calc(100% + 6px);

@@ -3,6 +3,8 @@ import type {ComponentChildren} from "preact";
 import {livingMemoryApi as memory} from "../../services/apiLivingMemory";
 import type {ItemCategory, MemoryItem, ProfileSlot, SlotType} from "../../types/livingMemory";
 import {ConfirmAction} from "./MemoryMaintenance";
+import {categoryLabels as categories} from "../context/contextFlow";
+export {categories};
 
 export interface MemoryActions {
   character: string;
@@ -14,8 +16,6 @@ export interface MemoryActions {
 
 const slotTypes: Record<SlotType,string> = {hard_fact:"明确事实",taboo:"禁忌",long_term_trait:"长期偏好",reflection:"反思"};
 const slotStates = {draft:"草稿",active:"已生效",superseded:"已替代"};
-export const categories: Record<ItemCategory,string> = {core_fact:"核心事实",milestone:"重要时刻",one_off_event:"一次性事件",
-  background_fact:"背景事实",inside_joke:"共同玩笑"};
 
 export function ProfileEditor({slots, outsidePrimary, ...actions}: MemoryActions & {slots: ProfileSlot[]; outsidePrimary: boolean}) {
   const {character,canEdit,busy,run} = actions;

@@ -266,6 +266,8 @@ class RemoteNotificationBroker:
 class PromiseDelivery:
     commit: Callable[[sqlite3.Connection], bool]
     remote_enabled: Callable[[], bool]
+    character_id: str
+    memory_stamp: tuple
 
 
 class ProactiveScheduler:
@@ -393,6 +395,7 @@ class ProactiveScheduler:
                 promise = due_promise(conn, character_id, session_id, branch_id, wall, scheduled_only=True)
                 if promise is None:
                     return "busy" if occupied else "user_pause"
+            stamp = (rt.db.maintenance.memory_revision(character_id), promise["library_version"])
 
         from backend.services.prompt_service import session_allows_memory
         if not await asyncio.to_thread(session_allows_memory, rt, session_id):
@@ -415,8 +418,9 @@ class ProactiveScheduler:
             return record_delivery(conn, promise, character_id, session_id, branch_id, wall,
                                    prefs.get("proactive_daily_limit", 2))
 
+        delivery = PromiseDelivery(commit_delivery, self._is_remote_enabled_fn, character_id, stamp)
         return await self._submit(rt, session_id, expected_branch_id=branch_id, proactive_hint=promise["content"],
-                                  playback_client="", scheduled_promise=PromiseDelivery(commit_delivery, self._is_remote_enabled_fn))
+                                  playback_client="", scheduled_promise=delivery)
 
     def _latest_message_timestamp(self, rt: Any, session: Dict[str, Any]) -> Optional[Tuple[datetime, bool]]:
         session_id = str(session["id"])

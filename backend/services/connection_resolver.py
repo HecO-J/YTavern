@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional, Tuple
 from backend.llm.base import ConnectionProfile, LLMAdapter
 from backend.core.model_selection import ModelSelectionError, select_provider_model
 from backend.llm.registry import create_llm_adapter
+from backend.prompt.context_budget import positive_limit
 
 
 def get_llm_adapter(provider_type: str) -> LLMAdapter:
@@ -29,6 +30,8 @@ def build_connection_profile(prof_dict: Dict[str, Any]) -> ConnectionProfile:
         thinking_mode=str(prof_dict.get("thinking_mode", "auto")),  # type: ignore[arg-type]
         extra_headers=dict(prof_dict.get("extra_headers") or {}),
         extra_body=dict(prof_dict.get("extra_body") or {}),
+        context_window=positive_limit(prof_dict.get("context_window")),
+        input_token_limit=positive_limit(prof_dict.get("input_token_limit")),
     )
 
 
@@ -62,6 +65,12 @@ def resolve_connection_from_config(
     if mod.get("reasoning_effort"):
         extra_body["reasoning_effort"] = str(mod["reasoning_effort"])
 
+    manual_window = positive_limit(mod.get("context_window_override"))
+    window = manual_window or positive_limit(mod.get("context_window"))
+    input_only = positive_limit(mod.get("input_token_limit"))
+    if protocol == "gemini":
+        input_only = manual_window or input_only or window
+        window = None
     prof_dict = {
         "id": str(prov.get("id") or "deepseek"),
         "name": f"{prov.get('name', 'Provider')} · {mod.get('name', mod.get('id', target_mid))}",
@@ -74,5 +83,9 @@ def resolve_connection_from_config(
         "thinking_mode": str(mod.get("thinking_mode", "auto")),
         "extra_headers": dict(prov.get("extra_headers") or {}),
         "extra_body": extra_body,
+        # The Gemini catalogue exposes an input-only limit. Older saved
+        # catalogues stored that number in the shared context_window field.
+        "context_window": window,
+        "input_token_limit": input_only,
     }
     return prof_dict, build_connection_profile(prof_dict)

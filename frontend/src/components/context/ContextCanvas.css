@@ -1,0 +1,184 @@
+.context-canvas {
+  --cc-ink: var(--text-muted);
+  --cc-paper: color-mix(in srgb, var(--bg-canvas-elevated) 49%, var(--surface-drawer));
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-menu);
+  background: var(--cc-paper);
+  overflow: hidden;
+  isolation: isolate;
+}
+.context-canvas .cc-stage {
+  position: relative;
+  height: clamp(214px, var(--cc-height), 466px);
+  overflow: clip;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+  background-image: radial-gradient(var(--border-hairline) .9px, transparent 1px);
+  background-size: 18px 18px;
+}
+.context-canvas[data-vertical="true"] .cc-stage { height: clamp(240px, var(--cc-height), 678px); }
+.context-canvas[data-full="true"] .cc-stage { min-height: 51dvh; }
+.context-canvas .cc-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+.context-canvas .cc-wires {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  fill: none;
+  stroke: var(--cc-ink);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.cc-wires g:not(.is-active) { stroke-opacity: .64; }
+.cc-wires .is-active { stroke: var(--accent-primary); stroke-width: 2; }
+.cc-wires .cc-preview { stroke: var(--accent-primary); stroke-dasharray: 5 4; stroke-width: 2; pointer-events: none; }
+.cc-wires .cc-hit { stroke: transparent; stroke-width: 18; cursor: pointer; }
+.context-canvas .cc-node {
+  --node-ink: var(--iris-gold);
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow-wrap: anywhere;
+}
+.cc-node[data-tone="source"] { --node-ink: var(--accent-primary); }
+.cc-node[data-tone="output"] { --node-ink: var(--text-ok); }
+.cc-node[data-tone="muted"], .cc-node[data-disabled="true"] { --node-ink: var(--text-muted); }
+.context-canvas .cc-card {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  justify-content: stretch;
+  cursor: grab;
+  color: var(--text-primary);
+  background: var(--surface-menu);
+  border-radius: var(--radius-control);
+  padding: 10px 13px;
+  text-align: start;
+  white-space: normal;
+  font: 400 13px/1.45 var(--font-body);
+  box-shadow: var(--shadow-bubble);
+}
+.context-canvas .cc-stage button:active:not(:disabled) { transform: none; }
+.context-canvas .cc-stage:active, .context-canvas .cc-card:active { cursor: grabbing; }
+.context-canvas .cc-card[aria-pressed="true"] {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 17%, transparent), var(--shadow-bubble);
+}
+.context-canvas .cc-node[data-disabled="true"] .cc-card { border-style: dashed; background: var(--bg-canvas); }
+.context-canvas .cc-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font: 600 15px/1.45 var(--font-display);
+}
+.cc-title .ui-icon {
+  width: 23px;
+  height: 23px;
+  padding: 4px;
+  border-radius: var(--radius-check);
+  color: var(--node-ink);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.cc-node .cc-hint { color: var(--text-muted); font-size: 12px; }
+.cc-node .cc-result { color: var(--node-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.cc-node[data-compact="true"] .cc-title { font-size: 14px; }
+.cc-node[data-compact="true"] .cc-title .ui-icon { display: none; }
+.context-canvas .cc-node[data-compact="true"] .cc-card { padding: 9px; gap: 4px; }
+.context-canvas[data-dense="true"] .cc-node .cc-card { padding-block: 7px; gap: 2px; }
+.cc-node[data-inline="true"] .cc-card { grid-template-columns: 1fr fit-content(50%); }
+.cc-node[data-inline="true"] .cc-hint { grid-column: 1 / -1; }
+.cc-node[data-inline="true"] .cc-result { grid-area: 1 / 2; text-align: end; }
+.context-canvas .cc-port, .context-canvas .cc-plus {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  margin: -15px 0 0 -15px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  color: var(--node-ink);
+  background: transparent;
+  cursor: crosshair;
+}
+.context-canvas .cc-port::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  border: 2px solid currentColor;
+  box-shadow: 0 0 0 1px var(--surface-menu);
+  border-radius: 50%;
+  background: var(--surface-menu);
+}
+.context-canvas .cc-input { top: 50%; left: 0; }
+.context-canvas .cc-output { top: 50%; left: 100%; }
+.context-canvas[data-vertical="true"] .cc-node:not([data-side="true"]) .cc-input { top: 0; left: 50%; }
+.context-canvas[data-vertical="true"] .cc-node:not([data-side="true"]) .cc-output { top: 100%; left: 50%; }
+.context-canvas .cc-output::before { background: currentColor; }
+.cc-node[data-available="true"] .cc-input::before,
+.context-canvas .cc-port:hover::before, .context-canvas .cc-port[aria-pressed="true"]::before {
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--text-ok) 24%, transparent);
+  color: var(--text-ok);
+  background: currentColor;
+}
+.context-canvas .cc-plus {
+  background: var(--surface-menu);
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-bubble);
+  cursor: pointer;
+}
+.context-canvas .cc-plus:hover:not(:disabled) { color: var(--accent-primary); border-color: currentColor; }
+.context-canvas .cc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px 10px;
+  color: var(--text-muted);
+  font: 400 12px/1.45 var(--font-body);
+  text-align: end;
+}
+.context-canvas .cc-toolbar > span { flex: 1 1 108px; }
+.context-canvas .cc-error { color: var(--text-danger); }
+.context-canvas .cc-buttons {
+  display: flex;
+  flex: none;
+  padding: 1px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-menu);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-bubble);
+}
+.context-canvas .cc-buttons button {
+  min-width: 32px;
+  padding: 4px 6px;
+  min-height: 31px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-primary);
+}
+.context-canvas .cc-buttons button:hover { background: var(--accent-soft); }
+.context-canvas .cc-buttons button:first-child { font-size: 18px; }
+@media (pointer: coarse) {
+  .context-canvas .cc-buttons button { min-height: 40px; min-width: 37px; }
+  .context-canvas .cc-plus::after { content: ""; position: absolute; inset: -6px; }
+}
+@media (forced-colors: active) {
+  .context-canvas .cc-card[aria-pressed="true"] { outline: 2px solid Highlight; }
+  .context-canvas .cc-wires { stroke: CanvasText; }
+  .context-canvas .cc-wires .is-active { stroke: Highlight; }
+}

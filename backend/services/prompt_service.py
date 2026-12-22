@@ -5,31 +5,34 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.attachments.registry import hydrate_message_attachments
 from backend.core.asset_store import list_domain_assets, resolve_asset_read_path
 from backend.core.character_pack import CharacterPack, resolve_pack_card_path
-from backend.core.config_manager import load_user_config
+from backend.core.config_manager import context_limits, load_user_config
 from backend.core.paths import character_bgm_dir
 from backend.llm.base import ConnectionProfile
 from backend.core.model_selection import ModelSelectionError
 from backend.llm.stream_parser import DirectorSegment, DirectorStreamParser
 from backend.memory.retriever_v2 import empty_diagnostics
 from backend.prompt.card_loader import load_character_card, ytavern_options
-from backend.prompt.composer import CompiledPromptResult, compose_prompt
+from backend.prompt.composer import CompiledPromptResult, WorldTimerReplay, compose_prompt
+from backend.prompt.context_budget import fit_request, history_row_limit, input_limit
 from backend.prompt.living_memory import LivingMemoryContext, local_now
 from backend.prompt.preset_manager import PromptSources, render_macros
 from backend.prompt.world_info import WorldInfoEngine
 from backend.core.local_data import read_document
 from backend.services.connection_resolver import resolve_session_connection
 from backend.services.runtime import AppRuntime
-from backend.services.sleep_scheduler import recent_prompt_window
+from backend.services.sleep_scheduler import preview_window_status, recent_prompt_window
 from backend.services import bgm_store, song_store
 from backend.services.singing_director import latest_song_note, prepare_song_turn, songbook_prompt
 from backend.services.vision_service import VisionFrame
 from backend.storage.repositories.memory_v2_repo import new_session_flags
+from backend.storage.repositories.memory_trace import build_receipt, prompt_stamp
 from backend.storage.repositories.recall_turns import discard_pending_recall
 from backend.voice.emotion_registry import format_emotion_menu_for_prompt
 
@@ -147,21 +150,47 @@ def compile_session_prompt(
     assistant_swipe_id: str = "",
     continuation: bool = False,
     enable_tts: Optional[bool] = None,
+    context_draft: Optional[dict] = None,
 ) -> Tuple[Dict[str, Any], CompiledPromptResult]:
     """装配当前激活分支的提示词（read_only 默认随 commit_wi_state 反向设定，确保透视无副作用）。"""
     is_read_only = (not commit_wi_state) if read_only is None else bool(read_only)
+    workbench = context_draft is not None
+    if workbench and (not is_read_only or commit_wi_state):
+        raise ValueError("上下文草稿仅支持只读试算。")
     bundle = bundle or load_session_bundle(rt, session_id, branch_id=branch_id)
     sess = bundle["session"]
     branch_id = bundle["branch_id"]
     cfg = bundle["config"]
     mem_cfg = cfg.get("memory_settings", {})
+    if workbench:
+        mem_cfg = {**mem_cfg, **context_draft}
     v2 = mem_cfg.get("engine_version", "v2") == "v2"
+    if v2 and not is_read_only and defer_until_model_event and sess.get("character_id"):
+        bundle["memory_stamp"] = prompt_stamp(rt.db, sess["character_id"])
     sources = PromptSources(bundle["preset"])
     profile: ConnectionProfile = bundle["profile"]
     provider_key = f"{profile.provider_type}:{profile.model_id}"
     token_scale = rt.memory_repo.get_ema_ratio(provider_key)
 
-    all_msgs = rt.memory.get_active_branch_messages(session_id, branch_id, cutoff_before_seq=cutoff_before_seq)
+    limits = context_limits(mem_cfg)
+    counts = None
+    bounded = windowed = False
+    if v2:
+        # Keep enough extra groups for pending consolidation and the song director.
+        # With auto-consolidation off, only the request envelope bounds the view.
+        windowed = (sess.get("is_primary_companion") and not sess.get("is_test_session")
+                    and branch_id == sess.get("active_branch_id") and cutoff_before_seq is None
+                    and mem_cfg.get("auto_summarize", True))
+        row_limit = history_row_limit(limits, windowed)
+        all_msgs, counts = rt.memory.prompt_history(session_id, branch_id, limit=row_limit + 1,
+                                                    cutoff_before_seq=cutoff_before_seq, history_enabled=sources.history)
+        if sources.history and len(all_msgs) > row_limit:
+            bounded = True
+            # A bounded read can start between a question and its reply.
+            start = next((i for i, row in enumerate(all_msgs) if i and row["role"] == "user"), 1)
+            all_msgs = all_msgs[start:]
+    else:
+        all_msgs = rt.memory.get_active_branch_messages(session_id, branch_id, cutoff_before_seq=cutoff_before_seq)
     window_messages = all_msgs
     placeholder = bool(all_msgs and all_msgs[-1]["role"] == "assistant"
                        and not (all_msgs[-1]["raw_content"] or all_msgs[-1]["display_text"]))
@@ -192,10 +221,19 @@ def compile_session_prompt(
             retry=cutoff_before_seq is not None)
     else:
         # Historical and isolated views use the initial cooldowns from their read-only seed pack.
-        current_turn = sum(m["role"] == "user" or (m["role"] == "assistant" and m.get("source") == "proactive")
-                           for m in visible_window) + int(has_draft or turn_source == "proactive")
+        past_turns = (counts["turns"] - int(placeholder and all_msgs[-1]["source"] == "proactive")
+                      if counts and sources.history else sum(m["role"] == "user" or
+                      (m["role"] == "assistant" and m.get("source") == "proactive") for m in visible_window))
+        current_turn = past_turns + int(has_draft or turn_source == "proactive")
     current_retry = cutoff_before_seq is not None and request is not None
     living = None
+    pending = False
+    draft = None
+    if has_draft:
+        draft = dict(role="user", raw_content=draft_user_text.strip(), display_text=draft_user_text.strip(),
+                     attachments=list(pending_attachments or []))
+    removed_for_window = completed = 0
+    due = False
     if v2:
         if sources.memory:
             living, settled_seq = rt.prompt_snapshots.for_turn(rt.memory_v2, sess, branch_id, now or local_now(),
@@ -203,10 +241,25 @@ def compile_session_prompt(
         else:
             living, settled_seq = LivingMemoryContext(now=now or local_now()), -1
         recent_win = [m for m in visible_window if m["seq"] > settled_seq]
+        if workbench:
+            # A draft does not complete a turn. Check the unsummarized history
+            # before trimming it, as the scheduler does after a real reply.
+            completed, due = preview_window_status(recent_win, mem_cfg)
         # The current question is already visible here. Short windows need no second DB read after the reply.
         bundle["window_may_seal"] = sources.memory and primary and sum(m["role"] == "user" for m in recent_win) >= 12
+        if draft:
+            recent_win.append(draft)
         if primary and mem_cfg.get("auto_summarize", True) and (cutoff_before_seq is None or current_retry):
-            recent_win = recent_prompt_window(recent_win, mem_cfg)
+            pending = sources.memory and rt.sleep_scheduler.window_pending(session_id, branch_id)
+            # A bounded grace period keeps the sealed segment in view until
+            # its bridge is committed. The whole-request limit still applies.
+            window = limits
+            if pending:
+                window = dict(limits, max_window_turns=limits["max_window_turns"] + 6,
+                              max_window_tokens=limits["max_window_tokens"] + 4096)
+            original_count = sum(m["role"] == "user" for m in recent_win)
+            recent_win = recent_prompt_window(recent_win, window)
+            removed_for_window = original_count - sum(m["role"] == "user" for m in recent_win)
         to_summarize = []
         living.vision_summary = ephemeral_vision_summary
         char_id = sess.get("character_id") or rt.active_pack.id
@@ -224,20 +277,13 @@ def compile_session_prompt(
             to_summarize = []
     if cutoff_before_seq is not None:
         last_visible = visible_window[-1] if visible_window else None
-        if last_visible and last_visible["role"] == "user" and last_visible not in recent_win:
+        if not has_draft and last_visible and last_visible["role"] == "user" and last_visible not in recent_win:
             recent_win.append(last_visible)
         to_summarize = []
 
     draft_list = list(recent_win)
-    if has_draft:
-        draft_list.append(
-            {
-                "role": "user",
-                "raw_content": draft_user_text.strip(),
-                "display_text": draft_user_text.strip(),
-                "attachments": list(pending_attachments or []),
-            }
-        )
+    if draft and not v2:
+        draft_list.append(draft)
 
     is_test_sess = bool(int(sess.get("is_test_session") or 0))
     active_timeline = (cutoff_before_seq is None or current_retry) and branch_id == sess.get("active_branch_id")
@@ -270,6 +316,7 @@ def compile_session_prompt(
             seed_enabled=bool(mem_cfg.get("seed_memory_enabled", True)), token_scale=token_scale,
             session_id=session_id, branch_id=branch_id, defer_write=True, settings=mem_cfg,
             track_request=write_recalls, retry_selection=previous_selection,
+            prepare_vectors=not workbench,
         )
         living.apply_retrieval(retrieved)
         bundle["retrieval"] = retrieved.diagnostics
@@ -361,7 +408,9 @@ def compile_session_prompt(
 
     def world_history_for_replay():
         # Expand document text as it appeared when sent. Timer replay consumes no image bytes.
-        for message in visible_world_history:
+        earlier = (rt.memory.earlier_world_history(session_id, branch_id, visible_world_history[0]["seq"])
+                   if counts and visible_world_history and counts["messages"] > len(visible_world_history) else ())
+        for message in chain(earlier, visible_world_history):
             hydrated = hydrate_message_attachments([message], supports_vision=profile.supports_vision,
                                                    load_image_data=False)
             yield from with_turn_cues(hydrated)
@@ -377,21 +426,21 @@ def compile_session_prompt(
     song_turn = prepare_song_turn(
         rt.db, songs, song_prefs, character_id=sess.get("character_id") or rt.active_pack.id,
         session_id=session_id, branch_id=branch_id, cutoff=cutoff_before_seq, history=listener_turns,
-        request=current_request, turn_source=turn_source, continuation=continuation,
+        request=current_request, turn_source=turn_source, continuation=continuation, history_enabled=sources.history,
     )
     bundle["song_turn"] = song_turn
     song_context = "\n".join(filter(None, [
-        songbook_prompt(songs, song_prefs, song_turn),
+        songbook_prompt(songs, song_prefs, song_turn, budget=1500),
         latest_song_note(song_turn.previous) if sources.history else "",
     ]))
     plugin_result = {}
     manager = getattr(rt, "plugin_manager", None)
-    if manager and manager.hosts:
+    if not workbench and manager and manager.hosts:
         latest_user = next((m.get("raw_content") or "" for m in reversed(recent_win) if m.get("role") == "user"), "")
         plugin_result = manager.run_before_prompt(sess.get("character_id") or rt.active_pack.id,
                                                    draft_user_text or latest_user)
     bundle["plugin_slash_reply"] = plugin_result.get("slash_reply", "")
-    if not profile.id and not (turn_source == "chat" and bundle["plugin_slash_reply"]):
+    if not workbench and not profile.id and not (turn_source == "chat" and bundle["plugin_slash_reply"]):
         raise ModelSelectionError()
     voice_cfg = cfg.get("voice_settings") or {}
     speak = (voice_cfg.get("auto_play", True) if enable_tts is None else enable_tts) and rt.tts_ready and rt.pipeline is not None
@@ -409,13 +458,12 @@ def compile_session_prompt(
         # A normal send has already saved its question. The interval starts at the preceding real user turn.
         preceding = visible_window[:-1] if not has_draft and turn_source not in triggers and saved_user_turn else visible_window
         previous_iso = next((m["created_at"] for m in reversed(preceding) if m["role"] == "user"), "")
-    compiled = compose_prompt(
+    common = dict(
         card_v3=bundle["card"],
         preset=bundle["preset"],
         persona=bundle["persona"],
         world_info=bundle["world_info"],
         wi_state=cur_wi_state,
-        recent_history=history_for_prompt,
         capsules_pinned_recent=pinned_recent,
         capsules_rag=rag_caps,
         author_note=str(sess.get("author_note") or ""),
@@ -424,24 +472,70 @@ def compile_session_prompt(
         available_emotions=format_emotion_menu_for_prompt(prompt_recipes, detailed=is_cv3_engine),
         last_interaction_iso=previous_iso,
         token_scale=token_scale,
-        turn_seed=str(len(all_msgs)),
+        turn_seed=str(counts["messages"] if counts and sources.history else len(all_msgs)),
         world_info_scope=branch_id,
-        world_info_turn=(sum(m.get("role") == "user" or m.get("source") in triggers for m in visible_world_history)
+        world_info_turn=((counts["world_turns"] if counts and sources.history else
+                          sum(m.get("role") == "user" or m.get("source") in triggers for m in visible_world_history))
                          + int(bool(draft_user_text.strip() or pending_attachments or turn_source in triggers))),
-        prior_world_history=world_history_for_replay() if replay_world else None,
         stage_performance=(
             theme.get("avatar_adapter_id") == "unity_stage"
             and (theme.get("show_studio_cutout", True) or theme.get("bg_mode") == "cutout")
         ),
         tts_engine=active_tts_engine,
         paralinguistic_enabled=bool(voice_cfg.get("cosyvoice_paralinguistic_enabled", True)),
-        song_context=song_context,
-        plugin_context=plugin_result.get("extra_system_context", ""),
         living_memory=living,
         revisit_thought_enabled=mem_cfg.get("revisit_thought_enabled") is True,
     )
     local_reply = turn_source == "chat" and bool(bundle["plugin_slash_reply"])
+    plugin = plugin_result.get("extra_system_context", "")
+    # Each budget fit scans the remaining messages afresh, but a cold preview
+    # has the same historical timers throughout this one request.
+    preview_replay = WorldTimerReplay(world_history_for_replay()) if workbench and replay_world else None
+
+    def render(history, song_text, plugin_text):
+        prior = preview_replay
+        if workbench:
+            # Summarize the last successful fit, ignoring synthetic proactive
+            # cues and the as-yet unsaved draft (neither has a stored id).
+            bundle["workbench"]["retained_history_turns"] = sum(
+                m["role"] == "user" and "id" in m for m in history)
+        elif replay_world:
+            prior = world_history_for_replay()
+        return compose_prompt(**common, recent_history=history, song_context=song_text, plugin_context=plugin_text,
+                              prior_world_history=prior)
+
+    if workbench:
+        can_consolidate = bool(windowed and primary and sources.memory and sources.history)
+        bundle["workbench"] = dict(
+            character_id=pack.id, branch_id=branch_id, model_configured=bool(profile.id),
+            plugins_skipped=bool(manager and manager.hosts),
+            window_enabled=bool(windowed and primary and sources.history),
+            consolidation_enabled=can_consolidate, window_due=can_consolidate and due,
+            completed_turns=completed, history_truncated=bounded,
+        )
+    if v2 and not local_reply:
+        limit = input_limit(profile, int(bundle["preset"].get("max_tokens", 2048)), limits["max_context_tokens"])
+        compiled, report = fit_request(
+            render, history_for_prompt, song_context,
+            lambda: songbook_prompt(songs, song_prefs, song_turn, budget=96) if song_turn.explicit else "",
+            plugin, limit, token_scale)
+        bundle["context_budget"] = dict(report, target=limits["max_context_tokens"],
+                                        removed_for_window=removed_for_window, summary_pending=pending)
+    else:
+        compiled = render(history_for_prompt, song_context, plugin)
+    if workbench:
+        meta = bundle["workbench"]
+        meta["removed_for_budget"] = (sum(m["role"] == "user" and "id" in m for m in history_for_prompt)
+                                      - meta["retained_history_turns"])
+        # Activation is measured before layer clipping; these are hit counts,
+        # not additional tokens on top of L1/L4.
+        meta["world_constant_count"] = compiled.world_constant_count
+        meta["world_dynamic_count"] = len(compiled.activated_world_info_details)
     can_record = formal and not local_reply
+    # A new swipe after a successful reply is a fresh model request but may
+    # intentionally refrain from charging the recall clock.
+    if v2 and primary and defer_until_model_event and not is_read_only and not local_reply:
+        bundle["memory_receipt"] = build_receipt(living, retrieved)
     legacy_request = not v2 and not is_read_only and primary and assistant_message_id and not local_reply
     digest = compiled.static_prefix_sha256 if compiled.static_prefix_message_count else None
     is_current = turn_is_current or (lambda: True)

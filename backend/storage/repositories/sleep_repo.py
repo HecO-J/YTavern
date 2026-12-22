@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 import json
 import sqlite3
 import threading
+from typing import TYPE_CHECKING
 
 from backend.storage.repositories.playback import has_pending_playback
+from backend.storage.repositories.library_schema import library_revision
 from backend.storage.repositories.promise_delivery import PRIMARY_PROMISE_SCOPE
 from backend.storage.repositories.memory_v2_repo import validate_protected_profile
 from backend.storage.repositories.recall_turns import signature
 
+if TYPE_CHECKING:
+    from backend.memory.memory_guard import GuardedClaims
 
-class AfterglowReader:
+
+class RuntimeReader:
     """Share a query-only connection across retrievals, never an open snapshot or a result."""
 
     def __init__(self, db):
@@ -21,7 +27,8 @@ class AfterglowReader:
         self._conn = None
         self._closed = False
 
-    def negative_until(self, character, session, branch):
+    @contextmanager
+    def connection(self):
         # Restore admission must precede this lock, including for short filler messages.
         with self.db.maintenance.connection(), self._lock:
             if self._closed:
@@ -36,9 +43,19 @@ class AfterglowReader:
                     conn.close()
                     raise
                 self._conn = conn
-            row = self._conn.execute("""
+            yield self._conn
+
+    def library_version(self, character):
+        with self.connection() as conn:
+            return library_revision(conn, character)
+
+    def negative_until(self, character, session, branch):
+        with self.connection() as conn:
+            row = conn.execute("""
                 SELECT afterglow_expires_at FROM rolling_context_state
                 WHERE character_id=? AND afterglow_sentiment='negative'
+                AND NOT EXISTS (SELECT 1 FROM memory_control mc WHERE mc.character_id=rolling_context_state.character_id
+                                AND mc.kind='glow' AND mc.record_id='emotional_afterglow' AND mc.disabled=1)
                 AND (?='' OR primary_session_id IN ('',?)) AND (?='' OR primary_branch_id IN ('',?))
             """, (character, session or "", session, branch or "", branch)).fetchone()
             return row[0] if row else None
@@ -170,12 +187,18 @@ def _state(conn, char, session, branch):
     return dict(row) if row else {}
 
 
-def _fragment(conn, session, branch, start, end):
-    return _rows(conn, """SELECT m.id,m.seq,m.role,m.source,m.created_at,m.active_swipe_index,
+def iter_sleep_messages(conn, session, branch, start, end=2**63 - 1):
+    """Stream only eligible rows. The scheduler stops after its first complete window."""
+    rows = conn.execute("""SELECT m.id,m.seq,m.role,m.source,m.created_at,m.active_swipe_index,
         s.id AS swipe_id,s.display_text,s.raw_content,s.attachments_json
         FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
         WHERE m.session_id=? AND m.branch_id=? AND m.is_hidden=0 AND m.role IN ('user','assistant')
         AND m.seq>? AND m.seq<=? ORDER BY m.seq""", (session, branch, start, end))
+    return (dict(row) for row in rows)
+
+
+def _fragment(conn, session, branch, start, end):
+    return list(iter_sleep_messages(conn, session, branch, start, end))
 
 
 @dataclass
@@ -190,6 +213,9 @@ class SleepSnapshot:
     end: int
     promises: list
     slots: list
+    library_version: int
+    disabled: set
+    guards: GuardedClaims
 
 
 def _promises(conn, char, session, branch):
@@ -197,9 +223,25 @@ def _promises(conn, char, session, branch):
                  "AND status IN ('pending','notified') ORDER BY id", dict(character=char, session=session, branch=branch))
 
 
-def _slots(conn, char):
-    return _rows(conn, "SELECT * FROM core_profile_slots WHERE character_id=? "
-                 "AND status IN ('draft','active') ORDER BY id", (char,))
+def active_slots(conn, char, *, drafts=False):
+    return _rows(conn, """
+        SELECT * FROM core_profile_slots s WHERE s.character_id=?
+        AND (s.status='active' OR (? AND s.status='draft'))
+        AND NOT EXISTS (SELECT 1 FROM memory_control mc WHERE mc.character_id=s.character_id
+                        AND mc.kind='slot' AND mc.record_id=s.id AND (mc.disabled OR mc.historical))
+        ORDER BY id""", (char, drafts))
+
+
+def disabled_context_fields(conn, char):
+    return {r[0] for r in conn.execute("""
+        SELECT record_id FROM memory_control WHERE character_id=? AND disabled=1
+        AND ((kind='summary' AND record_id IN ('recent_summary','settled_summary','extracted_summary'))
+             OR (kind='glow' AND record_id='emotional_afterglow'))""", (char,))}
+
+
+def progress_held(db, char):
+    with db.connect() as c:
+        return bool(disabled_context_fields(c, char) & {"settled_summary","extracted_summary"})
 
 
 class SleepRepository:
@@ -207,6 +249,8 @@ class SleepRepository:
         self.db = repo.db
 
     def snapshot(self, session, branch, supplied, seal, revision):
+        from backend.memory.memory_guard import GuardedClaims
+
         with self.db.connect() as conn:
             conn.execute("BEGIN")
             char = _owner(conn, session, branch)
@@ -214,6 +258,10 @@ class SleepRepository:
             if revision is not None and revision != current:
                 raise StaleFragment()
             state = _state(conn, char, session, branch)
+            disabled = disabled_context_fields(conn, char)
+            if disabled & {"settled_summary", "extracted_summary"}:
+                # A suspended input and its cursor must be handled together.
+                raise StaleFragment()
             start = state.get("last_settled_seq", -1)
             if not seal:
                 start = max(start, state.get("last_extracted_seq", -1))
@@ -227,19 +275,30 @@ class SleepRepository:
             ):
                 raise StaleFragment()
             return SleepSnapshot(char, session, branch, current, state, rows, start, end,
-                                 _promises(conn, char, session, branch), _slots(conn, char))
+                                 _promises(conn, char, session, branch), active_slots(conn, char, drafts=True),
+                                 library_revision(conn, char), disabled, GuardedClaims(conn, char))
 
     def _check(self, conn, snap):
         if (_owner(conn, snap.session, snap.branch) != snap.character
                 or self.db.maintenance.memory_revision(snap.character) != snap.revision
+                or library_revision(conn, snap.character) != snap.library_version
                 or has_pending_playback(conn, snap.session, snap.branch, through_seq=snap.end)
                 or _fragment(conn, snap.session, snap.branch, snap.start, snap.end) != snap.messages):
             raise StaleFragment()
         state = _state(conn, snap.character, snap.session, snap.branch)
         for field, default in (("last_settled_seq", -1), ("last_extracted_seq", -1), ("pending_retry_count", 0),
-                               ("recent_summary", ""), ("last_reflection_date", "")):
+                               ("recent_summary", ""), ("last_reflection_date", ""),
+                               ("settled_summary", ""), ("extracted_summary", ""), ("emotional_afterglow", ""),
+                               ("afterglow_sentiment", "neutral"), ("afterglow_expires_at", "")):
             if state.get(field, default) != snap.state.get(field, default):
                 raise StaleFragment()
+
+    def before_request(self, snap):
+        # The previous stage may have been waiting for a provider while the
+        # owner changed a fact. Never submit a second stage with stale inputs.
+        with self.db.connect() as c:
+            c.execute("BEGIN")
+            self._check(c, snap)
 
     def fail(self, snap, now, next_try, message):
         with self.db.connect() as c:
@@ -294,7 +353,8 @@ class SleepRepository:
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             self._check(c, snap)
-            if _slots(c, char) != snap.slots or _promises(c, char, snap.session, snap.branch) != snap.promises:
+            if (active_slots(c, char, drafts=True) != snap.slots
+                    or _promises(c, char, snap.session, snap.branch) != snap.promises):
                 raise StaleFragment()
             dependencies = plan["facts_read"]
             if dependencies:
@@ -351,6 +411,13 @@ class SleepRepository:
                 AND user_locked=0 AND is_archived_dormant=0 AND julianday(COALESCE(NULLIF(source_date,''),created_at))
                 < julianday(?) RETURNING id""", (now,char,archive_before))
             changed_ids.update(r[0] for r in archived)
-            self._write_state(c, snap, now, plan["state"])
+            snap.guards.commit(c, char, now, snap.session, snap.branch)
+            fields = plan["state"].copy()
+            for key in snap.disabled:
+                fields.pop(key, None)
+            if "emotional_afterglow" in snap.disabled:
+                fields.pop("afterglow_sentiment", None)
+                fields.pop("afterglow_expires_at", None)
+            self._write_state(c, snap, now, fields)
         if changed_ids:
             self.db.maintenance.invalidate_retrieval(char, rows=changed_ids)

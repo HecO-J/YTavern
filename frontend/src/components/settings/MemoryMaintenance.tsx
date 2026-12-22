@@ -1,4 +1,5 @@
 import { useId, useState } from "preact/hooks";
+import {budgetFields} from "../context/contextFlow";
 import { livingMemoryApi as memory, type SnapshotInfo } from "../../services/apiLivingMemory";
 import type { LivingStatus, MemoryPromise, SessionInfo, UserConfig } from "../../types";
 import type { MemoryActions } from "./MemoryEditors";
@@ -20,14 +21,14 @@ type MaintenanceProps = MemoryActions & {
 const promiseTypes = { scheduled_event: "约定事项", care_followup: "关怀回访" };
 const promiseStates = { pending: "尚未通知", notified: "已通知", resolved: "已完成", expired: "已过期" };
 
-function displayTime(value: string) {
+export function displayTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   });
 }
 
-function withLocalOffset(value: string) {
+export function withLocalOffset(value: string) {
   const date = new Date(value);
   const minutesEast = -date.getTimezoneOffset();
   const wallClock = new Date(date.getTime() + minutesEast * 60_000).toISOString().slice(0, 19);
@@ -59,7 +60,7 @@ export function ConfirmAction(props: {
   </div>;
 }
 
-export function RemindersPanel({character, canEdit, busy, run, promises, status, config, updateCfg, hostNow, feedback}: ReminderProps) {
+export function RemindersPanel({character, canEdit, busy, run, promises, status, config, updateCfg, hostNow, feedback, settingsOnly}: ReminderProps & {settingsOnly?:boolean}) {
   const [content, setContent] = useState("");
   const [type, setType] = useState<MemoryPromise["promise_type"]>("scheduled_event");
   const [trigger, setTrigger] = useState("");
@@ -107,7 +108,7 @@ export function RemindersPanel({character, canEdit, busy, run, promises, status,
         {quietEnabled && <>电脑时间 {quietStart}–{quietEnd} 为静默时段，提醒顺延，过期不再发送。</>}
       </p>
     </section>
-    {canEdit && (status.primary_session_id ? <form class="settings-group" onSubmit={e => {
+    {!settingsOnly && <>{canEdit && (status.primary_session_id ? <form class="settings-group" onSubmit={e => {
       e.preventDefault();
       if (!canAdd || busy) return;
       const body = {
@@ -161,7 +162,7 @@ export function RemindersPanel({character, canEdit, busy, run, promises, status,
             detail="取消后会移除这条挂念。" disabled={busy}
             onConfirm={() => run(() => memory.cancelPromise({character}, row.id), "挂念已取消")}/>}
       </article>)}
-    </section>
+    </section></>}
   </>;
 }
 
@@ -188,6 +189,42 @@ function SummaryModel({config, canEdit, busy, run, updateCfg}: Pick<MaintenanceP
       </optgroup>)}
     </select>
   </label>;
+}
+
+function ContextBudget({config, updateCfg, busy, canEdit, run}: MaintenanceProps) {
+  const memory = config.memory_settings;
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const changes: Partial<UserConfig["memory_settings"]> = {};
+  for (const field of budgetFields) {
+    const value = edits[field.name];
+    if (value !== undefined && Number(value) !== (memory?.[field.name] ?? field.initial)) {
+      changes[field.name] = Number(value);
+    }
+  }
+  return <form class="settings-group" aria-label="对话上下文" onSubmit={event => {
+    event.preventDefault();
+    if (!canEdit || busy || !Object.keys(changes).length) return;
+    void run(() => updateCfg({memory_settings: changes}), "上下文预算已保存", () => setEdits({}));
+  }}>
+    <h3 class="section-heading">对话上下文</h3>
+    <p class="field-hint">所有角色共用。长度按 token 估算，整轮包含角色、记忆、原话与附件。模型窗口较小时会自动收紧。</p>
+    {budgetFields.map(field => <label key={field.name} class="field-label">
+      <span>{field.label}（{field.min}–{field.max}）</span>
+      <input type="number" inputMode="numeric" step="1" min={field.min} max={field.max} required
+        disabled={busy || !canEdit} value={edits[field.name] ?? memory?.[field.name] ?? field.initial}
+        onInput={event => setEdits({...edits, [field.name]:event.currentTarget.value})}/>
+    </label>)}
+    <p class="field-hint">{memory?.auto_summarize === false
+      ? "自动整理已关闭，当前只控制整轮输入。"
+      : "主陪伴对话达到原话长度或轮数后，后台分批整理旧问答。原记录会保留。旧窗口为 40 轮、10000 token，输入较少，整理更频繁。"}</p>
+    {canEdit && <div class="memory-actions">
+      <button type="submit" class="primary-btn" disabled={busy || !Object.keys(changes).length}>保存预算</button>
+      <button type="button" disabled={busy} onClick={() => setEdits({...edits,
+        max_window_tokens:"10000", max_window_turns:"40"})}>沿用旧窗口</button>
+      <button type="button" disabled={busy} onClick={() => setEdits(Object.fromEntries(
+        budgetFields.map(f => [f.name, String(f.initial)])))}>填入默认值</button>
+    </div>}
+  </form>;
 }
 
 export function MaintenancePanel(props: MaintenanceProps) {
@@ -233,6 +270,7 @@ export function MaintenancePanel(props: MaintenanceProps) {
           }, "主陪伴对话已切换")}/>
       </>}
     </section>
+    <ContextBudget {...props}/>
     <section class="settings-group">
       <h3 class="section-heading">后台整理</h3>
       <SummaryModel {...props}/>
@@ -269,7 +307,7 @@ export function MaintenancePanel(props: MaintenanceProps) {
             <small class="mono">{name}</small>
           </div>
           {canEdit && <ConfirmAction label="还原快照" confirmLabel="确认还原" cancelLabel="取消还原" disabled={busy}
-            detail={"还原 " + stamp(snapshots?.[name]) + "（" + name + "）将覆盖整个数据库。所有角色的对话和记忆都将回到快照当时。还原前将另存一份当前进度，可在此切回。"}
+            detail={"还原 " + stamp(snapshots?.[name]) + "（" + name + "）将覆盖整个数据库。所有角色的对话和记忆都将回到快照当时。已删除或停用的旧记录可能重新出现，请在恢复后核对。还原前将另存一份当前进度，可在此切回。"}
             onConfirm={() => run(async () => {
               await memory.restore({character}, name);
               window.location.reload();
@@ -285,9 +323,9 @@ export function MaintenancePanel(props: MaintenanceProps) {
           const result = await memory.migrate({character}, "import_impressions");
           return {detail: "已导入 " + result.count + " 条旧印象。"};
         }, "旧印象已导入")}>导入旧印象</button>
-        <ConfirmAction label="清空并重新开始" confirmLabel="确认清空" cancelLabel="先保留" disabled={busy}
-          detail="将清空当前角色的核心档案、活记忆、挂念和整理进度。原有聊天记录会保留。"
-          onConfirm={() => run(() => memory.migrate({character}, "fresh_start"), "已清空当前角色的活记忆")}/>
+        {local && <ConfirmAction label="清空并重新开始" confirmLabel="确认清空" cancelLabel="先保留" disabled={busy}
+          detail="将清空当前角色的核心档案、活记忆、挂念、整理进度及个人修改记录。角色自带的原版记忆可能重新生效。原有聊天记录会保留。"
+          onConfirm={() => run(() => memory.migrate({character}, "fresh_start"), "已清空当前角色的活记忆")}/>}
       </div>
     </section>}
     <section class="settings-group">

@@ -11,6 +11,7 @@ from backend.core.memory_profile import render_core_profile
 from backend.storage.db import TavernDB, utc_now_iso
 from backend.storage.repositories.promise_delivery import PRIMARY_PROMISE_SCOPE
 from backend.storage.repositories.recall_turns import RecallTurns, detach_primary_recall
+from backend.storage.repositories.library_schema import bump_library, clear_library, delete_owned
 
 
 ROW_IDS = {"memory_items": "id", "memory_vectors": "memory_id", "core_profile_slots": "id",
@@ -44,9 +45,9 @@ def validate_vector(row) -> None:
 
 
 def validate_protected_profile(conn: sqlite3.Connection, character_id: str) -> None:
-    rows = conn.execute("SELECT * FROM core_profile_slots WHERE character_id=? AND status='active' "
-                        "AND (user_locked=1 OR slot_type='taboo')", (character_id,))
-    render_core_profile({}, [dict(r) for r in rows])
+    from backend.storage.repositories.sleep_repo import active_slots
+    render_core_profile({}, [row for row in active_slots(conn,character_id)
+                             if row["user_locked"] or row["slot_type"]=="taboo"])
 
 
 def segment_memory_text(text_full, embed_text, cues: list[str]) -> tuple[str, str]:
@@ -66,6 +67,7 @@ def index_memory_item(conn: sqlite3.Connection, row) -> None:
 
 
 def clear_character_memory(conn: sqlite3.Connection, character_id: str) -> None:
+    clear_library(conn, character_id)
     for table in ("memory_items_fts", *reversed(ROW_IDS)):
         conn.execute(f"DELETE FROM {table} WHERE character_id=?", (character_id,))
 
@@ -115,6 +117,10 @@ def bind_companion_timeline(conn, character_id, session_id, branch_id):
         WHERE character_id=? AND (primary_session_id<>? OR primary_branch_id<>?)
     """, (session_id, branch_id, utc_now_iso(), character_id, session_id, branch_id)).rowcount
     if changed:
+        # A bridge and its revision history belong to this exact conversation timeline.
+        for table in ("memory_control","memory_edits","library_receipts","memory_activity"):
+            conn.execute(f"DELETE FROM {table} WHERE character_id=? AND kind IN ('summary','glow')", (character_id,))
+        bump_library(conn, character_id)
         _apply_fresh_start_boundary(conn, character_id, session_id, branch_id)
 
 
@@ -182,7 +188,8 @@ class MemoryV2Repository:
         with self.db.connect() as conn:
             return [dict(r) for r in conn.execute(sql + f" ORDER BY {column}", args)]
 
-    def save(self, table: str, character_id: str, values: dict, *, edit_existing=False, create_token=None) -> dict:
+    @staticmethod
+    def save_in(conn, table, character_id, values, *, edit_existing=False, create_token=None):
         """Insert or patch one owned row. Search text and vectors follow the same transaction."""
         column = ROW_IDS[table]
         data = dict(values)
@@ -193,85 +200,113 @@ class MemoryV2Repository:
             row_id = uuid.uuid4().hex
         if not isinstance(row_id, str) or not row_id:
             raise ValueError("缺少记录标识")
+        fields = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if data.keys() - (fields - {"updated_at", "created_at", "recall_turn", "pending_recall"}):
+            raise ValueError("记忆记录字段无效")
+        if create_token:
+            prior = _reserve_create(conn, table, character_id, create_token, row_id, data)
+            if prior is not None:
+                return prior, False, set()
+        validate_timeline_owner(conn, table, character_id, data)
+        parent_id = row_id if table == "memory_vectors" else data.get("superseded_by")
+        if parent_id and not _record(conn, "memory_items", character_id, parent_id):
+            raise ValueError("引用的记忆不属于当前角色")
+        existing = _record(conn, table, character_id, row_id)
+        if edit_existing and existing is None:
+            raise KeyError(row_id)
+        if edit_existing and table == "memory_items" and existing["source_type"] == "seed":
+            raise ValueError("出厂记忆只读")
+        if table == "memory_items" and "text_full" in data and (not existing or (
+                edit_existing and data["text_full"] != existing["text_full"])):
+            data.setdefault("embed_text", data["text_full"])
+        changes = {k for k, v in data.items() if existing is None or existing[k] != v}
+        if table == "memory_items" and edit_existing and changes & {"text_full", "subject_scope"}:
+            # The old citations support the original assertion, not a human replacement.
+            data.update(evidence_refs_json="[]", evidence_count=1, source_date="", text_fuzzy="")
+            if "text_full" in changes:
+                data.setdefault("event_date", None)
+                data.setdefault("event_year", None)
+        if table == "memory_vectors" and existing and not changes:
+            validate_vector(existing)
+            return dict(existing), True, set()
+        data["updated_at"] = utc_now_iso()
+        if existing:
+            columns = ", ".join(f"{name}=?" for name in data)
+            conn.execute(f"UPDATE {table} SET {columns} WHERE character_id=? AND {column}=?",
+                         (*data.values(), character_id, row_id))
+        else:
+            data.update({column: row_id, "character_id": character_id})
+            if "created_at" in fields:
+                data["created_at"] = data["updated_at"]
+            conn.execute(f"INSERT INTO {table} ({','.join(data)}) VALUES ({','.join('?' for _ in data)})",
+                         tuple(data.values()))
+        row = _record(conn, table, character_id, row_id)
+        if table == "memory_items":
+            if not existing or any(existing[k] != row[k] for k in ("embed_text", "text_full", "cue_tags_json")):
+                index_memory_item(conn, row)
+            if existing and existing["embed_text"] != row["embed_text"]:
+                conn.execute("DELETE FROM memory_vectors WHERE memory_id=?", (row_id,))
+        elif table == "memory_vectors":
+            validate_vector(row)
+        elif table == "core_profile_slots" and row["status"] == "active" and (
+                row["user_locked"] or row["slot_type"] == "taboo"):
+            validate_protected_profile(conn, character_id)
+        saved = dict(row)
+        return saved, existing is not None, changes
+
+    def save(self, table: str, character_id: str, values: dict, *, edit_existing=False, create_token=None,
+             manual=False) -> dict:
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            fields = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-            if data.keys() - (fields - {"updated_at", "created_at", "recall_turn", "pending_recall"}):
-                raise ValueError("记忆记录字段无效")
-            if create_token:
-                prior = _reserve_create(conn, table, character_id, create_token, row_id, data)
-                if prior is not None:
-                    return prior
-            validate_timeline_owner(conn, table, character_id, data)
-            parent_id = row_id if table == "memory_vectors" else data.get("superseded_by")
-            if parent_id and not _record(conn, "memory_items", character_id, parent_id):
-                raise ValueError("引用的记忆不属于当前角色")
-            existing = _record(conn, table, character_id, row_id)
-            if edit_existing and existing is None:
-                raise KeyError(row_id)
-            if edit_existing and table == "memory_items" and existing["source_type"] == "seed":
-                raise ValueError("出厂记忆只读")
-            if table == "memory_items" and "text_full" in data and (not existing or (
-                    edit_existing and data["text_full"] != existing["text_full"])):
-                data.setdefault("embed_text", data["text_full"])
-            changes = {k for k, v in data.items() if existing is None or existing[k] != v}
-            if table == "memory_items" and edit_existing and changes & {"text_full", "subject_scope"}:
-                # The old citations support the original assertion, not a human replacement.
-                data.update(evidence_refs_json="[]", evidence_count=1, source_date="", text_fuzzy="")
-                if "text_full" in changes:
-                    data.setdefault("event_date", None)
-                    data.setdefault("event_year", None)
-            if table == "memory_vectors" and existing and not changes:
-                validate_vector(existing)
-                return dict(existing)
-            data["updated_at"] = utc_now_iso()
-            if existing:
-                columns = ", ".join(f"{name}=?" for name in data)
-                conn.execute(f"UPDATE {table} SET {columns} WHERE character_id=? AND {column}=?",
-                             (*data.values(), character_id, row_id))
-            else:
-                data.update({column: row_id, "character_id": character_id})
-                if "created_at" in fields:
-                    data["created_at"] = data["updated_at"]
-                conn.execute(f"INSERT INTO {table} ({','.join(data)}) VALUES ({','.join('?' for _ in data)})",
-                             tuple(data.values()))
-            row = _record(conn, table, character_id, row_id)
-            if table == "memory_items":
-                if not existing or any(existing[k] != row[k] for k in ("embed_text", "text_full", "cue_tags_json")):
-                    index_memory_item(conn, row)
-                if existing and existing["embed_text"] != row["embed_text"]:
-                    conn.execute("DELETE FROM memory_vectors WHERE memory_id=?", (row_id,))
-            elif table == "memory_vectors":
-                validate_vector(row)
-            elif table == "core_profile_slots" and row["status"] == "active" and (
-                    row["user_locked"] or row["slot_type"] == "taboo"):
-                validate_protected_profile(conn, character_id)
-            saved = dict(row)
+            if manual and edit_existing:
+                from backend.storage.repositories.memory_library import control
+                from backend.memory.memory_guard import remember_guard
+                kind="live" if table=="memory_items" else "slot"
+                rid=values["id"]
+                if control(conn,character_id,kind,rid):
+                    raise ValueError("此记录已在记忆页管理，请刷新并使用新版编辑器")
+                prior=_record(conn,table,character_id,rid)
+                if prior and values.get("text_full" if kind=="live" else "content"):
+                    remember_guard(conn,character_id,kind,dict(prior))
+                    values=dict(values)
+                    if kind=="live" and prior["text_full"]!=values["text_full"]:
+                        values.setdefault("topic_cluster","general")
+                        values.setdefault("cue_tags_json","[]")
+                        values.setdefault("user_locked",1)
+                    elif kind=="slot" and prior["content"]!=values["content"]:
+                        values.update(evidence_refs_json="[]",evidence_dates_json="[]",evidence_count=1)
+                        values.setdefault("user_locked",1)
+            saved, existing, changes = self.save_in(conn, table, character_id, values,
+                                                    edit_existing=edit_existing, create_token=create_token)
+            row_id = saved[ROW_IDS[table]]
+            if manual and changes:
+                from backend.storage.repositories.library_schema import note_action
+                kind="live" if table=="memory_items" else "slot"
+                note_action(conn,character_id,kind,row_id,"edit" if edit_existing else "create")
+                bump_library(conn,character_id)
+        if manual and changes:
+            self.db.maintenance.invalidate_memory(character_id)
         # Locking an impression protects its full wording. Other lock changes need no index update.
         if table == "memory_items" and (not existing or changes - {"evidence_count", "user_locked"}
                                         or ("user_locked" in changes and saved["text_fuzzy"])):
             self.db.maintenance.invalidate_retrieval(character_id, rows=(row_id,))
-        elif table == "memory_vectors":
+        elif table == "memory_vectors" and changes:
             self.db.maintenance.invalidate_retrieval(character_id, rows=(row_id,))
         return saved
 
     def delete(self, table: str, character_id: str, row_id: str, *, live_only=False) -> bool:
         column = ROW_IDS[table]
         with self.db.connect() as conn:
-            source_filter = " AND source_type='live'" if live_only and table == "memory_items" else ""
-            if table == "memory_items":
+            if table in ("memory_items","open_promises","core_profile_slots"):
                 conn.execute("BEGIN IMMEDIATE")
-                item = _record(conn, table, character_id, row_id)
-                if item and item["superseded_by"] and (not live_only or item["source_type"] == "live"):
-                    conn.execute("UPDATE memory_items SET superseded_by=? WHERE character_id=? AND superseded_by=?",
-                                 (item["superseded_by"], character_id, row_id))
-            deleted = conn.execute(f"DELETE FROM {table} WHERE character_id=? AND {column}=?" + source_filter,
-                                   (character_id, row_id)).rowcount
-            if deleted and table == "memory_items":
-                conn.execute("DELETE FROM memory_items_fts WHERE memory_id=?", (row_id,))
-        if deleted and table == "memory_items":
-            # Deleting a successor can also revive older rows via ON DELETE SET NULL.
-            self.db.maintenance.invalidate_retrieval(character_id)
+                deleted = delete_owned(conn, character_id, table, row_id, live_only=live_only)
+                if deleted:
+                    bump_library(conn, character_id)
+            else:
+                deleted = conn.execute(f"DELETE FROM {table} WHERE character_id=? AND {column}=?",
+                                       (character_id, row_id)).rowcount
+        if deleted and table in ("memory_items","open_promises","core_profile_slots"):
+            self.db.maintenance.invalidate_memory(character_id)
         elif deleted and table == "memory_vectors":
             self.db.maintenance.invalidate_retrieval(character_id, rows=(row_id,))
         return bool(deleted)
@@ -314,7 +349,11 @@ class MemoryV2Repository:
                 VALUES(?,?,?,?,?,?,?,?,?) RETURNING *
             """, (row_id, character_id, primary[0], values["content"], values["promise_type"],
                   values["trigger_at"], values["expires_at"], stamp, stamp)).fetchone()
-            return dict(row)
+            from backend.storage.repositories.library_schema import note_action
+            note_action(conn,character_id,"promise",row_id,"create")
+            bump_library(conn,character_id)
+        self.db.maintenance.invalidate_memory(character_id)
+        return dict(row)
 
     def retrieval_rows(self, character_id: str, model: str, ids=None) -> list[dict]:
         """Read the current character, matching vectors and previously segmented FTS text in one snapshot."""
@@ -327,9 +366,12 @@ class MemoryV2Repository:
                 + (" AND memory_id" + subset if args else ""), (character_id, *args))}
             rows = []
             for r in conn.execute("""
-                    SELECT m.*, v.embedding_blob FROM memory_items m LEFT JOIN memory_vectors v
+                    SELECT m.*, v.embedding_blob, COALESCE(mc.historical,0) AS historical
+                    FROM memory_items m LEFT JOIN memory_vectors v
                     ON v.memory_id=m.id AND v.character_id=m.character_id AND v.embedding_model=?
-                    WHERE m.character_id=?
+                    LEFT JOIN memory_control mc ON mc.character_id=m.character_id AND mc.kind='live'
+                         AND mc.record_id=m.id
+                    WHERE m.character_id=? AND COALESCE(mc.disabled,0)=0 AND COALESCE(mc.historical,0)<>2
                     """ + (" AND m.id" + subset if args else "") + " ORDER BY m.id", (model, character_id, *args)):
                 row = dict(r)
                 row["segmented_text"], row["segmented_cues"] = segments.get(row["id"], ("", ""))
@@ -370,11 +412,15 @@ class MemoryV2Repository:
     def record_recalls(self, character_id, rows, turn, stamp, revision, session_id, branch_id, historical,
                        *, request=None, is_current=None):
         """Commit the items actually injected. Pack text stays read-only; a per-character row tracks seed use."""
+        from backend.storage.repositories.library_schema import library_revision
+
         with self.db.maintenance.connection():
             if self.db.maintenance.memory_revision(character_id) != revision[:2]:
                 return
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if len(revision) > 4 and library_revision(conn, character_id) != revision[4]:
+                    return
                 if request is not None:
                     if (self.db.maintenance.memory_revision(character_id) != request.revision
                             or not is_current() or not request.claim(conn, stamp)):
@@ -387,6 +433,9 @@ class MemoryV2Repository:
                 for row in rows:
                     rid = row["storage_id"]
                     if row["source_type"] == "seed":
+                        # The seed usage shadow must never persist a private override in the pack's row or FTS.
+                        if "_original_seed" in row:
+                            row = dict(row["_original_seed"], storage_id=rid)
                         inserted = conn.execute("""
                             INSERT INTO memory_items(id,character_id,source_type,subject_scope,category,durability,text_full,
                                 text_fuzzy,embed_text,topic_cluster,cue_tags_json,event_year,event_date,source_date,
@@ -402,14 +451,15 @@ class MemoryV2Repository:
                             conn.execute("INSERT INTO memory_items_fts(memory_id,character_id,segmented_text,segmented_cues) "
                                          "VALUES(?,?,?,?)", (rid, character_id, row["segmented_text"], row["segmented_cues"]))
                     cooldown = {"core_fact": 4, "milestone": 4, "inside_joke": 8}.get(row["category"], 12)
+                    # A use changes ranking, not editorial order or the library's paging cursor.
                     conn.execute("""
-                        UPDATE memory_items SET recall_count=recall_count+1,last_recalled_at=?,updated_at=?,
+                        UPDATE memory_items SET recall_count=recall_count+1,last_recalled_at=?,
                             stability_days=min(3650.0,stability_days*1.35),cooldown_until_turn=?
                         WHERE id=? AND character_id=? AND source_type=? AND cooldown_until_turn<=?
                         AND (source_type='seed' OR (embed_text=? AND text_full=? AND created_at=?))
                         AND confidence='confirmed' AND is_archived_dormant=0 AND (superseded_by IS NULL OR ?)
                         AND (category<>'inside_joke' OR last_recalled_at='' OR julianday(?)-julianday(last_recalled_at)>=1)
-                        """, (stamp, stamp, turn+cooldown, rid, character_id, row["source_type"], turn,
+                        """, (stamp, turn+cooldown, rid, character_id, row["source_type"], turn,
                               row["embed_text"], row["text_full"], row["created_at"], historical, stamp))
             if rows:
                 self.db.maintenance.invalidate_retrieval(character_id, usage_only=True)
@@ -440,8 +490,11 @@ class MemoryV2Repository:
         return count
 
     def read_prompt_snapshot(self, character_id: str, session_id: str, branch_id: str,
-                             known_cursor: int | None, now_iso: str):
+                             known_cursor: int | None, now_iso: str, known_library: int | None = None):
         """Read the committed cursor and its bridge inputs from the same WAL snapshot."""
+        from backend.storage.repositories.library_schema import library_revision
+        from backend.storage.repositories.sleep_repo import active_slots, disabled_context_fields
+
         with self.db.connect() as conn:
             conn.execute("BEGIN")
             state = conn.execute("SELECT * FROM rolling_context_state WHERE character_id=? "
@@ -449,10 +502,13 @@ class MemoryV2Repository:
                                  (character_id, session_id, branch_id)).fetchone()
             state = dict(state) if state else {}
             cursor = state.get("last_settled_seq", -1)
-            if cursor == known_cursor:
+            version = library_revision(conn, character_id)
+            if cursor == known_cursor and (known_library is None or version == known_library):
                 return cursor, None
-            slots = [dict(r) for r in conn.execute("SELECT * FROM core_profile_slots "
-                                                   "WHERE character_id=? AND status='active'", (character_id,))]
+            state["_library_version"] = version
+            for field in disabled_context_fields(conn, character_id):
+                state[field] = ""
+            slots = active_slots(conn, character_id)
             promises = [dict(r) for r in conn.execute(f"""
                 SELECT content, status, expires_at, promise_type, trigger_at FROM open_promises
                 WHERE character_id=:character AND {PRIMARY_PROMISE_SCOPE} AND status IN ('pending','notified')

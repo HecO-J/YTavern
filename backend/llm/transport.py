@@ -43,6 +43,18 @@ def apply_generation_options(payload, options, messages, conversation_fields, *,
             payload[key] = value
 
 
+def merge_usage_counts(totals: dict[str, int], frame, *fields: str) -> None:
+    """SSE usage is cumulative. Missing or malformed counters must not erase a valid reply."""
+    if not isinstance(frame, dict):
+        return
+    for field in fields:
+        value = frame.get(field)
+        if isinstance(value, str) and value.isdecimal() and len(value) <= 18:
+            value = int(value)
+        if type(value) is int and 0 <= value < 10**18:
+            totals[field] = max(totals.get(field, 0), value)
+
+
 def split_system_context(messages: list[dict]) -> tuple[list[str], list[dict]]:
     """Separate the native system header and attach later notes to their user turn."""
     prefix, turns, pending = [], [], []

@@ -10,9 +10,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.attachments.registry import get_attachment_registry
 from backend.core.config_manager import load_user_config
@@ -20,18 +20,21 @@ from backend.core.events import AvatarStateEvent, PlaybackTarget
 from backend.core.logging_setup import attach_task_exception_logger
 from backend.core.paths import AUDIO_CACHE_DIR, EXPORTS_DIR, UPLOADS_DIR
 from backend.core.security import is_safe_upload_url, read_bounded_body
+from backend.memory.recall_flow import validate_recall_flow
 from backend.services.prompt_service import compile_session_prompt
 from backend.services.connection_resolver import resolve_session_connection
 from backend.services.runtime import AppRuntime, public_voice_state
 from backend.services.turn_runner import run_chat_turn_task
 from backend.prompt.preset_manager import PrefixCacheError
 from backend.core.memory_profile import ProfileCapacityError
+from backend.prompt.context_budget import ContextBudgetError
 from backend.prompt.regex_pipeline import RuleLimitError
 from backend.services.vision_service import sanitize_vision_frame
 from backend.services.voice_service import ReadingConflict, enqueue_swipe_synthesis
 from backend.storage.upload_owners import STORED_NAME, check_uploads, discard_draft_upload, owns_upload, save_upload, upload_receipt
 from backend.storage.repositories.session_repo import ActiveBranchChanged, CheckpointReadOnly
 from backend.storage.repositories.primary_timeline import PrimaryTimelineConflict
+from backend.storage.repositories.memory_trace import prompt_stamp, read_receipt
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -96,10 +99,36 @@ class PlaybackProgressReq(PlaybackReq):
     last_completed_seg_idx: int = Field(ge=1)
 
 
+class ContextDraft(BaseModel):
+    """Only the four controls available in the workbench can be overridden."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    max_context_tokens: int | None = Field(None, ge=2048, le=131072)
+    max_window_tokens: int | None = Field(None, ge=1, le=131072)
+    max_window_turns: int | None = Field(None, ge=12, le=512)
+    recall_flow: dict | None = None
+
+    @field_validator("recall_flow")
+    @classmethod
+    def check_flow(cls, value):
+        return validate_recall_flow(value)
+
+
 class PromptInspectReq(BaseModel):
     session_id: str
     draft_text: str = ""
     attachments: List[Dict[str, Any]] = []
+    character_id: str | None = None
+    branch_id: str | None = None
+    context_draft: ContextDraft | None = None
+
+    @field_validator("context_draft")
+    @classmethod
+    def check_draft(cls, value):
+        # Explicit null must not accidentally select regular plugin execution.
+        if value is None:
+            raise ValueError("试算草稿须为对象，使用现有方案时请传空对象。")
+        return value
 
 
 class VoiceSynthesizeReq(PlaybackReq):
@@ -457,10 +486,78 @@ def chat_abort(request: Request, body: ChatAbortReq) -> Dict[str, Any]:
     return {"ok": True, "epoch": new_epoch}
 
 
-@router.post("/chat/inspect")
-def inspect_prompt(request: Request, body: PromptInspectReq) -> Dict[str, Any]:
-    """实时透视本次发送的完整 Prompt（含草稿与待发附件、只读不扣减记忆粘性及世界书冷却）。"""
+class MemoryTraceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    character_id: str = Field(min_length=1, max_length=160)
+    session_id: str = Field(min_length=1, max_length=160)
+    branch_id: str = Field(min_length=1, max_length=160)
+    message_id: str = Field(min_length=1, max_length=160)
+    swipe_id: str = Field(min_length=1, max_length=160)
+
+
+@router.post("/chat/memory-trace")
+def memory_trace(request: Request, response: Response, body: MemoryTraceRequest) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    device = request.scope.get("tavern_remote_device")
+    if (device is not None or request.scope.get("tavern_remote_listener")) and getattr(device, "permission", "") != "full_control":
+        raise HTTPException(403, "当前设备无法查看回复带入的记忆。")
     rt = _rt(request)
+    pack = rt.active_pack
+    revision = rt.db.maintenance.restore_revision
+    if body.character_id != pack.id:
+        raise HTTPException(409, "角色已切换，请重新选择回复。")
+    trace = read_receipt(rt.db, pack, body.session_id, body.branch_id, body.message_id, body.swipe_id)
+    if rt.active_pack.id != pack.id or revision != rt.db.maintenance.restore_revision:
+        raise HTTPException(409, "记忆已切换，请重新选择回复。")
+    if trace is None:
+        raise HTTPException(404, "当前主陪伴对话中找不到这条可见回复。")
+    return trace
+
+
+def _preview_counts(bundle, compiled):
+    """A chat device can try a budget without receiving private text or candidate identities."""
+    def numbers(data, keys):
+        return {key: data[key] for key in keys if type(data.get(key)) in (bool, int)}
+
+    wb = bundle["workbench"]
+    retrieval = bundle.get("retrieval") or {}
+    meta = numbers(wb, ("model_configured", "plugins_skipped", "window_enabled", "consolidation_enabled",
+                        "window_due", "completed_turns", "history_truncated", "retained_history_turns",
+                        "removed_for_budget", "world_constant_count", "world_dynamic_count"))
+    meta.update(character_id=wb["character_id"], branch_id=wb["branch_id"], redacted=True,
+                selected_count=len(retrieval.get("selected", ())),
+                candidate_count=len(retrieval.get("candidates", ())))
+    budget = numbers(bundle.get("context_budget") or {}, (
+        "input_limit", "target", "estimated_input", "removed_for_capacity", "retained_user_messages",
+        "summary_pending", "removed_for_window", "plugin_omitted", "song_reduced"))
+    layers = numbers(compiled.token_breakdown, (
+        "l1", "l2", "l3", "l4", "author_and_director", "plugin_context", "song_context",
+        "static_base", "world_info_blue", "persona", "history"))
+    return dict(workbench=meta, context_budget=budget or None, token_breakdown=layers,
+                static_prefix_tokens=compiled.static_prefix_tokens,
+                total_estimated_tokens=compiled.total_estimated_tokens)
+
+
+@router.post("/chat/inspect")
+def inspect_prompt(request: Request, response: Response, body: PromptInspectReq) -> Dict[str, Any]:
+    """实时透视本次发送的完整 Prompt（含草稿与待发附件、只读不扣减记忆粘性及世界书冷却）。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    device = request.scope.get("tavern_remote_device")
+    restricted = bool((device is not None or request.scope.get("tavern_remote_listener"))
+                      and getattr(device, "permission", "") != "full_control")
+    if restricted and body.context_draft is None:
+        raise HTTPException(403, "只读设备可以在上下文工作台试算用量，无法查看提示原文。")
+    rt = _rt(request)
+    character = rt.active_pack.id
+    stamp = prompt_stamp(rt.db, character)
+    # Even an empty draft selects offline preview. Existing prompt inspection
+    # still reflects the configured model and active before-prompt callbacks.
+    draft = body.context_draft
+    if draft is not None:
+        revision = rt.db.maintenance.restore_revision
+        branch = _require_active_session(rt, body.session_id)["active_branch_id"]
+        if body.character_id not in (None, character) or body.branch_id not in (None, branch):
+            raise HTTPException(409, "角色或对话分支已切换，请刷新后重新试算。")
     if body.attachments:
         pack = rt.active_pack
         _require_active_session(rt, body.session_id)
@@ -481,14 +578,29 @@ def inspect_prompt(request: Request, body: PromptInspectReq) -> Dict[str, Any]:
             pending_attachments=attachments,
             commit_wi_state=False,
             read_only=True,
+            context_draft=draft.model_dump(exclude_none=True) if draft is not None else None,
         )
     except PrefixCacheError as e:
+        if restricted:
+            raise HTTPException(422, "当前预设无法试算，请在本机检查设置。") from e
         raise HTTPException(status_code=422, detail=e.result) from e
-    except (ProfileCapacityError, RuleLimitError) as e:
+    except (ProfileCapacityError, RuleLimitError, ContextBudgetError) as e:
+        if restricted:
+            raise HTTPException(422, "当前设置超出可用容量，请调整后重试。") from e
         raise HTTPException(status_code=422, detail=str(e)) from e
     except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail="找不到试算所需资料。" if restricted else str(e)) from e
 
+    if rt.active_pack.id != character or prompt_stamp(rt.db, character) != stamp:
+        raise HTTPException(409, "角色或记忆已更新，请刷新后重新试算。")
+    if draft is not None:
+        active = _require_active_session(rt, body.session_id)
+        if (rt.db.maintenance.restore_revision != revision or rt.active_pack.id != character
+                or bundle["pack"].id != character or active["active_branch_id"] != branch
+                or bundle["branch_id"] != branch):
+            raise HTTPException(409, "试算期间对话已切换，请刷新后重试。")
+        if restricted:
+            return _preview_counts(bundle, compiled)
     profile = bundle["profile"]
     previous_prefix = bundle.get("previous_static_prefix_sha256")
     readable_msgs = []
@@ -508,6 +620,8 @@ def inspect_prompt(request: Request, body: PromptInspectReq) -> Dict[str, Any]:
         "provider_type": profile.provider_type,
         "token_scale": round(float(bundle.get("token_scale", 1.0)), 4),
         "total_estimated_tokens": compiled.total_estimated_tokens,
+        "context_budget": bundle.get("context_budget"),
+        **({"workbench": bundle["workbench"]} if draft is not None else {}),
         "static_prefix_tokens": compiled.static_prefix_tokens,
         "static_prefix_message_count": compiled.static_prefix_message_count,
         "static_prefix_sha256": compiled.static_prefix_sha256,

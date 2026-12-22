@@ -1,7 +1,7 @@
 {
   "version": 1,
   "release_repo": "HecO-J/YTavern",
-  "tag": "v0.1.0",
+  "tag": "v0.1.1",
   "mirror_base": "",
   "bundles": [
     {
@@ -9,17 +9,18 @@
       "character_id": null,
       "tier": "minimal",
       "target_dir": "frontend_dist",
-      "size_mb": 0.589,
-      "sha256": "a8032efc7056de9c7b6416f470ce09b1261ec673ae6898753dda6cdc8c0578ff",
+      "size_mb": 0.628,
+      "sha256": "47f6c5ed2ec05ec34b098fca0b1f4ea15f2a25f686256b1ac58ea52ad17db912",
       "filename": "frontend_dist.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.0/frontend_dist.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.1/frontend_dist.zip"
       ],
       "files": [
-        "assets/index-C6Dtdc8e.css",
-        "assets/index-CY9cIMaP.js",
-        "assets/preact-Cz-1mOPJ.js",
-        "assets/settings-DHeSaj1G.js",
+        "assets/index-CV6J3GEU.js",
+        "assets/index-C_4uVZcA.css",
+        "assets/memory-DvINo5Nn.js",
+        "assets/preact-CSZHbUel.js",
+        "assets/settings-Decqwema.js",
         "index.html",
         "live2d/license.json",
         "live2d/p2l_runtime.wasm",

@@ -53,6 +53,8 @@ class ConnectionProfile:
     thinking_mode: Literal["auto", "native_on", "native_off", "tag_fallback"] = "auto"
     extra_headers: Dict[str, str] = field(default_factory=dict)
     extra_body: Dict[str, Any] = field(default_factory=dict)
+    context_window: Optional[int] = None
+    input_token_limit: Optional[int] = None
 
 
 @dataclass

@@ -9,6 +9,8 @@ test("prompt preview explains four layers, prefix changes and filtered candidate
     threshold: 0.42, sem_norm: 0.81, fts_norm: 0.64, recency_factor: 0.77, importance_norm: 0.5,
     source_bias: 0.01, via: "direct"};
   let response = {model_id: "sample", token_scale: 1, total_estimated_tokens: 100, static_prefix_tokens: 60,
+    context_budget: {input_limit: 5735, target: 32000, estimated_input: 145, retained_user_messages: 12,
+      removed_for_capacity: 4, removed_for_window: 2, song_reduced: true, plugin_omitted: true, summary_pending: true},
     static_prefix_sha256: hash, static_prefix_matches_previous: true, cache_lint: {passed:true, issues:[]},
     token_breakdown: {l1:50,l2:10,l3:30,l4:10}, cache_lint_warnings:[], messages:[], activated_world_info:[],
     activated_capsules:[], retrieval: {mode:"hybrid", query:"去哪里散步", elapsed_ms:7.25,
@@ -30,6 +32,10 @@ test("prompt preview explains four layers, prefix changes and filtered candidate
   await dialog.getByText(hash, {exact:true}).waitFor({timeout:3500});
   for (const layer of ["L1", "L2", "L3", "L4"]) assert.match(await dialog.innerText(), new RegExp(layer));
   assert.match(await dialog.innerText(), /与上轮一致/);
+  assert.match(await dialog.innerText(), /145\s*\/\s*5735/);
+  assert.match(await dialog.innerText(), /窗口.*2.*整轮.*4/s);
+  assert.match(await dialog.innerText(), /歌单.*插件/s);
+  assert.match(await dialog.innerText(), /整理中/);
   assert.match(await dialog.innerText(), /7\.25\s*ms/);
   await dialog.getByRole("list",{name:"进入 L4 的记忆"}).getByText("上次去了河堤",{exact:true}).waitFor({timeout:2500});
   await dialog.getByText("候选明细", {exact:false}).click();
@@ -49,4 +55,10 @@ test("prompt preview explains four layers, prefix changes and filtered candidate
   await inspect();
   await dialog.getByText("主设定含有时间宏", {exact:false}).waitFor();
   assert.equal(await dialog.getByText(hash, {exact:true}).count(), 0);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({state:"hidden"});
+  error = {status:422, json:{detail:"上下文长度超出本轮预算，测试私有内容"}};
+  await inspect();
+  await dialog.getByText(/超出本轮预算/).waitFor({timeout:2500});
+  assert.doesNotMatch(await dialog.innerText(), /测试私有内容/);
 });

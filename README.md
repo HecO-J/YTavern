@@ -2,11 +2,19 @@
 
 [框架源码](https://github.com/HecO-J/YTavern)
 
-资产版本 v0.1.0　｜　网页组件 1.0.0　｜　API 1.5.0
+资产版本 v0.1.1　｜　网页组件 1.0.0　｜　API 1.5.0
 
 YTavern 是一个通用 AI 角色陪伴框架。首次启动时只有 `_template` 模板角色。你可以添加多个角色，为每个角色配置独立的档案、世界设定、立绘、声音和 3D 衣装。网页和记忆检索运行在本机，对话使用你在设置中选择的模型服务。
 
 [安装框架](#在-windows-上安装) · [安装示范角色包](#安装示范角色包) · [添加自己的角色](#添加自己的角色)
+
+## v0.1.1 更新
+
+已安装 v0.1.0 的用户可在本机「设置 → 关于」检查更新。更新前建议先创建数据库快照，另行备份个人资料。请保留依赖清单原有换行，使用 Git 克隆时设置 `-c core.autocrlf=false`。
+
+- 在[记忆](docs/memory-library.md)里查找、修正、停用与恢复记忆，按事件日期浏览。聊天菜单可记下选中文段，并查询有凭据的长期记忆。
+- 在[上下文工作台](docs/context-budget.md)试算本轮输入并调整记忆召回流程。自动整理使用配置的模型服务，可能产生费用。
+- 首次安装可下载[当前版本源码](https://github.com/HecO-J/YTavern/archive/refs/tags/v0.1.1.zip)，按下方步骤安装。新版网页搭配原有的 BGE 和 Unity 资源，安装器会按清单获取和校验。
 
 ## 完全不懂代码？把下面这段话直接发给 AI 助手
 
@@ -43,7 +51,7 @@ python tools/setup_tavern.py --profile minimal
 
 ### 本地安装
 
-将所选档位的同版 ZIP 原样放到框架根目录下的 `release-assets/`。如果允许从 PyPI 获取 Python 依赖，执行这一条命令即可安装。
+准备 [v0.1.1 网页](https://github.com/HecO-J/YTavern/releases/tag/v0.1.1)及 [v0.1.0 的 BGE 和可选 Unity 播放器](https://github.com/HecO-J/YTavern/releases/tag/v0.1.0)，将所选档位的 ZIP 原样放到框架根目录下的 `release-assets/`。如果允许从 PyPI 获取 Python 依赖，执行这一条命令即可安装。
 
 ```powershell
 python tools/setup_tavern.py --profile minimal --local-dir ".\release-assets" --pip-index https://pypi.org/simple
@@ -79,7 +87,7 @@ Invoke-RestMethod 'http://127.0.0.1:18790/api/health' | Select-Object status, ac
 
 [官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)
 
-示范角色包可选。先安装上面的通用框架，再从示范仓取得同版源码，解压到与框架目录并列的 `demo-pack`。确认直接打开该目录就能看到 `characters/` 和 `assets_manifest.json`。在框架根目录运行以下命令。
+示范角色包可选。先安装上面的通用框架，再从示范仓取得 v0.1.0 角色包源码，解压到与框架目录并列的 `demo-pack`。确认直接打开该目录就能看到 `characters/` 和 `assets_manifest.json`。在框架根目录运行以下命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 tools/setup_tavern.py --install-pack "..\demo-pack" --profile minimal

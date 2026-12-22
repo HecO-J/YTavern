@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from backend.core.character_pack import CharacterPack
@@ -121,12 +121,142 @@ class Restore(Input):
     name: str = Field(pattern=SNAPSHOT_PATTERN)
 
 
+Kind = Literal["live","seed","slot","summary","glow","promise","suggestion"]
+
+
+class LibraryQuery(Input):
+    q: str = Field(default="",max_length=300)
+    kind: Kind | None = None
+    scope: Scope | Literal["unknown"] | None = None
+    source: Literal["auto","manual","seed","unknown"] | None = None
+    state: Literal["all","current","disabled","pending","history","favorite","dormant"] = "current"
+    view: Literal["list","recent","timeline"] = "list"
+    activity: Literal["new","changed","disabled","automatic"] | None = None
+    date_from: str = Field(default="",max_length=10)
+    date_to: str = Field(default="",max_length=10)
+    cursor: str = Field(default="",max_length=100)
+    limit: int = Field(default=50, ge=1,le=100)
+
+
+class LibraryKey(Input):
+    kind: Kind
+    id: str = Field(max_length=256)
+
+
+class LibraryWrite(LibraryKey):
+    version: str = Field(min_length=1,max_length=128)
+    action: Literal["create","edit","correct","evolve","disable","enable","lock","unlock","favorite",
+                    "unfavorite","restore","reset","delete","complete","accept","reject","confirm","promote"]
+    request_id: str = Field(pattern="^[a-f0-9]{32}$")
+    history_id: str | None = Field(default=None,max_length=128)
+    text: Text | None = None
+    scope: Scope | None = None
+    event_date: str | None = Field(default=None,max_length=10)
+    trigger_at: str | None = Field(default=None,max_length=64)
+    expires_at: str | None = Field(default=None,max_length=64)
+    locked: bool | None = None
+    category: Category | None = None
+    slot_type: SlotType | None = None
+    promise_type: Literal["scheduled_event","care_followup"] | None = None
+    cue_tags: list[Label] | None = Field(default=None,max_length=32)
+    importance: int | None = Field(default=None,ge=1,le=5)
+    confidence: Confidence | None = None
+    durability: Durability | None = None
+    topic_cluster: Label | None = None
+    embed_text: Text | None = None
+    message_id: str | None = Field(default=None,max_length=256)
+    swipe_id: str | None = Field(default=None,max_length=256)
+
+
+class ItemSearch(Input):
+    q: str = Field(default="",max_length=300)
+    source: Literal["live","seed"] | None = None
+    category: Category | None = None
+    state: Literal["current","superseded","dormant"] | None = None
+    limit: int | None = Field(default=50,ge=1,le=100)
+
+
+def _access(request):
+    device = request.scope.get("tavern_remote_device")
+    if device is None and not request.scope.get("tavern_remote_listener"):
+        return "local"
+    return "full_control" if getattr(device,"permission","")=="full_control" else "chat_only"
+
+
+def _local(request):
+    if _access(request)!="local":
+        raise HTTPException(403,"此操作只能在本机进行")
+
+
+def _library(request, response, pack, payload):
+    from backend.storage.repositories.memory_library import Library
+    from backend.storage.repositories.library_edits import change
+    response.headers["Cache-Control"]="private, no-store"
+    rt=request.app.state.rt
+    db=rt.db
+    revision=db.maintenance.restore_revision
+    access=_access(request)
+    write=isinstance(payload,LibraryWrite)
+    if write:
+        if access=="chat_only":
+            raise HTTPException(403,"当前设备只可查看")
+        if payload.action in ("delete","reset"):
+            _local(request)
+    if request.query_params.get("character_id")!=pack.id:
+        raise HTTPException(409,"请刷新后重新选择角色")
+    def check():
+        if rt.active_pack.id!=pack.id or db.maintenance.restore_revision!=revision:
+            raise HTTPException(409,"角色或备份已切换，请刷新后重试")
+    with db.maintenance.connection():
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            check()
+            lib=Library(conn,db,pack,access)
+            if write:
+                result,changed=change(lib,payload.model_dump(exclude_none=True))
+            elif isinstance(payload,LibraryQuery):
+                result=lib.search(payload.model_dump(exclude_none=True))
+            else:
+                result=lib.detail(payload.kind,payload.id)
+            check()
+        if write and changed:
+            db.maintenance.invalidate_memory(pack.id)
+        if isinstance(payload,LibraryQuery):
+            result["primary_memory_enabled"]=bool(lib.sid and session_allows_memory(rt,lib.sid))
+        check()
+        return result
+
+
+@router.post("/library")
+def library(request: Request, response: Response, pack: Pack, body: LibraryQuery):
+    return _library(request,response,pack,body)
+
+
+@router.post("/library/detail")
+def library_detail(request: Request, response: Response, pack: Pack, body: LibraryKey):
+    return _library(request,response,pack,body)
+
+
+@router.post("/library/change")
+def library_change(request: Request, response: Response, pack: Pack, body: LibraryWrite):
+    return _library(request,response,pack,body)
+
+
+@router.post("/items/search")
+def search_items(request: Request,response: Response,pack: Pack,body: ItemSearch):
+    response.headers["Cache-Control"]="private, no-store"
+    return list_items(request,pack,**body.model_dump())
+
+
 @router.get("/status")
 def status(request: Request, pack: Pack):
     repo = request.app.state.rt.memory_v2
     session, branch = repo.primary_scope(pack.id)
     state = repo.get("rolling_context_state", pack.id, pack.id) or {}
-    return {"character_id": pack.id, "primary_session_id": session, "primary_branch_id": branch,
+    if _access(request)=="chat_only":
+        state.pop("last_error",None)
+        state.pop("recent_summary",None)
+    return {"character_id": pack.id, "primary_session_id": session, "primary_branch_id": branch, "library_version":1,
             "primary_memory_enabled": bool(session and session_allows_memory(request.app.state.rt, session)),
             **{key: state.get(key, -1) for key in ("last_settled_seq", "last_extracted_seq")},
             "pending_retry_count": state.get("pending_retry_count", 0),
@@ -141,7 +271,18 @@ def select_primary(request: Request, pack: Pack, body: Primary):
 
 @router.get("/profile")
 def list_slots(request: Request, pack: Pack, status: SlotStatus | None = None):
-    return {"slots": request.app.state.rt.memory_v2.list_rows("core_profile_slots", pack.id, status=status)}
+    rows = request.app.state.rt.memory_v2.list_rows("core_profile_slots", pack.id, status=status)
+    return {"slots": _legacy_visible(request,pack,"slot",rows)}
+
+
+def _legacy_visible(request,pack,kind,rows):
+    if _access(request)!="chat_only":
+        return rows
+    with request.app.state.rt.db.connect() as conn:
+        blocked={r[0] for r in conn.execute("""SELECT record_id FROM memory_control
+                    WHERE character_id=? AND kind=? AND (disabled=1 OR historical=2)""",(pack.id,kind))}
+    private={"evidence_refs_json","evidence_dates_json","source_msg_id"}
+    return [{k:v for k,v in dict(row).items() if k not in private} for row in rows if row["id"] not in blocked]
 
 
 def save_slot(request, pack, body, slot_id=None, *, create_token=None):
@@ -150,7 +291,7 @@ def save_slot(request, pack, body, slot_id=None, *, create_token=None):
     if slot_id:
         values["id"] = slot_id
     row = rt.memory_v2.save("core_profile_slots", pack.id, values, edit_existing=bool(slot_id),
-                            create_token=create_token)
+                            create_token=create_token,manual=True)
     rt.prompt_snapshots.refresh_profile(rt.memory_v2, pack.id)
     return {"slot": row}
 
@@ -167,6 +308,7 @@ def edit_slot(request: Request, pack: Pack, slot_id: str, body: SlotEdits):
 
 @router.delete("/profile/{slot_id}")
 def delete_slot(request: Request, pack: Pack, slot_id: str):
+    _local(request)
     rt = request.app.state.rt
     if not rt.memory_v2.delete("core_profile_slots", pack.id, slot_id):
         raise HTTPException(404, "档案不存在")
@@ -184,18 +326,33 @@ def public_item(row):
 @router.get("/items")
 def list_items(request: Request, pack: Pack, source: Literal["seed", "live"] | None = None,
                category: Category | None = None, state: Literal["current", "superseded", "dormant"] | None = None,
-               q: str = ""):
+               q: str = "", limit: Annotated[int | None, Query(ge=1, le=100)] = None):
     seeds = [] if source == "live" else read_seed_items(pack)
-    rows = browse_items(request.app.state.rt.db, pack.id, seeds, source=source, category=category, state=state, query=q)
+    rows = browse_items(request.app.state.rt.db, pack.id, seeds, source=source, category=category, state=state,
+                        query=q, limit=limit, personal=_access(request)!="chat_only")
     return {"items": [public_item(row) for row in rows]}
 
 
 @router.get("/items/{item_id}/history")
-def history(request: Request, pack: Pack, item_id: str):
-    rows = item_history(request.app.state.rt.db, pack.id, item_id, read_seed_items(pack))
+def history(request: Request, response: Response, pack: Pack, item_id: str,
+            session_id: str | None = None, branch_id: str | None = None):
+    response.headers["Cache-Control"] = "private, no-store"
+    rt = request.app.state.rt
+    revision = rt.db.maintenance.restore_revision
+    device = request.scope.get("tavern_remote_device")
+    local = device is None and not request.scope.get("tavern_remote_listener")
+    can_quote = local or getattr(device, "permission", "") == "full_control"
+    rows = item_history(rt.db, pack.id, item_id, read_seed_items(pack),
+                        session_id=session_id if can_quote else None, branch_id=branch_id,personal=can_quote)
     if not rows:
         raise HTTPException(404, "记忆不存在")
-    return {"items": [public_item(row) for row in rows]}
+    if rt.active_pack.id != pack.id or revision != rt.db.maintenance.restore_revision:
+        raise HTTPException(409, "角色或记忆已切换，请重新打开记忆管理")
+    result = {"items": [public_item(row) for row in rows]}
+    if session_id is not None and branch_id is not None:
+        result["evidence"] = next((row["evidence"] for row in rows if row["id"] == item_id
+                                   and row["source_type"] == "live" and "evidence" in row.keys()), [])
+    return result
 
 
 def require_live(repo, pack, item_id):
@@ -211,18 +368,20 @@ def require_live(repo, pack, item_id):
 def create_item(request: Request, pack: Pack, body: NewItem, token: CreateToken = None):
     fields = {"category": "background_fact", "durability": "durable_trait", **body.storage_values()}
     return {"item": public_item(request.app.state.rt.memory_v2.save("memory_items", pack.id, fields,
-                                                                    create_token=token))}
+                                                                    create_token=token,manual=True))}
 
 
 @router.patch("/items/{item_id}")
 def edit_item(request: Request, pack: Pack, item_id: str, body: ItemEdits):
     repo = request.app.state.rt.memory_v2
     require_live(repo, pack, item_id)
-    return {"item": public_item(repo.save("memory_items", pack.id, {"id": item_id, **body.storage_values()}, edit_existing=True))}
+    return {"item": public_item(repo.save("memory_items", pack.id, {"id": item_id, **body.storage_values()},
+                                           edit_existing=True,manual=True))}
 
 
 @router.delete("/items/{item_id}")
 def delete_item(request: Request, pack: Pack, item_id: str):
+    _local(request)
     repo = request.app.state.rt.memory_v2
     require_live(repo, pack, item_id)
     if not repo.delete("memory_items", pack.id, item_id, live_only=True):
@@ -233,7 +392,7 @@ def delete_item(request: Request, pack: Pack, item_id: str):
 @router.get("/promises")
 def list_promises(request: Request, pack: Pack, status: ReminderStatus | None = None):
     repo = request.app.state.rt.memory_v2
-    return {"promises": repo.reminder_rows(pack.id, status=status),
+    return {"promises": _legacy_visible(request,pack,"promise",repo.reminder_rows(pack.id,status=status)),
             "host_now": datetime.now().astimezone().isoformat()}
 
 
@@ -246,6 +405,7 @@ def create_promise(request: Request, pack: Pack, body: NewPromise, token: Create
 
 @router.delete("/promises/{promise_id}")
 def cancel_promise(request: Request, pack: Pack, promise_id: str):
+    _local(request)
     if not request.app.state.rt.memory_v2.delete("open_promises", pack.id, promise_id):
         raise HTTPException(404, "挂念不存在")
     return {"ok": True}
@@ -270,12 +430,17 @@ def restore(request: Request, pack: Pack, body: Restore):
 
 @router.post("/migrate_legacy")
 def migrate(request: Request, pack: Pack, body: Migration):
+    if body.mode=="fresh_start":
+        _local(request)
     return {"count": request.app.state.rt.memory_v2.migrate_legacy(pack.id, body.mode)}
 
 
 @router.post("/sleep")
 async def sleep(request: Request, pack: Pack):
     rt = request.app.state.rt
+    from backend.storage.repositories.sleep_repo import progress_held
+    if await asyncio.to_thread(progress_held, rt.db,pack.id):
+        raise HTTPException(409,"请在记忆中核对已停用的整理底稿，修改或启用后再整理。")
     session, branch = await asyncio.to_thread(rt.memory_v2.primary_scope, pack.id)
     if not session:
         raise HTTPException(409, "请先选择主陪伴会话")

@@ -2,11 +2,13 @@ import { Component, type FunctionComponent } from "preact";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ChatAttachment, MessageItem, SwipeItem } from "../types";
 import { MessageBubble as Bubble } from "./MessageBubble";
+import type { MemoryAction } from "../state/memoryLink";
 import { TranscriptRows } from "./TranscriptRows";
 import { characterNickname, readingHistorySignal } from "../state/appStore";
 import { safeUploadUrl } from "../utils/safeUrl";
 
 interface MessageListProps {
+  onMemoryAction?: (action: MemoryAction) => void;
   canManageHistory: boolean;
   messages: MessageItem[];
   streamingMsgId: string | null;
@@ -99,6 +101,7 @@ export function MessageList(props: MessageListProps) {
     onDelete: (id: string, after: boolean) => latest.current.onDelete(id, after),
     onBranchFrom: (id: string, checkpoint: boolean) => latest.current.onBranchFrom(id, checkpoint),
     onExportMessageAudio: (id: string) => latest.current.onExportMessageAudio(id),
+    onMemoryAction: (action: MemoryAction) => latest.current.onMemoryAction?.(action),
   }), []);
   return <MessageTimeline {...props} {...actions} />;
 }
@@ -254,6 +257,7 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
 
           return (
             <MessageBubble
+              onMemoryAction={props.onMemoryAction}
               canManageHistory={props.canManageHistory}
               key={msg.id}
               msg={msg}

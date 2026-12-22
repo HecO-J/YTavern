@@ -415,7 +415,8 @@ def remote_settings_view(cfg: dict, *, full_control: bool) -> dict:
     for provider in cfg.get("providers", []):
         summary = {k: v for k, v in provider.items() if k in ("id", "name", "protocol", "enabled", "requires_key")}
         summary["models"] = [
-            {k: v for k, v in model.items() if k in ("id", "name", "enabled", "supports_vision", "context_window")}
+            {k: v for k, v in model.items() if k in ("id", "name", "enabled", "supports_vision", "context_window",
+                                                     "context_window_override")}
             for model in provider.get("models", [])
         ]
         view["providers"].append(summary)
@@ -472,6 +473,14 @@ def classify_remote_route(
     if norm.startswith("/api/sessions/test/"):
         return "full_control"
     if norm == "/api/memory/v2/backups" or norm.startswith("/api/memory/v2/backups/"):
+        return "local_only"
+    if norm == "/api/chat/memory-trace":
+        return "full_control"
+    if norm in ("/api/memory/v2/library", "/api/memory/v2/library/detail", "/api/memory/v2/items/search"):
+        return "chat_only" if verb == "POST" else "full_control"
+    if norm.startswith("/api/memory/v2/library/"):
+        return "full_control"
+    if norm.startswith("/api/memory/v2/") and verb == "DELETE":
         return "local_only"
     if norm == "/api/memory/v2" or norm.startswith("/api/memory/v2/"):
         return "chat_only" if is_read else "full_control"

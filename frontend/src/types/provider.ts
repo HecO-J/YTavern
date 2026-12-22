@@ -2,6 +2,7 @@ export interface ProviderModelItem {
   id: string;
   name: string;
   context_window?: number;
+  context_window_override?: number;
   thinking_mode?: "auto" | "native_on" | "native_off" | "tag_fallback";
   reasoning_effort?: string;
   supported_efforts?: string[];
