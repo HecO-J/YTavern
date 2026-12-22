@@ -1,122 +1,116 @@
 # YTavern
 
-[框架源码](https://github.com/HecO-J/YTavern)
+运行在本机的 AI 角色陪伴框架，提供对话、长期记忆、本地语音、点歌互动以及 2D、Live2D 与 3D 舞台支持。
 
-资产版本 v0.1.1　｜　网页组件 1.0.0　｜　API 1.5.0
+聊天记录与记忆数据均保存在本地，对话模型可接入常见服务（如 DeepSeek 及其他 OpenAI 兼容接口）。框架默认内置可编辑的模板角色，可按需导入现成角色包，或结合内置指南制作自己的角色。
 
-YTavern 是一个通用 AI 角色陪伴框架。首次启动时只有 `_template` 模板角色。你可以添加多个角色，为每个角色配置独立的档案、世界设定、立绘、声音和 3D 衣装。网页和记忆检索运行在本机，对话使用你在设置中选择的模型服务。
+> **使用许可**　本项目自有代码采用 [PolyForm Noncommercial 1.0.0](LICENSE)（Copyright © 2026 HecO-J），个人学习、使用、修改和分享须遵守许可条款，**仅限非商业使用，禁止打包售卖**。
 
-[安装框架](#在-windows-上安装) · [安装示范角色包](#安装示范角色包) · [添加自己的角色](#添加自己的角色)
+[快速部署](#快速部署推荐交给-ai-助手) · [功能概览](#功能概览) · [官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan) · [更新日志](CHANGELOG.md) · [反馈与交流](#反馈与交流)
 
-## v0.1.1 更新
+---
 
-已安装 v0.1.0 的用户可在本机「设置 → 关于」检查更新。更新前建议先创建数据库快照，另行备份个人资料。请保留依赖清单原有换行，使用 Git 克隆时设置 `-c core.autocrlf=false`。
+![YTavern 主界面与舞台效果](docs/images/showcase-main.webp)
 
-- 在[记忆](docs/memory-library.md)里查找、修正、停用与恢复记忆，按事件日期浏览。聊天菜单可记下选中文段，并查询有凭据的长期记忆。
-- 在[上下文工作台](docs/context-budget.md)试算本轮输入并调整记忆召回流程。自动整理使用配置的模型服务，可能产生费用。
-- 首次安装可下载[当前版本源码](https://github.com/HecO-J/YTavern/archive/refs/tags/v0.1.1.zip)，按下方步骤安装。新版网页搭配原有的 BGE 和 Unity 资源，安装器会按清单获取和校验。
+> *图示为[官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)的实机运行效果，对话和记忆均为虚构示例。示范角色仅作展示，不包含在框架源码与默认安装中。框架首次启动时提供可编辑的 `_template` 模板角色。*
 
-## 完全不懂代码？把下面这段话直接发给 AI 助手
+---
 
-> 请按照 `.agents/skills/setup-tavern/SKILL.md` 帮我检查这台电脑和本地资产包，按我选择的档位安装框架，打开模板角色，再告诉我去哪里填写对话模型密钥。
+## 快速部署（推荐交给 AI 助手）
 
-项目内置[五个 Agent 技能和两套离线练习](.agents/skills/README.md)。在 Codex、Claude Code 或 Antigravity 中打开解压后的项目根目录，直接阅读[安装与首次启动指南](.agents/skills/setup-tavern/SKILL.md)，无需全局安装技能。
+使用 **Codex、Claude Code、Antigravity 或 Cursor** 等 AI 助手时，可将以下指令发给助手。
 
-## 选一档开始
+```text
+请帮我部署 YTavern（仓库地址：https://github.com/HecO-J/YTavern）。
 
-| 想体验的功能 | 安装档位 | 模板框架使用的通用资产 |
-| --- | --- | --- |
-| 文字聊天、本地记忆、2D 立绘 | `minimal` | 2 包。`frontend_dist.zip` 提供网页，`embedding_bge_small_zh.zip` 提供 CPU 向量检索。 |
-| 为自有角色增加 Windows 3D 舞台 | `standard` | 共 3 包。在最小档上增加 `stage_player_win64.zip`，再导入自己的衣装。 |
-
-通用版兼容 `full` 命令，与 `standard` 安装相同的三包。语音运行环境、参考音和角色权重按需另备。资产标签用于匹配[通用资产清单](assets_manifest.json)中的文件名和 SHA256。网页组件和 API 独立编号。
-
-## 在 Windows 上安装
-
-使用 64 位 Python 3.11，在含有 `start.bat` 的目录打开 PowerShell。先查看环境、角色和发行包状态。
-
-```powershell
-python tools/setup_tavern.py --check --json
+1. 先询问安装目录。如我未指定，请推荐一个空间充足的非 C 盘目录，确认后再拉取仓库。
+2. 阅读仓库内的 `.agents/skills/setup-tavern/SKILL.md`，先检查本机配置，用通俗中文说明本机适合启用哪些功能。
+3. 与我确认安装档位以及角色方案（仅使用内置模板 / 同时安装官方示范角色包 https://github.com/HecO-J/YTavern-Lengyuan / 或后续自建角色）。若我表示不熟悉或由你决定，请根据本机硬件选择稳妥的配置完成部署。
+4. 部署完成后启动服务并打开网页。遇到填写模型 API 密钥、可能产生费用的连接测试，或涉及改动、覆盖本地已有资料的操作时，必须暂停并引导我亲自确认，不要代为执行。
 ```
 
-下文以 `minimal` 为例。需要 Windows 3D 播放器时，将安装和清点命令中的 `minimal` 换成 `standard` 或 `full`。
+<details>
+<summary>手动安装与离线安装入口（Windows 64 位 / Python 3.11）</summary>
 
-### 在线安装
+1. 下载[最新版本源码（Source code (zip)）](https://github.com/HecO-J/YTavern/releases/latest)并解压，进入包含 `start.bat` 的目录。
+2. 在 PowerShell 中执行以下命令安装并启动。
+   ```powershell
+   python tools/setup_tavern.py --profile minimal
+   .\start.bat
+   ```
+3. 完整的手动步骤、全程离线安装（含依赖校验）、Git 克隆注意事项、独立桌面启动器构建与升级迁移说明，见 [详细安装指南](docs/install.md)。
 
-安装器从 GitHub Release 下载所选档位的资源包，核对 SHA256，并通过 pip 安装 Python 依赖。安装成功后直接跳到[启动与连接模型](#启动与连接模型)。
+</details>
 
-```powershell
-python tools/setup_tavern.py --profile minimal
-```
+---
 
-### 本地安装
+## 功能概览
 
-准备 [v0.1.1 网页](https://github.com/HecO-J/YTavern/releases/tag/v0.1.1)及 [v0.1.0 的 BGE 和可选 Unity 播放器](https://github.com/HecO-J/YTavern/releases/tag/v0.1.0)，将所选档位的 ZIP 原样放到框架根目录下的 `release-assets/`。如果允许从 PyPI 获取 Python 依赖，执行这一条命令即可安装。
+- **长期记忆与上下文透明**　中文向量记忆检索运行在本机 CPU 上，不占用显存。可在「设置 → 记忆」中检索、修正、停用或恢复记忆，在「上下文工作台」查看每轮输入占比与召回明细。
+- **多形态角色舞台**　无独立显卡时可使用 2D 立绘与 Live2D。具备合适 Windows 显卡时可启用内置 Unity 3D 舞台并自由换装。
+- **本地语音与音乐互动**　支持按需接入 CosyVoice 3 或 GPT-SoVITS 本地语音合成，支持点歌、清唱、接唱、合唱与随机猜歌。
+- **角色卡与制作指南**　支持 SillyTavern V2/V3 角色卡与世界书导入导出。项目内置 5 套面向 AI 助手的操作指南（安装部署、从资料还原角色、创建角色包、导入 3D 衣装、CosyVoice 3 音色训练）。
+- **数据留在本地**　聊天记录、记忆库、备份快照与 API 密钥默认保存在本机 `user_data/` 目录，支持局域网及安全配对后的移动端访问。使用在线模型时，本轮输入会发往所选服务商，可能产生费用。
 
-```powershell
-python tools/setup_tavern.py --profile minimal --local-dir ".\release-assets" --pip-index https://pypi.org/simple
-```
+---
 
-**全程离线**时，另需准备与 Windows 64 位 Python 3.11 匹配的核心依赖及其全部间接依赖，放在 `release-assets/wheels/`。先清点并查看磁盘需求，另为 Python 环境和升级备份预留空间。
+### 查看和修改记忆
 
-```powershell
-python tools/setup_tavern.py --verify-offline --profile minimal --local-dir ".\release-assets"
-```
+在「设置 → 记忆」中搜索关键词，选中一条记录即可修改或停用。下图用虚构的周末约定演示检索结果。
 
-如果拿到的离线整包已经有 `release-assets/`，保留原目录结构。有 `wheels-sha256.txt` 时，清点和安装会逐个核对依赖文件。缺失、多余或内容发生变化时，请重新取得同版文件。缺少校验表时 `verified_wheels` 为 0，只能确认部分依赖名。请单独核实来源，清点通过后再安装。
+![在记忆库中检索湖边的约定](docs/images/showcase-memory.webp)
 
-```powershell
-python tools/setup_tavern.py --profile minimal --local-dir ".\release-assets"
-```
+### 查看本轮输入
 
-### 启动与连接模型
+在「上下文工作台」输入下一句提问，离线试算各部分用量。试算不会向对话模型发送消息。
 
-安装完成后启动文字模式并检查健康状态。
+![上下文工作台展示本轮输入的估算用量](docs/images/showcase-context.webp)
 
-```powershell
-.\start.bat --browser --engine none
-if ($LASTEXITCODE) { throw '酒馆启动失败，请先检查上面的诊断信息' }
-Invoke-RestMethod 'http://127.0.0.1:18790/api/health' | Select-Object status, active_character_id, embedding_ready
-```
+---
 
-首次启动应显示 `ok` 和 `_template`。点击「接入模型」或进入「设置 → 对话模型」，选择服务商，核对接口地址并按需填写 API 密钥，点「保存设置」。没有可选模型时点「获取模型」或手动添加。点「测试连接」会向服务商发出一次请求，可能产生费用。成功后如看到「用此模型对话」，点击它，再点「完成」回到聊天页。
+## 安装档位
 
-以后可以双击 `start.bat`。如需独立的 Windows 启动器，在 PowerShell 中运行 `.\tools\build_desktop_launcher.ps1` 生成 `YTavern.exe`。源码包只包含启动器源码和构建脚本。
+安装时可按本机硬件选择合适档位，后续可随时升档补装。
 
-## 安装示范角色包
+| 档位 | 适用场景 | 通用框架包含内容 |
+| :--- | :--- | :--- |
+| **`minimal`** | 普通电脑 / 无独立显卡 / 先体验对话与记忆 | 预编译网页界面 + CPU 中文记忆检索模型（支持 2D 立绘与 Live2D） |
+| **`standard`** | Windows 独立显卡 / 需要 3D 舞台 | 最小档 + Windows 3D 舞台播放器 |
+| **`full`** | 搭配包含额外语音权重的角色包 | 通用框架内容同 `standard`。加装角色包时一并启用对应高档资源 |
 
-[官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)
+> 语音合成运行环境（CosyVoice 3 / GPT-SoVITS）及本地麦克风语音识别均为可选组件，可按需另行安装。
 
-示范角色包可选。先安装上面的通用框架，再从示范仓取得 v0.1.0 角色包源码，解压到与框架目录并列的 `demo-pack`。确认直接打开该目录就能看到 `characters/` 和 `assets_manifest.json`。在框架根目录运行以下命令。
+---
 
-```powershell
-.\.venv\Scripts\python.exe -B -X utf8 tools/setup_tavern.py --install-pack "..\demo-pack" --profile minimal
-```
+## 官方示范角色包
 
-需要更多资源时，按示范仓说明选择 `standard` 或 `full`，同时安装对应档位的通用框架。离线加装时，在命令末尾加 `--local-dir "..\demo-zips"`，指向存放同版角色资源 ZIP 的目录。安装后重新启动 YTavern，在「设置 → 角色档案」切换角色。
+[官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)提供角色档案、世界书、记忆、Live2D、3D 衣装与音色权重。安装步骤见[加装指南](docs/install.md#安装示范角色包)。
 
-## 添加自己的角色
+## 文档索引
 
-可把这段话交给项目里的 AI 助手。Codex 也可以直接用 `$recreate-character`。
+- **自建角色**　[内置技能与练习导航](.agents/skills/README.md) · [从资料还原角色](.agents/skills/recreate-character/SKILL.md) · [角色包制作](.agents/skills/create-character-pack/SKILL.md)
+- **进阶参考**　[详细安装与离线部署](docs/install.md) · [记忆管理说明](docs/memory-library.md) · [上下文工作台](docs/context-budget.md) · [常见问题与隐私边界](docs/faq.md)
+- **版本变更**　[更新日志 (CHANGELOG.md)](CHANGELOG.md) · [开发与测试说明](AGENTS.md)
 
-> 请按 `.agents/skills/recreate-character/SKILL.md` 用 YTavern 还原我喜欢的角色。先读我的材料，核对版本和允许的用途，制作独立文字角色。验证记忆的直接命中、换问法和无关问题，测试没见过的多轮场景。声音、Live2D 或 3D 按我的选择加入。交付能使用的成品、实测结果、未测项和恢复方法。
+---
 
-[完整流程](.agents/skills/recreate-character/SKILL.md) · [找素材](.agents/skills/recreate-character/references/sources.md) · [建包练习](.agents/skills/recreate-character/references/workshop.md) · [人设与记忆](.agents/skills/recreate-character/references/memory.md) · [参考音与切片](.agents/skills/recreate-character/references/voice.md) · [立绘和动态模型](.agents/skills/recreate-character/references/visuals.md) · [实装验收](.agents/skills/recreate-character/references/evaluation.md)
+## 反馈与交流
 
-安装最小档后可离线试做一位原创电台剪辑师。下面的命令在新目录里生成示例并核对六个场景，不切换当前角色，不需要对话密钥。
+- **报告问题 / 提出功能建议**　请前往 [Issues](https://github.com/HecO-J/YTavern/issues/new/choose) 选择对应表单提交，便于复现与跟进。
+- **使用交流 / 分享角色与舞台**　欢迎前往 [Discussions](https://github.com/HecO-J/YTavern/discussions)。
 
-```powershell
-$demo = Join-Path ([IO.Path]::GetTempPath()) ('yt-demo-' + [guid]::NewGuid().ToString('N'))
-& .\.venv\Scripts\python.exe -B -X utf8 -m tools.character_lab demo --work $demo --hybrid
-```
+---
 
-已有角色设定时看[角色包制作指南](.agents/skills/create-character-pack/SKILL.md)。安装后在「设置 → 角色档案」切换角色。
+## 致谢与许可
 
-给角色换装时阅读 [3D 衣装导入与热调](.agents/skills/import-3d-outfit/SKILL.md)。准备好授权语料后，可以按 [CosyVoice 3 音色训练指南](.agents/skills/cosyvoice3-lora-training/SKILL.md) 制作音色。
+YTavern 的构建受益于以下开源项目与社区成果，在此一并致谢。
 
-开发与验证命令见 [AGENTS.md](AGENTS.md)。框架代码适用 [MIT 许可证](LICENSE)。第三方模型、运行时与自行添加的素材各自适用原发布者的许可。详见[第三方组件与署名](THIRD_PARTY_NOTICES.md)。
+- **[SillyTavern](https://github.com/SillyTavern/SillyTavern)**　角色卡（CCv2/CCv3）与世界书格式生态参考
+- **[CosyVoice](https://github.com/FunAudioLLM/CosyVoice)** & **[GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)**　本地语音合成与微调支持
+- **[FunASR](https://github.com/modelscope/FunASR)** & **[BGE](https://huggingface.co/BAAI/bge-small-zh-v1.5)**　本地中文语音识别与向量检索模型
+- **[UniVRM](https://github.com/vrm-c/UniVRM)**、**[lilToon](https://github.com/lilxyzw/lilToon)** & **[uLipSync](https://github.com/hecomi/uLipSync)**　3D 角色加载、材质渲染与口型同步
+- **[FastAPI](https://github.com/fastapi/fastapi)** & **[Preact](https://github.com/preactjs/preact)**　本地服务与轻量前端界面框架
 
-再次分发前，用 `python tools/release_rights.py --init output/release-rights.local.json` 建立内部核准表。分发离线依赖时加 `--wheels-dir release-assets/wheels`。记录来源、版本、权利人、许可证、书面依据、分发范围、署名要求、复核人和日期。经授权人员逐件签核后将 `approved` 设为 `true`，把命令中的 `--init` 改为 `--check` 检查覆盖范围。权限记录请保密。未核准的文件暂缓分发。
+完整第三方组件与各自原始许可声明见 [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
 
-默认忽略本地资料目录和模板之外的自建角色。把个人资料放在仓库外或 `user_data/`。自定义目录在仓库内时，请先把它写入 `.gitignore`。
-
+本项目自有代码采用 **[PolyForm Noncommercial 1.0.0](LICENSE)** 许可（Copyright © 2026 HecO-J），仅限非商业使用，禁止任何形式的商业盈利、收费服务或打包售卖。第三方模型、运行时及用户自行导入的素材均适用其原权利人许可。

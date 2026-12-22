@@ -165,7 +165,13 @@ export function AboutTab({remote, updateCfg}: Props) {
       </div>
       <p>本机运行的 AI 角色陪伴框架，支持对话、记忆、语音、音乐和 2D、Live2D、3D 舞台。</p>
       <dl class="about-facts">
-        <dt>开源协议</dt><dd>{info.license}{!hasRepo && " · 尚未绑定公开仓库"}</dd>
+        <dt>代码许可</dt>
+        <dd>
+          {hasRepo
+            ? <a href="https://polyformproject.org/licenses/noncommercial/1.0.0.txt" target="_blank" rel="noopener noreferrer">{info.license}</a>
+            : info.license}
+          {" · 仅限非商业使用"}{!hasRepo && " · 尚未绑定公开仓库"}
+        </dd>
         <dt>运行环境</dt>
         <dd class="mono">API {info.api_version} · 前端 {info.frontend_version} · Python {info.python_version}</dd>
         <dt>当前角色包</dt><dd>{character.name} <span class="mono">({character.id})</span> · {character.source}</dd>

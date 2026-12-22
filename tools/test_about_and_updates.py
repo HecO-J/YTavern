@@ -85,6 +85,8 @@ class AboutTests(unittest.IsolatedAsyncioTestCase):
             info = (await client.get("/api/about")).json()
             self.assertEqual((info["version"], info["repository"], info["api_version"]), ("v0.1.0", "", "1.2.3"))
             self.assertTrue(info["local"])
+            self.assertEqual(info["license"], "PolyForm Noncommercial 1.0.0")
+            self.assertIn("Preact · 网页界面，MIT 许可证。", info["credits"])
             self.assertEqual(info["character"]["name"], "旧名称")
             fields = {"display_name": "新名称", "id": self.pack.id, "version": "1.0", "update_repo": "example/extra"}
             fixtures.write(self.pack.pack_root, "pack.json", json.dumps(fields).encode())

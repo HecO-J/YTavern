@@ -44,7 +44,8 @@ async function launch() {
       absWorkingDir: fileURLToPath(frontend), entryPoints: ["src/main.tsx"], bundle: true,
       outdir: "test-output", format: "iife", write: false, jsx: "automatic", jsxImportSource: "preact",
     });
-    const browser = await chromium.launch({ channel: "chrome", headless: true });
+    // Keep Chromium's playback clock running even on hosts without an output device.
+    const browser = await chromium.launch({ channel: "chrome", headless: true, args: ["--disable-audio-output"] });
     return { browser, bundle, slot };
   } catch (err) {
     slot.close();

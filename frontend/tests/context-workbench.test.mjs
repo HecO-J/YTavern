@@ -93,6 +93,21 @@ test("workbench is a sibling of memory, has its own help and guards unsaved draf
   assert.deepEqual(writes,[]);
 });
 
+test("Escape as soon as the workbench enters full screen exits it without closing settings", async t=>{
+  const {page,studio,button}=await fixture(t);
+  await studio.evaluate(host=>{
+    const observer=new MutationObserver(()=>{
+      if (!host.classList.contains("cw-full")) return;
+      observer.disconnect();
+      host.closest("dialog").dispatchEvent(new Event("cancel",{cancelable:true}));
+    });
+    observer.observe(host,{attributes:true,attributeFilter:["class"]});
+  });
+  await button("全屏").click();
+  await button("全屏").waitFor();
+  assert.equal(await page.locator("dialog[open]").count(),1);
+});
+
 test("overview drills down, tries a real draft without sending and applies only the changed rule",async t=>{
   const {page,studio,button,requests,writes}=await fixture(t);
   const card=id=>studio.locator('[data-node="'+id+'"]');

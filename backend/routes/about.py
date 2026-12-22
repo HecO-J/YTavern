@@ -56,7 +56,7 @@ def about(request: Request):
     return {
         "name": "YTavern", "version": manager.current, "api_version": request.app.version,
         "frontend_version": read_object(manager.root / "frontend/package.json").get("version", "未知"),
-        "python_version": platform.python_version(), "license": "MIT", "credits": _CREDITS,
+        "python_version": platform.python_version(), "license": "PolyForm Noncommercial 1.0.0", "credits": _CREDITS,
         "repository": f"https://github.com/{manager.repo}" if manager.repo else "",
         "character": {"name": str(meta.get("display_name") or pack.display_name or pack.id),
                       "id": pack.id, "source": _SOURCES.get(pack.source, pack.source)},

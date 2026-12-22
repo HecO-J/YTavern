@@ -244,6 +244,8 @@ test("deletion is separate from disabling and requires a second local action",as
   await button("删除记录").click();
   await dialog.getByRole("button",{name:"确认删除"}).click();
   await t.waitFor(()=>assert.equal(writes[0]?.action,"delete"));
+  // The other record is visible even before the delete response refreshes the list.
+  await record(page,me.text).waitFor({state:"detached"});
   await record(page,"喜欢周末去海边。").waitFor();
   assert.equal(await page.getByText(me.text,{exact:true}).count(),0);
 });

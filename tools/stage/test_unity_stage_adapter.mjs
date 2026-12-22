@@ -525,12 +525,18 @@ test("UnityStageAdapter streams QOI frames, handles errors/recovery, Sleep Gate 
     assert.deepEqual(hiddenCheck.lastControlMsg, { type: "hide" });
 
     // Restore visibility, inject malformed QOI frame, verify adapter closes stream & recovers cleanly on reconnect.
-    await page.evaluate(() => {
+    const framesBeforeRecovery = await page.evaluate(() => {
+      const frames = Number(document.querySelector("#stage-chat canvas").dataset.frames);
       delete document.hidden;
       window.nextFrameBad = true;
       document.dispatchEvent(new Event("visibilitychange"));
+      return frames;
     });
-    await page.waitForTimeout(1400);
+    await page.waitForFunction(prior => {
+      const streams = window.sockets.filter(s => s.url.endsWith("/api/stage/stream"));
+      return streams.length >= 2 && streams.at(-1).readyState === 1
+        && Number(document.querySelector("#stage-chat canvas")?.dataset.frames) > prior;
+    }, framesBeforeRecovery, { timeout: 5000 });
     const recoveryCheck = await page.evaluate(() => {
       const streamSockets = window.sockets.filter((s) => s.url.endsWith("/api/stage/stream"));
       const canvas = document.querySelector("#stage-chat canvas");

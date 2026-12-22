@@ -5,7 +5,26 @@ description: 安装或升级 YTavern，排查发行包、Python 环境或启动�
 
 # 安装与首次启动
 
-在含有 `start.bat`、`assets_manifest.json` 和 `tools/` 的项目根目录操作。以下命令以 Windows PowerShell 和 64 位 Python 3.11 为例。已有的 `.\.runtime\python311\python.exe` 或 `py -3.11` 均可用作引导解释器。
+## 零前置拉取与路径对齐
+
+1. 检查当前目录是否同时包含 `start.bat`、`assets_manifest.json` 和 `tools/setup_tavern.py`。已找到安装目录时直接进入。用户只要求体检或排障时，先定位已有目录，不要另装一份。
+2. 首次安装还没有源码时，先向用户确认安装位置。若未指定，用 `Get-PSDrive -PSProvider FileSystem` 查看剩余空间，优先推荐有足够空间、可写的非 C 盘目录。说明还需为 Python 环境、角色素材和备份留出空间。已确认的路径无需重复询问。
+3. 确认后，从[最新正式版](https://github.com/HecO-J/YTavern/releases/latest)下载 Source code (zip)，解压到新目录，进入直接含有上述三个文件的那一层。也可以在目标位置的上一级执行下方命令取得主分支。将 `YTavern` 换成确认的文件夹名。若目标已有其他文件，先核对，避免覆盖。Git 参数用于保留依赖文件的原始换行，便于日后在软件内升级。
+
+```powershell
+git clone -c core.autocrlf=false https://github.com/HecO-J/YTavern.git YTavern
+Set-Location -LiteralPath .\YTavern
+```
+
+下文在框架根目录使用 Windows PowerShell 和 64 位 Python 3.11。需要手动升级或迁移时先读[从旧版升级](../../../docs/install.md#从旧版升级)，核对实际资料目录和备份，保留旧安装。
+
+## AI 操作红线
+
+助手可代做环境体检、目录建议、档位选择、创建虚拟环境、安装已选资源和校验文件。遇到下列情况必须暂停，说明影响并引导用户亲自确认。
+
+- **填写 API 密钥**时，由用户在本机网页亲自输入并保存。不要索要、读取或代填密钥。
+- **可能产生费用的模型测试**，包括「测试连接」和发送试聊消息，由用户了解费用后亲自操作。在此之前只验证本地服务。
+- **覆盖、删除或改动已有用户资料**前，列明受影响的资料、备份和恢复方法，等用户确认。不要自行清空目录、还原快照或绕过文件冲突检查。
 
 ## 先做只读体检
 
@@ -19,12 +38,23 @@ if (-not (Test-Path -LiteralPath $bootstrap)) {
     }
 }
 if (-not $bootstrap) { throw '请先准备 Windows 64 位 Python 3.11' }
+& $bootstrap -B -c "import sys, struct; print(sys.version.split()[0], struct.calcsize('P') * 8)"
 & $bootstrap -B -X utf8 tools/setup_tavern.py --check --json
 ```
 
-查看 `python_version`、`gpu`、`venv_ready`、`bundles` 和 `packs`。用户只要体检时，报告缺件和可用功能即可。要安装时，沿用用户选定的档位。尚未选定时，用通俗中文说明各档区别，再请用户选择。
+确认解释器显示 `3.11.x 64`。查看 `python_version`、`gpu`、`venv_ready`、`issues`、`bundles` 和 `packs`。用户只要体检时，报告缺件和可用功能即可。遇到端口占用、虚拟环境损坏或显存问题时看[常见问题](../../../docs/faq.md)。
 
-- `minimal` 安装网页、CPU 记忆模型和清单中属于最小档的角色素材，适合文字对话和 2D 立绘。
+## 角色方案对齐
+
+首次安装时，在体检后说明本机可用的功能，把尚未确定的档位和角色方案一起问清。已选定的方案直接沿用。
+
+1. **只用默认模板**。保留可编辑的 `_template`，不下载角色素材。
+2. **同时加装官方示范角色包**。从主仓首页的[官方示范角色包](../../../README.md#官方示范角色包)链接进入示范仓，核对素材使用说明。下载角色仓库源码，与框架目录并列放置，按下方「加装外部角色包」执行。
+3. **稍后自建角色**。先完成模板安装，后续按 [recreate-character](../recreate-character/SKILL.md) 从用户提供的资料制作。
+
+如果用户不熟悉档位或委托助手决定，优先保证稳定。无独显、显存无法确认或可用显存不足时选 `minimal`。需要 3D 且首张 NVIDIA 显卡达到自动高清档（`gpu.total_mib` 至少 6000、`gpu.free_mib` 至少 3500）时推荐 `standard`。这是保守建议，用户可稍后升档。说明选择理由，按用户授权继续安装。若连角色方案也交由助手选择，默认用模板。
+
+- `minimal` 安装网页、CPU 记忆模型和清单中属于最小档的角色素材，适合文字对话、2D 立绘和 Live2D。
 - `standard` 加上清单中的 Windows 3D 舞台和角色配套素材。
 - `full` 再加入清单中的额外语音权重。模板框架只发行通用素材，`full` 与 `standard` 安装相同的三包。
 
@@ -42,7 +72,7 @@ if (-not $bootstrap) { throw '请先准备 Windows 64 位 Python 3.11' }
 & $bootstrap -B -X utf8 tools/setup_tavern.py --verify-offline --profile minimal --local-dir ".\release-assets"
 ```
 
-清点通过后运行下方安装命令。随包附有校验表的全离线安装会忽略系统 pip 配置、额外的 `PIP_FIND_LINKS` 和下载缓存。没有校验表的自备材料可沿用 `PIP_FIND_LINKS`。如果只有 ZIP 且用户允许使用 `--pip-index` 联网装 Python 依赖，可跳过离线清点。
+清点通过后运行下方安装命令。随包附有校验表的全离线安装会忽略系统 pip 配置、额外的 `PIP_FIND_LINKS` 和下载缓存。没有校验表的自备材料可沿用本地 `PIP_FIND_LINKS`。如果只有 ZIP 且用户允许联网安装 Python 依赖，可跳过离线清点，在下方安装命令末尾追加 `--pip-index https://pypi.org/simple`。
 
 ```powershell
 & $bootstrap -B -X utf8 tools/setup_tavern.py --profile minimal --local-dir ".\release-assets"
@@ -78,6 +108,6 @@ if ($LASTEXITCODE) { throw '酒馆启动失败，请先检查上面的诊断信�
 Invoke-RestMethod 'http://127.0.0.1:18790/api/health' | Select-Object status, active_character_id, embedding_ready, stage_player_ready, tts_ready, asr_ready
 ```
 
-首次验收加 `--browser`，等服务就绪再读健康接口。日常双击 `start.bat` 仍可打开桌面版。`status` 应为 `ok`，`active_character_id` 应是体检报告中启用的角色。安装向量模型后检查 `embedding_ready`。标准档另查 `stage_player_ready`。如果默认端口已被其他程序占用，可指定空闲端口，如 `.\start.bat --browser --port 18791`，并同步改用对应的健康接口地址。
+首次验收加 `--browser`，等服务就绪再读健康接口。日常双击 `start.bat`，装有桌面依赖时会打开桌面窗口，否则使用浏览器。`status` 应为 `ok`，`active_character_id` 应是体检报告中启用的角色。安装向量模型后检查 `embedding_ready`。标准档和完整档另查 `stage_player_ready`。如果默认端口已被其他程序占用，可指定空闲端口，如 `.\start.bat --browser --port 18791`，并同步改用对应的健康接口地址。
 
-引导用户点击首次启动的「接入模型」或打开「设置 → 对话模型」。选择服务商，核对接口地址，在网页里按需亲自填写 API 密钥并点「保存设置」。没有可选模型时点「获取模型」或手动添加模型 ID。点击「测试连接」会向服务商发送一次简短请求，可能产生费用。成功后如看到「用此模型对话」，点击它，再点「完成」。密钥只交给网页的本地保存流程，聊天、命令行和仓库源码中均不记录。用一条短消息验证模型能回复。启用语音合成时到「设置 → 语音朗读」核对自动选择的引擎并试听。若用户尚未配置模型，分别报告已验证的本地启动状态和待完成的模型连接。
+引导用户点击首次启动的「接入模型」或打开「设置 → 对话模型」。由用户选择服务商，核对接口地址，在网页里按需亲自填写 API 密钥并点「保存设置」。没有可选模型时点「获取模型」或手动添加模型 ID。告知「测试连接」会向服务商发送一次简短请求，可能产生费用。由用户确认后亲自测试，成功后如看到「用此模型对话」，点击它，再点「完成」。如需试聊，也由用户自行发送一条短消息。启用语音合成时到「设置 → 语音朗读」核对自动选择的引擎并试听。若用户尚未配置模型，分别报告已验证的本地启动状态和待完成的模型连接。

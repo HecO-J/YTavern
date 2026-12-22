@@ -1,7 +1,7 @@
 {
   "version": 1,
   "release_repo": "HecO-J/YTavern",
-  "tag": "v0.1.1",
+  "tag": "v0.1.2",
   "mirror_base": "",
   "bundles": [
     {
@@ -10,17 +10,17 @@
       "tier": "minimal",
       "target_dir": "frontend_dist",
       "size_mb": 0.628,
-      "sha256": "47f6c5ed2ec05ec34b098fca0b1f4ea15f2a25f686256b1ac58ea52ad17db912",
+      "sha256": "8695c5f9ecd1b6e1b8a81f1ad1ce15a8eacb0dce76b103b2c497b79b9cf5007f",
       "filename": "frontend_dist.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.1/frontend_dist.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.2/frontend_dist.zip"
       ],
       "files": [
-        "assets/index-CV6J3GEU.js",
+        "assets/index-CEgqCv_E.js",
         "assets/index-C_4uVZcA.css",
         "assets/memory-DvINo5Nn.js",
         "assets/preact-CSZHbUel.js",
-        "assets/settings-Decqwema.js",
+        "assets/settings-9g5BaYt7.js",
         "index.html",
         "live2d/license.json",
         "live2d/p2l_runtime.wasm",
@@ -37,7 +37,7 @@
       "sha256": "1b81e949fbc47fa8fb9306e67202766bae99dccd75643942677fb31cc2314b06",
       "filename": "embedding_bge_small_zh.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.0/embedding_bge_small_zh.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.2/embedding_bge_small_zh.zip"
       ],
       "files": [
         "config.json",
@@ -56,7 +56,7 @@
       "sha256": "acbecca5100079969fa86ab7878d600f5082359d4bc29fed57d5c975a99b5bd3",
       "filename": "stage_player_win64.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.0/stage_player_win64.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.2/stage_player_win64.zip"
       ],
       "files": [
         "D3D12/D3D12Core.dll",

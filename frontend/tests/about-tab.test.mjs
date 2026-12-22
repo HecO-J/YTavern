@@ -13,7 +13,7 @@ async function setup(t, {permission = "local", about, ...options} = {}) {
   const remote = permission !== "local";
   const info = {
     name: "YTavern", version: "v0.1.0", api_version: "1.5.0", frontend_version: "1.0.0",
-    python_version: "3.11", license: "MIT", credits: ["Preact · MIT", "FastAPI · MIT"],
+    python_version: "3.11", license: "PolyForm Noncommercial 1.0.0", credits: ["Preact · MIT", "FastAPI · MIT"],
     character: {id: "sample", name: "测试角色", source: "内置"}, repository,
     local: !remote, status: initial,
     update_settings: {channel: "stable", auto_check_enabled: false, auto_update_enabled: false},
@@ -58,6 +58,9 @@ test("About loads local metadata, persists only edited settings and checks on de
   assert.match(await pane.innerText(), /测试角色.*sample.*内置/);
   assert.equal(await pane.getByRole("link", {name:"打开 GitHub 仓库"}).getAttribute("href"), repository);
   await pane.getByText("开源组件与授权说明").click();
+  assert.match(await pane.innerText(), /代码许可[\s\S]*仅限非商业使用/);
+  assert.equal(await pane.getByRole("link", {name: "PolyForm Noncommercial 1.0.0"}).getAttribute("href"),
+    "https://polyformproject.org/licenses/noncommercial/1.0.0.txt");
   await pane.getByText("Preact · MIT").waitFor();
   await pane.getByText(/第三方角色包素材/).waitFor();
   const check = pane.getByRole("checkbox", {name:"启动时自动检查更新"});

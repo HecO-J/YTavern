@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useRef, useState} from "preact/hooks";
+import {useLayoutEffect, useRef, useState} from "preact/hooks";
 import {useMemoryAccess} from "../../hooks/useMemoryAccess";
 import type {ContextDraft, Link, RecallFlow} from "../../types/context";
 import {activeSessionSignal, captureCharacterContext, messagesSignal} from "../../state/appStore";
@@ -119,7 +119,8 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
     const parent = host.current?.closest(".settings-content-pane");
     if (parent) parent.scrollTop=0;
   },[full,view]);
-  useEffect(()=>{
+  // Escape can arrive before passive effects run after the full-screen toggle.
+  useLayoutEffect(()=>{
     const dlg = host.current?.closest("dialog");
     if (!dlg || !full) return;
     const cancel = (e:Event)=>{

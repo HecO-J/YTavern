@@ -1,0 +1,70 @@
+name: 报告问题
+description: 记录在哪一步遇到了问题、看到的现象和报错信息。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容会公开。请用虚构示例说明问题，隐去密钥、账号、个人路径和聊天记录。请勿上传备份、完整日志或诊断包。
+  - type: input
+    id: environment
+    attributes:
+      label: 系统环境
+      description: 请填写系统版本和使用方式。涉及语音或 3D 舞台时，请补充显卡型号和显存。
+      placeholder: Windows 11，桌面版，独立显卡 8 GB
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: YTavern 版本
+      description: 在「设置 → 关于」中查看。无法启动时请填写下载的版本。
+      placeholder: v0.1.2
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: 安装档位
+      options:
+        - minimal
+        - standard
+        - full
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请按顺序写明操作，并说明原本希望看到什么。
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 预期……
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际现象
+      description: 请说明在哪一步出现了什么情况，以及能否再次遇到。
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: 报错信息
+      description: 只粘贴去除个人信息后的关键几行。没有报错时请填写「无」。
+    validations:
+      required: true
+  - type: dropdown
+    id: diagnostics
+    attributes:
+      label: 是否尝试过备份或导出诊断日志？
+      description: 仅用于了解排查进度，无需为提交问题专门操作。
+      options:
+        - 尚未尝试
+        - 只尝试过备份
+        - 只尝试过导出诊断日志
+        - 两项都尝试过
+    validations:
+      required: true
