@@ -6,13 +6,13 @@
 
 > **使用许可**　本项目自有代码采用 [PolyForm Noncommercial 1.0.0](LICENSE)（Copyright © 2026 HecO-J），个人学习、使用、修改和分享须遵守许可条款，**仅限非商业使用，禁止打包售卖**。
 
-[快速部署](#快速部署推荐交给-ai-助手) · [功能概览](#功能概览) · [官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan) · [更新日志](CHANGELOG.md) · [反馈与交流](#反馈与交流)
+[快速部署](#快速部署推荐交给-ai-助手) · [功能概览](#功能概览) · [YTavern 示范角色包 · 泠鸢yousa](https://github.com/HecO-J/YTavern-Lengyuan) · [更新日志](CHANGELOG.md) · [反馈与交流](#反馈与交流)
 
 ---
 
 ![YTavern 主界面与舞台效果](docs/images/showcase-main.webp)
 
-> *图示为[官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)的实机运行效果，对话和记忆均为虚构示例。示范角色仅作展示，不包含在框架源码与默认安装中。框架首次启动时提供可编辑的 `_template` 模板角色。*
+> *图示为[YTavern 示范角色包 · 泠鸢yousa](https://github.com/HecO-J/YTavern-Lengyuan)的实机运行效果，对话和记忆均为虚构示例。示范角色仅作展示，不包含在框架源码与默认安装中。框架首次启动时提供可编辑的 `_template` 模板角色。*
 
 ---
 
@@ -25,7 +25,7 @@
 
 1. 先询问安装目录。如我未指定，请推荐一个空间充足的非 C 盘目录，确认后再拉取仓库。
 2. 阅读仓库内的 `.agents/skills/setup-tavern/SKILL.md`，先检查本机配置，用通俗中文说明本机适合启用哪些功能。
-3. 与我确认安装档位以及角色方案（仅使用内置模板 / 同时安装官方示范角色包 https://github.com/HecO-J/YTavern-Lengyuan / 或后续自建角色）。若我表示不熟悉或由你决定，请根据本机硬件选择稳妥的配置完成部署。
+3. 与我确认安装档位以及角色方案（仅使用内置模板 / 同时安装 YTavern 示范角色包 · 泠鸢yousa https://github.com/HecO-J/YTavern-Lengyuan / 或后续自建角色）。若我表示不熟悉或由你决定，请根据本机硬件选择稳妥的配置完成部署。
 4. 部署完成后启动服务并打开网页。遇到填写模型 API 密钥、可能产生费用的连接测试，或涉及改动、覆盖本地已有资料的操作时，必须暂停并引导我亲自确认，不要代为执行。
 ```
 
@@ -82,9 +82,9 @@
 
 ---
 
-## 官方示范角色包
+## 示范角色包
 
-[官方示范角色包](https://github.com/HecO-J/YTavern-Lengyuan)提供角色档案、世界书、记忆、Live2D、3D 衣装与音色权重。安装步骤见[加装指南](docs/install.md#安装示范角色包)。
+[YTavern 示范角色包 · 泠鸢yousa](https://github.com/HecO-J/YTavern-Lengyuan)由粉丝制作，提供角色档案、世界书、记忆、Live2D、3D 衣装与音色权重。安装步骤见[加装指南](docs/install.md#安装示范角色包)。
 
 ## 文档索引
 
@@ -103,14 +103,24 @@
 
 ## 致谢与许可
 
-YTavern 的构建受益于以下开源项目与社区成果，在此一并致谢。
+感谢以下开源项目的作者和贡献者。
 
-- **[SillyTavern](https://github.com/SillyTavern/SillyTavern)**　角色卡（CCv2/CCv3）与世界书格式生态参考
-- **[CosyVoice](https://github.com/FunAudioLLM/CosyVoice)** & **[GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)**　本地语音合成与微调支持
-- **[FunASR](https://github.com/modelscope/FunASR)** & **[BGE](https://huggingface.co/BAAI/bge-small-zh-v1.5)**　本地中文语音识别与向量检索模型
-- **[UniVRM](https://github.com/vrm-c/UniVRM)**、**[lilToon](https://github.com/lilxyzw/lilToon)** & **[uLipSync](https://github.com/hecomi/uLipSync)**　3D 角色加载、材质渲染与口型同步
-- **[FastAPI](https://github.com/fastapi/fastapi)** & **[Preact](https://github.com/preactjs/preact)**　本地服务与轻量前端界面框架
+### 设计参考与生态兼容
 
-完整第三方组件与各自原始许可声明见 [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
+- [SillyTavern](https://github.com/SillyTavern/SillyTavern)　角色卡（CCv2、CCv3）与世界书格式兼容。
+- [Open-LLM-VTuber](https://github.com/Open-LLM-VTuber/Open-LLM-VTuber)　实时语音交互与视觉功能设计参考。
+- [LangCore Live2D Studio](https://github.com/Misakago/langcore-live2d-studio)　2D 角色动画制作流程参考。
+
+### 基础框架与工具链
+
+- **本地服务与界面**　[FastAPI](https://github.com/fastapi/fastapi)、[Preact](https://github.com/preactjs/preact)、[pywebview](https://github.com/r0x0r/pywebview)。
+- **记忆检索与模型推理**　[BGE](https://huggingface.co/BAAI/bge-small-zh-v1.5)、[ONNX Runtime](https://github.com/microsoft/onnxruntime)、[PyTorch](https://github.com/pytorch/pytorch)。
+- **语音合成与识别**　[CosyVoice](https://github.com/QwenAudio/CosyVoice)、[GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)、[FunASR](https://github.com/modelscope/FunASR)。
+- **音频处理与歌本制作**　[FFmpeg](https://ffmpeg.org/)、[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)、[Demucs](https://github.com/facebookresearch/demucs)、[Qwen3-ASR 与 Qwen3-ForcedAligner](https://github.com/QwenLM/Qwen3-ASR)。
+- **2D 与 3D 舞台**　[psd2live](https://github.com/tsunehimatoi/psd2live)、[UniVRM](https://github.com/vrm-c/UniVRM)、[lilToon](https://github.com/lilxyzw/lilToon)、[uLipSync](https://github.com/hecomi/uLipSync)。
+- **模型制作与转制**　[Blender](https://github.com/blender/blender)、[MMD Tools](https://github.com/MMD-Blender/blender_mmd_tools)。
+- **移动端与远程连接**　[EasyTier](https://github.com/EasyTier/EasyTier)、[ZXing](https://github.com/zxing/zxing)。
+
+部分组件仅在启用相应功能或制作素材时使用。主要组件的来源、署名及许可见[第三方组件说明](THIRD_PARTY_NOTICES.md)。
 
 本项目自有代码采用 **[PolyForm Noncommercial 1.0.0](LICENSE)** 许可（Copyright © 2026 HecO-J），仅限非商业使用，禁止任何形式的商业盈利、收费服务或打包售卖。第三方模型、运行时及用户自行导入的素材均适用其原权利人许可。
