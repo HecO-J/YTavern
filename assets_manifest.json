@@ -1,7 +1,7 @@
 {
   "version": 1,
   "release_repo": "HecO-J/YTavern",
-  "tag": "v0.1.3",
+  "tag": "v0.1.4",
   "mirror_base": "",
   "bundles": [
     {
@@ -13,7 +13,7 @@
       "sha256": "2650c091168b8a017d03870450367e034990abaac840fad7e81085e0d8053fa5",
       "filename": "frontend_dist.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.3/frontend_dist.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.4/frontend_dist.zip"
       ],
       "files": [
         "assets/index-CXQpCG3_.js",
@@ -37,7 +37,7 @@
       "sha256": "1b81e949fbc47fa8fb9306e67202766bae99dccd75643942677fb31cc2314b06",
       "filename": "embedding_bge_small_zh.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.3/embedding_bge_small_zh.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.4/embedding_bge_small_zh.zip"
       ],
       "files": [
         "config.json",
@@ -56,7 +56,7 @@
       "sha256": "76ee30353b6ed7cf9e4ac18804bc97924a865b2297abfccc5f5cd7845f0f1f9c",
       "filename": "stage_player_win64.zip",
       "urls": [
-        "https://github.com/HecO-J/YTavern/releases/download/v0.1.3/stage_player_win64.zip"
+        "https://github.com/HecO-J/YTavern/releases/download/v0.1.4/stage_player_win64.zip"
       ],
       "files": [
         "D3D12/D3D12Core.dll",

@@ -269,3 +269,49 @@ class AboutTests(unittest.IsolatedAsyncioTestCase):
         ctrl.get_json.return_value = {"instance_id": updates.instance_id(APP_ROOT, self.profile)}
         ctrl._shutdown_replacement()
         ctrl.post.assert_called_once_with("/api/system/shutdown", token=ctrl.shutdown_token)
+
+    async def test_github_proxy_resolution_and_error_message(self):
+        self.assertEqual(
+            releases._parse_windows_proxy_server("127.0.0.1:7897"),
+            {"http": "127.0.0.1:7897", "https": "127.0.0.1:7897"},
+        )
+        self.assertEqual(
+            releases._parse_windows_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7897;socks=127.0.0.1:7898;"),
+            {"http": "127.0.0.1:7897", "https": "127.0.0.1:7897", "socks": "socks4://127.0.0.1:7898"},
+        )
+        # Loopback NO_PROXY (set by local offline voice runtime) must not mask OS system proxy.
+        with patch.object(releases.urllib.request, "getproxies_environment",
+                          return_value={"no": "127.0.0.1,localhost,::1"}), \
+                patch.object(releases, "_system_proxies", return_value={"https": "127.0.0.1:7897"}):
+            self.assertEqual(releases.resolve_github_proxy(), "http://127.0.0.1:7897")
+        # Explicit GitHub NO_PROXY bypasses both env and system proxy.
+        with patch.object(releases.urllib.request, "getproxies_environment",
+                          return_value={"no": "github.com", "https": "http://127.0.0.1:8888"}), \
+                patch.object(releases, "_system_proxies", return_value={"https": "127.0.0.1:7897"}):
+            self.assertIsNone(releases.resolve_github_proxy())
+        # Env proxy overrides system proxy without querying OS settings.
+        with patch.object(releases.urllib.request, "getproxies_environment",
+                          return_value={"https": "http://127.0.0.1:8888"}), \
+                patch.object(releases, "_system_proxies") as sys_proxy:
+            self.assertEqual(releases.resolve_github_proxy(), "http://127.0.0.1:8888")
+            sys_proxy.assert_not_called()
+        # SOCKS-only proxy without socksio must not raise ImportError.
+        real_client = self.client_patch.temp_original
+        with patch.object(releases, "find_spec", return_value=None), \
+                patch.object(releases.urllib.request, "getproxies_environment",
+                             return_value={"all": "socks5://127.0.0.1:7898"}), \
+                patch.object(releases, "_system_proxies", return_value={}):
+            self.assertIsNone(releases.resolve_github_proxy())
+            async with real_client() as client:
+                self.assertFalse(client._trust_env)
+        # Resolved HTTP proxy is passed directly into AsyncClient with trust_env kept False.
+        with patch.object(releases, "resolve_github_proxy", return_value="http://127.0.0.1:7897"):
+            async with real_client() as client:
+                self.assertFalse(client._trust_env)
+                transport = client._transport_for_url(httpx.URL("https://api.github.com"))
+                self.assertIn("AsyncHTTPProxy", repr(transport._pool))
+        # ProxyError yields a clear message pointing users to their proxy settings.
+        self.manager.configure(self.enabled)
+        self.reply = httpx.ProxyError("proxy refused")
+        result = await self.manager.check()
+        self.assertIn("代理", result["message"])

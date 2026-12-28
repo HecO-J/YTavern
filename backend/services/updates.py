@@ -47,6 +47,8 @@ def _describe(error):
         return str(error)
     if isinstance(error, (asyncio.TimeoutError, httpx.TimeoutException)):
         return "连接 GitHub 超时，请稍后重试。"
+    if isinstance(error, httpx.ProxyError):
+        return "无法通过代理连接 GitHub，请检查系统代理设置或代理软件是否正在运行。"
     if isinstance(error, httpx.HTTPError):
         return "暂时无法连接 GitHub，请检查网络后再试。"
     if isinstance(error, OSError):
@@ -163,7 +165,7 @@ class UpdateManager:
                 try:
                     async with releases.github_client() as client:
                         result = await asyncio.wait_for(
-                            releases.discover(self.repo, channel, self.current, guard, client), timeout=8)
+                            releases.discover(self.repo, channel, self.current, guard, client), timeout=20)
                     guard()
                     state.update(result)
                     if state["state"] == "available":
