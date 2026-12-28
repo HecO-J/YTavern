@@ -1,18 +1,55 @@
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.core import process_tree
 from backend.routes import songs
 from backend.services import demucs_installer
 from tools.songs.prepare_demucs import _lock_install, python_exe
 
 
 class InstallerTests(unittest.TestCase):
+    def test_failed_job_close_keeps_handle_for_retry(self):
+        child = process_tree.GatedProcess(Mock(pid=123))
+        child._job = object()
+        job = child._job
+        with (patch.object(process_tree.ctypes, "windll", create=True) as dll,
+              patch.object(process_tree.ctypes, "WinError", create=True, return_value=OSError()),
+              self.assertLogs(process_tree._LOG, level="ERROR")):
+            close = dll.kernel32.CloseHandle
+            close.side_effect = [False, True]
+            with self.assertRaises(OSError):
+                child.close()
+            self.assertIs(child._job, job)
+            self.assertFalse(child._closed)
+            dll.kernel32.TerminateJobObject.assert_called_once_with(job, 1)
+            child.close()
+            self.assertEqual(close.call_count, 2)
+            close.assert_called_with(job)
+            self.assertIsNone(child._job)
+            self.assertTrue(child._closed)
+
+    def test_reader_timeout_closes_raw_pipe_and_retries_join(self):
+        child = process_tree.GatedProcess(Mock(pid=123))
+        child.process.poll.return_value = 0
+        child._reader = Mock()
+        child._reader.is_alive.side_effect = [True, True, False]
+        with (patch.object(process_tree, "kill_process_tree"),
+              self.assertLogs(process_tree._LOG, level="WARNING")):
+            with self.assertRaises(TimeoutError):
+                child.close()
+            child.process.stdout.raw.close.assert_called_once()
+            self.assertEqual(child._reader.join.call_count, 2)
+            self.assertFalse(child._closed)
+            child.close()
+            self.assertTrue(child._closed)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.runtime = self.root / "runtime"
@@ -80,6 +117,38 @@ exe.touch()
         self.assertFalse(escaped.exists())
         self.assertEqual(self.client.post(self.url, headers=self.headers).status_code, 409)
 
+    def test_registration_failure_never_releases_gate(self):
+        marker = self.root / "ran"
+        self.script.write_text(f"from pathlib import Path; Path({str(marker)!r}).touch()", encoding="utf-8")
+        with (patch.object(process_tree, "own_windows_tree", side_effect=OSError("private")),
+              self.assertLogs(demucs_installer.__name__, level="ERROR") as logged):
+            self.assertEqual(self.manager.start()["state"], "failed")
+        self.assertFalse(marker.exists())
+        self.assertNotIn("private", str(logged.output))
+
+    def test_shared_gate_drains_large_pipe_and_close_is_idempotent(self):
+        log = self.root / "child.log"
+        self.script.write_text("import sys\nfor _ in range(2000): print('x' * 256)\n"
+                               "print('finished', file=sys.stderr)\n", encoding="utf-8")
+        child = process_tree.GatedProcess.start(self.script, [], cwd=self.root, env=None, log_path=log)
+        self.addCleanup(child.close)
+        self.wait(lambda: child.poll() is not None)
+        self.assertEqual(child.poll(), 0)
+        self.assertTrue(log.read_bytes().endswith(b"finished\n"))
+        self.assertFalse(child._reader.is_alive())
+        child.close()
+
+    def test_tree_kill_escalates_with_bounded_wait_and_safe_diagnostics(self):
+        child = Mock(pid=123, **{"poll.return_value": None})
+        child.wait.side_effect = [subprocess.TimeoutExpired("private", 2), 0]
+        with (patch.object(process_tree.subprocess, "run", side_effect=OSError("private")),
+              patch.object(process_tree.os, "killpg", create=True, side_effect=OSError("private")),
+              self.assertLogs(process_tree._LOG, level="WARNING") as logs):
+            process_tree.kill_process_tree(child, None)
+        child.kill.assert_called_once()
+        self.assertEqual([c.kwargs["timeout"] for c in child.wait.call_args_list], [2, 2])
+        self.assertNotIn("private", str(logs.output))
+
     def test_manual_install_and_other_servers_share_the_runtime_lock(self):
         self.runtime.mkdir()
         with (self.runtime / "install.lock").open("a+b") as manual:
@@ -92,7 +161,7 @@ exe.touch()
     def test_windows_wait_lock_retries_past_contention_instead_of_deadlock(self):
         import errno
         import os
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
 
         if os.name != "nt":
             self.skipTest("Windows msvcrt locking only")
@@ -222,6 +291,44 @@ rt = Path({str(self.runtime)!r})
         backend.run(self.root / "track.flac", v_out, i_out, lambda _p: None)
         self.assertEqual(v_out.read_bytes(), b"VOCAL-BYTES")
         self.assertEqual(i_out.read_bytes(), b"INST-BYTES")
+
+    def test_roformer_and_dereverb_pad_short_inputs_and_trim_every_output_at_its_own_rate(self):
+        from types import SimpleNamespace
+        import numpy as np
+        import soundfile as sf
+        from tools.songs.separate_vocals import _RoFormerBackend, _DereverbBackend
+
+        source = self.root / "short.wav"
+        voice = self.root / "vocals.flac"
+        music = self.root / "instrumental.flac"
+        model = SimpleNamespace(sample_rate=16000, is_roformer=True, model_data_cfgdict=SimpleNamespace(
+            audio=SimpleNamespace(hop_length=160, sample_rate=16000), inference=SimpleNamespace(dim_t=201)))
+
+        for backend_type in (_RoFormerBackend, _DereverbBackend):
+            backend = object.__new__(backend_type)
+            for frames in (8003, 16000, 20000):
+                with self.subTest(worker=backend_type.__name__, frames=frames):
+                    sf.write(source, np.full(frames, .25, dtype="float32"), 8000)
+                    saved = source.read_bytes()
+
+                    def separate(path):
+                        data, sr = sf.read(path, dtype="float32")
+                        self.assertGreaterEqual(len(data) / sr, 2)
+                        self.assertEqual(Path(path) == source, frames >= 16000)
+                        if frames < 16000:
+                            self.assertTrue(np.all(data[frames:] == 0))
+                        names = (["(Vocals).flac", "(Instrumental).flac"] if backend_type is _RoFormerBackend
+                                 else ["(NoReverb).flac"])
+                        for name in names:
+                            sf.write(Path(model.output_dir) / name, np.repeat(data, 2), 16000)
+                        return names
+
+                    backend.separator = SimpleNamespace(model_instance=model, separate=separate)
+                    backend.run(source, voice, music if backend_type is _RoFormerBackend else None, lambda _: None)
+                    for track in ([voice, music] if backend_type is _RoFormerBackend else [voice]):
+                        self.assertEqual(sf.info(track).frames, frames * 2)
+                        self.assertEqual(sf.info(track).samplerate, 16000)
+                    self.assertEqual(source.read_bytes(), saved)
 
     def test_batch_stdio_isolates_stray_library_prints_from_json_protocol(self):
         import io

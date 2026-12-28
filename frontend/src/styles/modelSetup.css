@@ -42,8 +42,14 @@
   .app-shell[data-portrait="true"] .chat-stage-full:has(> .model-setup-prompt) {
     grid-template-rows: minmax(0, 1fr) auto auto;
   }
-  .app-shell[data-portrait="true"] .chat-stage-full:has(> .model-setup-prompt):has(> .singing-bar[data-anchor="composer"]) {
+  .app-shell[data-portrait="true"] .chat-stage-full:has(> .model-setup-prompt):has(> .singing-bar) {
     grid-template-rows: minmax(0, 1fr) auto auto auto;
+  }
+  .app-shell[data-portrait="true"] .chat-stage-full:has(> .singing-bar[data-anchor^="top_"]):has(> .model-setup-prompt) {
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+  }
+  .app-shell[data-portrait="true"] .chat-stage-full:has(> .singing-bar[data-anchor^="top_"]) > .model-setup-prompt {
+    grid-row: 3;
   }
   .app-shell[data-portrait="true"] .chat-stage-full > .model-setup-prompt {
     grid-row: 2;

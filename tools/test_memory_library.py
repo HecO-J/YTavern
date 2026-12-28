@@ -54,6 +54,23 @@ class LibraryTests(LivingMemoryChatFixture,unittest.TestCase):
         return self.api("/change",kind=entry["kind"],id=entry["id"],action=action,
                         version=entry["version"],**values)
 
+    def test_update_filters_follow_the_viewer_but_event_dates_do_not_shift(self):
+        for key,stamp in (("before","2025-05-20T15:59:59.999999+00:00"),
+                          ("start","2025-05-20T16:00:00+00:00"),
+                          ("next","2025-05-21T16:00:00+00:00")):
+            self.add_live(id=key,event_date="2025-05-21")
+            with self.db.connect() as conn:
+                conn.execute("UPDATE memory_items SET updated_at=? WHERE id=?",(stamp,key))
+        day = dict(kind="live",date_from="2025-05-21",date_to="2025-05-21")
+        def matches(offset, **opts):
+            page=self.api(**day,date_from_offset=offset,date_to_offset=offset,**opts)
+            self.assertEqual(page["total"],page["counts"]["current"])
+            return {row["id"] for row in page["items"]}
+        self.assertEqual(matches(480), {"start"})
+        self.assertEqual(matches(-420), {"next"})
+        self.assertEqual(matches(480,view="timeline"), {"before","start","next"})
+        self.api(**day,date_from_offset=1500,expected=422)
+
     def test_scope_catalog_cursor_and_keyword_search_are_complete(self):
         for i in range(13):
             self.add_live(id="memo"+str(i),text_full="咖啡 "+str(i),cue_tags_json='["散步"]')

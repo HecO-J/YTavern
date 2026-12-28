@@ -16,6 +16,7 @@ from backend.core.security import (
     redact_text,
     set_profile_api_key,
     url_origin,
+    validate_api_key,
     validate_providers,
     validate_public_settings,
 )
@@ -101,6 +102,7 @@ def upsert_provider(body: ProviderUpsertReq) -> Dict[str, Any]:
     key = (body.api_key or "").strip()
     pdata["base_url"] = body.base_url.strip()
     try:
+        validate_api_key(key)
         validate_public_settings(pdata)
         validate_providers([pdata])
         if key and not pdata["base_url"]:
@@ -258,6 +260,10 @@ def list_profiles() -> Dict[str, Any]:
 def upsert_profile(body: ProfileUpsertReq) -> Dict[str, Any]:
     pid = body.id.split("::", 1)[0] if "::" in body.id else ("deepseek" if body.id == "deepseek-official" else body.id)
     if body.api_key is not None and body.api_key.strip():
+        try:
+            validate_api_key(body.api_key)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         with _CONFIG_LOCK:
             entry = next((p for p in load_user_config()["providers"] if p["id"] == pid), None)
             if not entry:

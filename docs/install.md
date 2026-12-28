@@ -1,6 +1,6 @@
 # YTavern 安装与升级
 
-资产版本 v0.1.2　｜　网页组件 1.0.0　｜　API 1.5.0
+资产版本 v0.1.3　｜　网页组件 1.0.0　｜　API 1.5.0
 
 第一次安装，请先[准备源码与 Python](#准备源码与-python)，再按网络条件选择一种方式。已安装的用户请直接看[从旧版升级](#从旧版升级)。
 
@@ -87,6 +87,12 @@ python tools/setup_tavern.py --profile minimal --local-dir ".\release-assets"
 ## 启动与连接模型
 
 安装后再次执行 `python tools/setup_tavern.py --check --json`，确认 `venv_ready` 和所选档位各包的 `installed` 均为 `true`。首次可用浏览器打开文字模式。
+
+如果你从源码构建网页，或沿用已有的 GPT-SoVITS 整合包，发行包清单与本机文件名、存放位置可能不同。体检还会单独报告以下结果。
+
+- `frontend_ready` 检查当前网页入口和直接引用的脚本、预加载模块与样式文件是否齐全。它不替代发行包的文件校验。
+- `asr_ready` 同时检查识别环境和本地模型。`asr_runtime` 为 `gsv` 时，识别使用 GPT-SoVITS 自带的 Python，此时 `dependencies.asr.ready` 可以为 `false`。
+- 使用外部 GPT-SoVITS 目录时，分别看 `tts_engines.gsv.installed` 和 `tts_engines.gsv.weights_available`，确认引擎文件和当前角色的权重均可用。
 
 ```powershell
 .\start.bat --browser --engine none

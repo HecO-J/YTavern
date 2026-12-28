@@ -11,12 +11,18 @@ from typing import Any, Dict, Optional
 from backend.core.paths import EXPORTS_DIR, USER_DATA_DIR
 from backend.storage.audio_export import render_audio
 from backend.storage.db import TavernDB
+from backend.storage.history import VISIBLE_SWIPE_ID
+from backend.storage.repositories.session_repo import BranchNotFound
 
 
-def _session(conn, session_id):
-    row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+def _session(conn, session_id, branch_id):
+    # Validate the target in the same snapshot as the export. An empty branch is valid.
+    row = conn.execute(
+        "SELECT s.* FROM sessions s JOIN branches b ON b.session_id=s.id "
+        "WHERE s.id=? AND b.id=? AND s.library_state!='trash'", (session_id, branch_id),
+    ).fetchone()
     if not row:
-        raise ValueError("会话不存在")
+        raise BranchNotFound("会话或分支不存在")
     return row
 
 
@@ -45,7 +51,7 @@ def _text_history(db, session_id, branch_id):
 
     with db.connect() as conn:
         conn.execute("BEGIN")
-        sess = _session(conn, session_id)
+        sess = _session(conn, session_id, branch_id)
         persona = conn.execute("SELECT * FROM personas WHERE id=?", (sess["persona_id"],)).fetchone()
         pack = resolve_active_character_pack({"active_character_id": sess["character_id"]})
         legacy = {p.legacy_default_user_name for p in list_character_packs() if p.legacy_data_fallback}
@@ -72,7 +78,7 @@ def export_session_jsonl(db: TavernDB, session_id: str, branch_id: str) -> str:
                 "is_user": is_user, "is_system": m["role"] == "system",
                 "send_date": m["created_at"], "mes": _visible(active),
                 "swipes": [_visible(s) for s in swipes],
-                "swipe_id": int(m["active_swipe_index"]),
+                "swipe_id": swipes.index(active) if active is not None else 0,
                 "extra": {
                     "thought": str(active["thought_text"] or "") if active else "",
                     "raw_content": str(active["raw_content"] or "") if active else "",
@@ -109,12 +115,10 @@ def export_audio_and_srt(
     """取当前版本中最新的语音片段。拼接音频前释放数据库的读事务。"""
     with db.connect() as conn:
         conn.execute("BEGIN")
-        sess = _session(conn, session_id)
-        query = """
+        sess = _session(conn, session_id, branch_id)
+        query = f"""
             SELECT a.display_text, a.tts_text, a.audio_rel_path, a.pause_after_ms
-            FROM messages m JOIN swipes s ON s.id=COALESCE(
-                (SELECT id FROM swipes WHERE message_id=m.id AND swipe_index=m.active_swipe_index),
-                (SELECT id FROM swipes WHERE message_id=m.id ORDER BY swipe_index LIMIT 1))
+            FROM messages m JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
             JOIN speech_segments a ON a.swipe_id=s.id
             WHERE m.session_id=? AND m.branch_id=? AND NOT m.is_hidden
               AND a.revision=(SELECT MAX(revision) FROM speech_segments

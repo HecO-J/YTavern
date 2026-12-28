@@ -9,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -43,7 +44,11 @@ data class RemoteProfile(
     val deviceName: String,
     val easytier: EasyTierConfig?,
     val customAddress: String = "",
+    val bindingGeneration: String = UUID.randomUUID().toString(),
 ) {
+    val hostIdentity: String
+        get() = "$instanceId|$customAddress"
+
     fun resolveCustomTarget(): CustomTarget? {
         val raw = customAddress.trim()
         if (raw.isEmpty()) return null
@@ -52,6 +57,7 @@ data class RemoteProfile(
 
     fun toJsonString(): String {
         val root = JSONObject()
+        root.put("binding_generation", bindingGeneration)
         root.put("instance_id", instanceId)
         root.put("host_name", hostName)
         root.put("lan_ips", JSONArray(lanIps))
@@ -92,7 +98,7 @@ data class RemoteProfile(
                 val port = root.optInt("remote_port", 0)
                 if (customAddr.isEmpty() && port !in 1..65535) return null
                 RemoteProfile(
-                    instanceId = root.optString("instance_id", "").trim(),
+                    instanceId = root.instanceIdOrNull() ?: return null,
                     hostName = root.optString("host_name", "").trim(),
                     lanIps = lanIps,
                     remotePort = if (port in 1..65535) port else 18791,
@@ -101,6 +107,7 @@ data class RemoteProfile(
                     deviceName = root.optString("device_name", "").trim(),
                     easytier = easytier,
                     customAddress = customAddr,
+                    bindingGeneration = root.optString("binding_generation", ""),
                 )
             } catch (_: Exception) {
                 null
@@ -112,6 +119,54 @@ data class RemoteProfile(
 sealed class CustomTarget {
     data class TcpGateway(val host: String, val port: Int) : CustomTarget()
     data class DirectHttps(val baseUrl: String) : CustomTarget()
+}
+
+internal fun JSONObject.instanceIdOrNull(): String? =
+    (opt("instance_id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+internal class PairClaim(val deviceId: String, val token: String, val instanceId: String)
+
+internal fun parseClaimResponse(statusCode: Int, bodyText: String): PairClaim {
+    val json = runCatching { JSONObject(bodyText) }.getOrNull()
+    if (statusCode !in 200..299) {
+        val detail = json?.optString("detail", "")?.trim().orEmpty()
+        throw IllegalStateException(detail.ifEmpty { "配对核销失败 (HTTP $statusCode)" })
+    }
+    val instanceId = json?.instanceIdOrNull() ?: error("服务端未返回实例标识，请更新电脑端后重新配对")
+    val token = (json.opt("token") as? String)?.trim().orEmpty()
+    val deviceId = (json.optJSONObject("device")?.opt("id") as? String)?.trim().orEmpty()
+    check(token.isNotBlank() && deviceId.isNotBlank()) { "服务端未返回完整设备凭据" }
+    return PairClaim(deviceId, token, instanceId)
+}
+
+internal fun manualProfile(
+    address: String,
+    target: CustomTarget,
+    deviceName: String,
+    pingId: String,
+    claim: PairClaim?,
+    existing: RemoteProfile?,
+): RemoteProfile {
+    check(pingId.isNotBlank() && (claim == null || claim.instanceId == pingId)) {
+        "电脑端实例已改变，请核对地址后重新配对"
+    }
+    // With no code the user can finish pairing in the WebView. A reused address
+    // by itself must never transfer the old device's credentials to that page.
+    val previous = existing?.takeIf { it.customAddress == address && it.instanceId == pingId }
+    return RemoteProfile(
+        instanceId = pingId,
+        hostName = address,
+        lanIps = emptyList(),
+        remotePort = when (target) {
+            is CustomTarget.TcpGateway -> target.port
+            is CustomTarget.DirectHttps -> URI(target.baseUrl).port.takeIf { it > 0 } ?: 443
+        },
+        deviceToken = claim?.token ?: previous?.deviceToken.orEmpty(),
+        deviceId = claim?.deviceId ?: previous?.deviceId.orEmpty(),
+        deviceName = deviceName,
+        easytier = null,
+        customAddress = address,
+    )
 }
 
 private fun parseEasyTierJson(obj: JSONObject): EasyTierConfig {
@@ -175,7 +230,7 @@ fun parseQrPayload(rawJson: String): QrPairingPayload {
     }
     return QrPairingPayload(
         version = version,
-        instanceId = obj.optString("instance_id", "").trim(),
+        instanceId = obj.instanceIdOrNull() ?: error("二维码缺少电脑端实例标识"),
         hostName = obj.optString("host_name", "").trim(),
         lanIps = lanIps,
         remotePort = remotePort,
@@ -253,38 +308,86 @@ class PairingConfigStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadProfile(): RemoteProfile? {
-        val raw = prefs.getString(KEY_PROFILE, null) ?: return null
-        val parsed = RemoteProfile.fromJsonString(raw) ?: return null
-        val decryptedToken = decryptSecret(prefs.getString(KEY_DEVICE_TOKEN, null).orEmpty())
-        val decryptedEt = decryptSecret(prefs.getString(KEY_ET_SECRET, null).orEmpty())
-        val updatedEt = parsed.easytier?.let { et ->
-            if (decryptedEt.isNotEmpty()) et.copy(networkSecret = decryptedEt) else et
+    val needsRepair: Boolean
+        get() = prefs.getBoolean(KEY_REPAIR, false)
+
+    fun loadProfile(): RemoteProfile? = synchronized(profileLock) {
+        try {
+            val raw = prefs.getString(KEY_PROFILE, null) ?: return null
+            val parsed = requireNotNull(RemoteProfile.fromJsonString(raw))
+            parsed.resolveCustomTarget()
+            val legacy = !prefs.contains(KEY_FORMAT) && parsed.bindingGeneration.isEmpty()
+            val token = prefs.getString(KEY_DEVICE_TOKEN, null).orEmpty()
+            val secret = prefs.getString(KEY_ET_SECRET, null).orEmpty()
+            val profile = if (legacy) {
+                // Only unversioned installs may contain inline or separately stored plaintext.
+                // Never use those values unless the encrypted migration commits successfully.
+                val migrated = parsed.copy(
+                    bindingGeneration = UUID.randomUUID().toString(),
+                    deviceToken = migrateSecret(token, parsed.deviceToken),
+                    easytier = parsed.easytier?.let { it.copy(networkSecret = migrateSecret(secret, it.networkSecret)) },
+                )
+                saveProfile(migrated)
+                migrated
+            } else {
+                check(prefs.getInt(KEY_FORMAT, 0) == 1 && parsed.bindingGeneration.isNotBlank())
+                check(parsed.deviceToken.isEmpty() && parsed.easytier?.networkSecret.isNullOrEmpty())
+                parsed.copy(
+                    deviceToken = decryptSecret(token),
+                    easytier = parsed.easytier?.copy(networkSecret = decryptSecret(secret)),
+                )
+            }
+            check(profile.deviceToken.isNotBlank() || (profile.deviceId.isBlank() && profile.customAddress.isNotBlank()))
+            check(profile.easytier?.enabled != true || profile.easytier.networkSecret.isNotBlank())
+            profile
+        } catch (_: Exception) {
+            clearProfile(repair = true)
+            null
         }
-        return parsed.copy(
-            deviceToken = if (decryptedToken.isNotEmpty()) decryptedToken else parsed.deviceToken,
-            easytier = updatedEt,
-        )
     }
 
-    fun saveProfile(profile: RemoteProfile) {
-        // Store sensitive credentials separately under Android KeyStore AES-GCM encryption.
-        val sanitizedEt = profile.easytier?.copy(networkSecret = "")
-        val sanitizedProfile = profile.copy(deviceToken = "", easytier = sanitizedEt)
-        val encToken = encryptSecret(profile.deviceToken)
-        val encEtSecret = encryptSecret(profile.easytier?.networkSecret.orEmpty())
-        prefs.edit()
-            .putString(KEY_PROFILE, sanitizedProfile.toJsonString())
-            .putString(KEY_DEVICE_TOKEN, encToken)
-            .putString(KEY_ET_SECRET, encEtSecret)
-            .apply()
+    private fun migrateSecret(stored: String, inline: String): String {
+        val value = stored.ifEmpty { inline }
+        return if (value.startsWith("enc:")) decryptSecret(value) else value
     }
 
-    fun clearProfile() {
+    fun saveProfile(profile: RemoteProfile) = synchronized(profileLock) {
+        check(profile.instanceId.isNotBlank()) { "缺少电脑端实例标识，请重新配对" }
+        try {
+            val sanitizedEt = profile.easytier?.copy(networkSecret = "")
+            val sanitized = profile.copy(deviceToken = "", easytier = sanitizedEt)
+            val token = encryptSecret(profile.deviceToken)
+            val secret = encryptSecret(profile.easytier?.networkSecret.orEmpty())
+            val saved = prefs.edit()
+                .putInt(KEY_FORMAT, 1)
+                .remove(KEY_REPAIR)
+                .putString(KEY_PROFILE, sanitized.toJsonString())
+                .putString(KEY_DEVICE_TOKEN, token)
+                .putString(KEY_ET_SECRET, secret)
+                .commit()
+            if (!saved) {
+                // commit() may already have updated the in-memory preference map.
+                clearProfile(repair = true)
+                error("保存失败")
+            }
+        } catch (failure: Exception) {
+            throw IllegalStateException("无法安全保存设备凭据，请检查系统密钥库后重新配对", failure)
+        }
+    }
+
+    fun updateToken(binding: String, token: String): Boolean = synchronized(profileLock) {
+        val profile = loadProfile() ?: return false
+        if (profile.bindingGeneration != binding) return false
+        saveProfile(profile.copy(deviceToken = token))
+        true
+    }
+
+    fun clearProfile(repair: Boolean = false) = synchronized(profileLock) {
         prefs.edit()
             .remove(KEY_PROFILE)
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_ET_SECRET)
+            .putBoolean(KEY_REPAIR, repair)
             .apply()
     }
 
@@ -331,37 +434,32 @@ class PairingConfigStore(context: Context) {
 
     private fun encryptSecret(plain: String): String {
         if (plain.isEmpty()) return ""
-        val key = getOrCreateAesKey() ?: return plain
-        return try {
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-            val body = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-            "$ENC_PREFIX$iv:$body"
-        } catch (_: Exception) {
-            plain
-        }
+        val key = checkNotNull(getOrCreateAesKey())
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val body = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        return "$ENC_PREFIX$iv:$body"
     }
 
     private fun decryptSecret(stored: String): String {
         if (stored.isEmpty()) return ""
-        if (!stored.startsWith(ENC_PREFIX)) return stored
-        val key = getOrCreateAesKey() ?: return ""
-        return try {
-            val payload = stored.removePrefix(ENC_PREFIX)
-            val sep = payload.indexOf(':')
-            if (sep <= 0) return ""
-            val iv = Base64.decode(payload.substring(0, sep), Base64.NO_WRAP)
-            val cipherBytes = Base64.decode(payload.substring(sep + 1), Base64.NO_WRAP)
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-        } catch (_: Exception) {
-            ""
-        }
+        check(stored.startsWith(ENC_PREFIX))
+        val key = checkNotNull(getOrCreateAesKey())
+        val payload = stored.removePrefix(ENC_PREFIX)
+        val sep = payload.indexOf(':')
+        check(sep > 0)
+        val iv = Base64.decode(payload.substring(0, sep), Base64.NO_WRAP)
+        val cipherBytes = Base64.decode(payload.substring(sep + 1), Base64.NO_WRAP)
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
     }
 
     companion object {
+        private val profileLock = Any()
+        private const val KEY_FORMAT = "remote_storage_format"
+        private const val KEY_REPAIR = "remote_needs_repair"
         private const val PREFS_NAME = "tavern_remote_prefs"
         private const val KEY_PROFILE = "remote_profile_json"
         private const val KEY_DEVICE_TOKEN = "remote_device_token"

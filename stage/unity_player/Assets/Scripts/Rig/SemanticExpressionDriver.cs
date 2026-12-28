@@ -7,6 +7,46 @@ using VRM;
 
 namespace YousaStage.Rig
 {
+    // One filter per face, advanced once per rendered frame (never once per eye).
+    internal sealed class EyeDynamics
+    {
+        public float Blink, Smile, Relax, Squash, Highlight, Large, Small, Narrow, Dip, Lid;
+        private float _opening, _time;
+
+        private static float Follow(float from, float to, float dt, float tau)
+        {
+            return from + (to - from) * (1f - (float)Math.Exp(-dt / tau));
+        }
+
+        public float SoftCloseScale(float relaxed)
+        {
+            float soft = Smile + relaxed;
+            return soft > 0f ? Math.Min(1f, (1f - Blink) / soft) : 1f;
+        }
+
+        public void Step(float dt, float blink, float smile, float relax, float down, float focus, float gain)
+        {
+            _time += dt;
+            float previous = Blink;
+            Blink = Follow(Blink, blink, dt, blink > Blink ? .014f : .031f);
+            // Retain even a single 30 Hz sample at full closure.
+            if (blink >= .88f) Blink = blink;
+            Smile = Follow(Smile, smile, dt, .052f);
+            Relax = Follow(Relax, relax, dt, .066f);
+            float mid = 4f * Blink * (1f - Blink);
+            _opening = Math.Min(1f, _opening * (float)Math.Exp(-dt / .092f) + Math.Max(0f, previous - Blink) * 1.84f);
+            Dip = .57f * Blink * gain;
+            Lid = .021f * mid * gain;
+            Squash = Follow(Squash, (.084f * mid + .028f * Blink) * gain, dt, .021f);
+            Highlight = Follow(Highlight, (.039f * Blink + .010f * down) * gain, dt, .057f);
+            Large = Follow(Large, .038f * _opening * (1f - Blink) * gain, dt, .033f);
+            float breathe = .5f + .5f * (float)Math.Sin(_time * 1.16f + .41f * Math.Sin(_time * .53f));
+            Small = Math.Min(.025f, Follow(Small, (.006f * breathe + .019f * focus) *
+                (1f - _opening) * (1f - Blink) * gain, dt, .145f));
+            Narrow = Follow(Narrow, .011f * focus * gain, dt, .097f);
+        }
+    }
+
     /// <summary>
     /// Applies Layer 2 pose_frame bone rotations (Y(-yaw) Z(tilt) X(nod)) and 17-channel semantic blendshapes.
     /// </summary>
@@ -31,6 +71,13 @@ namespace YousaStage.Rig
             ("u", new[] { new[] { "う" }, new[] { "Fcl_MTH_U" }, new[] { "vrc.v_ou" }, new[] { "mouthFunnel" }, new[] { "mouthPucker" }, new[] { "U" }, new[] { "ou" }, new[] { "Mouth_U" } }),
             ("e", new[] { new[] { "え" }, new[] { "Fcl_MTH_E" }, new[] { "vrc.v_ee" }, new[] { "E" }, new[] { "ee" }, new[] { "Mouth_E" } }),
             ("o", new[] { new[] { "お" }, new[] { "Fcl_MTH_O" }, new[] { "vrc.v_oh" }, new[] { "O" }, new[] { "oh" }, new[] { "Mouth_O" } }),
+            ("iris_squash", new[] { new[] { "瞳縦潰れ" } }),
+            ("highlight_down", new[] { new[] { "高光下移" } }),
+            ("pupil_large", new[] { new[] { "瞳大" } }),
+            ("pupil_small", new[] { new[] { "瞳小" } }),
+            ("iris_narrow", new[] { new[] { "瞳細" } }),
+            ("lid_left", new[] { new[] { "ウィンク２" } }),
+            ("lid_right", new[] { new[] { "ｳｨﾝｸ２右" } }),
             ("blink", new[] { new[] { "まばたき" }, new[] { "Fcl_EYE_Close" }, new[] { "eyeBlinkLeft", "eyeBlinkRight" }, new[] { "vrc.blink_left", "vrc.blink_right" }, new[] { "Blink" }, new[] { "blink" } }),
             ("joy_eyes", new[] { new[] { "笑い" }, new[] { "Fcl_EYE_Joy" }, new[] { "Fcl_ALL_Joy" }, new[] { "eyeSquintLeft", "eyeSquintRight" } }),
             ("nagomi", new[] { new[] { "なごみ" }, new[] { "Fcl_EYE_Fun" }, new[] { "Fcl_ALL_Fun" }, new[] { "Relaxed" } }),
@@ -71,6 +118,8 @@ namespace YousaStage.Rig
         private readonly Dictionary<string, List<MorphTarget>> _morphTargets = new Dictionary<string, List<MorphTarget>>(StringComparer.Ordinal);
         private readonly Dictionary<string, float> _currentWeights = new Dictionary<string, float>(StringComparer.Ordinal);
         private readonly Dictionary<TargetKey, float> _accumulatedWeights = new Dictionary<TargetKey, float>(32);
+        private readonly Dictionary<TargetKey, float> _eyeLimits = new Dictionary<TargetKey, float>();
+        private readonly HashSet<TargetKey> _lidTargets = new HashSet<TargetKey>();
         private readonly List<TargetKey> _accumulatedKeys = new List<TargetKey>(64);
         private Quaternion _modelBasis = Quaternion.identity;
         private Quaternion _invModelBasis = Quaternion.identity;
@@ -81,6 +130,67 @@ namespace YousaStage.Rig
         private float _idleBrowUp;
         private float _idleEyeOpen;
         private float _idleEyeRelax;
+
+        private EyeDynamics _eyes = new EyeDynamics();
+        private float _pendingBlinkPeak;
+        private bool _yieldPointer, _touch, _reduced;
+        private Vector3 _pointer, _pointerEyes, _pointerHead, _headLag, _saccade, _dart;
+        private float _pointerUntil, _nextDart, _dartUntil;
+        private int _fixation;
+
+        public void ResetAttention()
+        {
+            _eyes = new EyeDynamics();
+            _pendingBlinkPeak = 0f;
+            _pointer = _pointerEyes = _pointerHead = _headLag = _saccade = _dart = Vector3.zero;
+            _pointerUntil = _nextDart = _dartUntil = 0f;
+            _yieldPointer = _touch = _reduced = false;
+            _smoothedBoneAngles.Clear();
+        }
+
+        public void SetPointer(JObject cmd)
+        {
+            _pointerUntil = 0f;
+            if (_yieldPointer || cmd.Value<bool?>("active") != true || cmd.Value<string>("phase") != "hover") return;
+            Vector3 point = new Vector3(SafeFloat(cmd["nx"], 0f), 0f, -SafeFloat(cmd["ny"], 0f));
+            float distance = point.magnitude;
+            if (distance <= .075f || float.IsInfinity(distance)) return;
+            _pointer = point.normalized * Mathf.Clamp01((distance - .075f) / .925f);
+            _pointerUntil = Time.unscaledTime + .82f;
+        }
+
+        private Vector3 AdvanceEyes(float dt)
+        {
+            float now = Time.unscaledTime;
+            float gain = _reduced ? .35f : 1f;
+            Vector3 target = !_yieldPointer && now < _pointerUntil ? _pointer * gain : Vector3.zero;
+            _pointerEyes = Vector3.Lerp(_pointerEyes, target, 1f - Mathf.Exp(-dt / (_yieldPointer ? .026f : .085f)));
+            _pointerHead = Vector3.Lerp(_pointerHead, _pointerEyes, 1f - Mathf.Exp(-dt / (_yieldPointer ? .036f : .18f)));
+            if (now >= _nextDart && _eyes.Blink < .08f)
+            {
+                float angle = ++_fixation * 2.39996f;
+                float size = .35f + .14f * Mathf.Sin(angle * 1.7f);
+                _dart = size * new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
+                _dartUntil = now + .24f + .10f * Mathf.Cos(angle);
+                _nextDart = now + 1.38f + .62f * Mathf.Sin(angle * .73f);
+            }
+            _saccade = Vector3.Lerp(_saccade, now < _dartUntil ? _dart : Vector3.zero,
+                1f - Mathf.Exp(-dt / (now < _dartUntil ? .024f : .086f)));
+            _currentBoneAngles.TryGetValue("LeftEye", out Vector3 gaze);
+            _smoothedBoneAngles.TryGetValue("Head", out Vector3 head);
+            _headLag = Vector3.Lerp(_headLag, head, 1f - Mathf.Exp(-dt / .12f));
+            Vector3 counter = Vector3.ClampMagnitude(new Vector3(_headLag.x - head.x, 0, _headLag.z - head.z) * .32f, .52f);
+            float focus = Mathf.Clamp01(.16f * gaze.magnitude + _pointerEyes.magnitude + GetCurrentWeight("brow_up"));
+            float blink = Mathf.Max(_pendingBlinkPeak, GetCurrentWeight("blink"));
+            _pendingBlinkPeak = 0f;
+            _eyes.Step(dt, Mathf.Clamp01(blink), Mathf.Clamp01(GetCurrentWeight("joy_eyes")),
+                Mathf.Clamp01(GetCurrentWeight("nagomi")), Mathf.Clamp01(gaze.z * .25f + _pointerEyes.z), focus, gain);
+            if (!_hasPoseFrame || _touch) return Vector3.zero;
+            Vector3 offset = (_saccade * (1f - _eyes.Blink) + counter) * gain;
+            offset.x += 2.65f * _pointerEyes.x;
+            offset.z += 1.8f * _pointerEyes.z + _eyes.Dip;
+            return offset;
+        }
 
         public bool HasActivePoseFrame => _hasPoseFrame;
 
@@ -118,10 +228,12 @@ namespace YousaStage.Rig
         {
             _bones.Clear();
             _currentBoneAngles.Clear();
-            _smoothedBoneAngles.Clear();
+            ResetAttention();
             _morphTargets.Clear();
             _currentWeights.Clear();
             _accumulatedWeights.Clear();
+            _eyeLimits.Clear();
+            _lidTargets.Clear();
             _accumulatedKeys.Clear();
             _modelBasis = Quaternion.identity;
             _invModelBasis = Quaternion.identity;
@@ -190,9 +302,13 @@ namespace YousaStage.Rig
                     var targets = new List<MorphTarget>(entries.Count);
                     for (int i = 0; i < entries.Count; i++)
                     {
-                        if (!(entries[i] is JArray pair) || pair.Count < 1) continue;
-                        string shapeName = pair[0]?.Value<string>();
-                        float scale = pair.Count >= 2 ? SafeFloat(pair[1], 1.0f) : 1.0f;
+                        if (!(entries[i] is JArray pair) || pair.Count < 1 || pair[0]?.Type != JTokenType.String)
+                            continue;
+                        if (pair.Count >= 2 && pair[1]?.Type != JTokenType.Float && pair[1]?.Type != JTokenType.Integer)
+                            continue;
+                        string shapeName = pair[0].Value<string>();
+                        float scale = pair.Count >= 2 ? SafeFloat(pair[1], float.NaN) : 1.0f;
+                        if (float.IsNaN(scale)) continue;
                         if (string.IsNullOrEmpty(shapeName) || !shapeLookup.TryGetValue(shapeName, out var hits))
                         {
                             continue;
@@ -220,9 +336,34 @@ namespace YousaStage.Rig
             // Tier 3: MMD / VRoid / VRChat / ARKit case-insensitive shape fallbacks.
             BindTier3FallbacksIfMissing(shapeLookupIgnoreCase);
 
+            // VRM side presets can also form the main blink. Never cap their
+            // accumulated weight by the additive lid travel (zero at closure).
+            if (_morphTargets.TryGetValue("blink", out var blinkTargets))
+            {
+                foreach (var target in blinkTargets)
+                {
+                    var key = new TargetKey { Renderer = target.Renderer, BlendShapeIndex = target.BlendShapeIndex };
+                    _lidTargets.Remove(key);
+                }
+            }
+
             foreach (TargetKey key in _accumulatedWeights.Keys)
             {
                 _accumulatedKeys.Add(key);
+            }
+        }
+
+        private static float EyeLimit(string channel, float lid)
+        {
+            switch (channel)
+            {
+                case "pupil_small": return .025f;
+                case "pupil_large": return .04f;
+                case "iris_squash": return .12f;
+                case "iris_narrow": return .011f;
+                case "highlight_down": return .05f;
+                case "lid_left": case "lid_right": return lid;
+                default: return 1f;
             }
         }
 
@@ -240,6 +381,11 @@ namespace YousaStage.Rig
                 if (!seen.Add(key)) continue;
                 deduped.Add(t);
                 _accumulatedWeights[key] = 0f;
+                // Bind the strictest limit even when the eye channel is currently silent.
+                if (channel == "lid_left" || channel == "lid_right") _lidTargets.Add(key);
+                float limit = EyeLimit(channel, 1f);
+                if (limit < 1f && (!_eyeLimits.TryGetValue(key, out float old) || limit < old))
+                    _eyeLimits[key] = limit;
             }
 
             if (deduped.Count > 0)
@@ -474,10 +620,16 @@ namespace YousaStage.Rig
             return null;
         }
 
-        public void SetPoseFrame(JObject frame)
+        public void SetPoseFrame(JObject frame, float coalescedBlinkPeak = 0f)
         {
             if (frame == null) return;
 
+            _pendingBlinkPeak = Mathf.Max(_pendingBlinkPeak, coalescedBlinkPeak);
+            _touch = frame.Value<bool?>("touch_active") ?? false;
+            _reduced = frame.Value<bool?>("reduced_motion") ?? false;
+            _yieldPointer = _touch || frame.Value<string>("state") == "thinking" ||
+                frame.Value<string>("attention") == "typing" || frame["singing_cue"] is JObject;
+            if (_yieldPointer) _pointerUntil = 0f;
             _currentBoneAngles.Clear();
             if (frame["bones"] is JObject bonesObj)
             {
@@ -512,16 +664,26 @@ namespace YousaStage.Rig
         /// </summary>
         public void ApplyCurrentFrame(float deltaTime = 0f)
         {
+            Vector3 eyeOffset = AdvanceEyes(Mathf.Clamp(deltaTime, 0f, .1f));
             for (int i = 0; i < PoseBoneMap.Length; i++)
             {
                 string name = PoseBoneMap[i].Name;
                 if (!_bones.TryGetValue(name, out Transform bone) || bone == null) continue;
 
                 Vector3 target = _currentBoneAngles.TryGetValue(name, out Vector3 raw) ? raw : Vector3.zero;
+                bool isEye = name == "LeftEye" || name == "RightEye";
+                if (isEye)
+                {
+                    if (_currentBoneAngles.TryGetValue("LeftEye", out Vector3 shared)) target = shared;
+                    target += eyeOffset;
+                    target.x = Mathf.Clamp(target.x, -8.5f, 8.5f);
+                    target.z = Mathf.Clamp(target.z, -7f, 7f);
+                }
                 if (name == "Head")
                 {
                     if (_hasPoseFrame)
                     {
+                        if (!_touch) target += _pointerHead * 1.1f;
                         const float baseChin = -2.3f;
                         target = new Vector3(
                             target.x * _motionScale,
@@ -538,7 +700,6 @@ namespace YousaStage.Rig
                     target *= _motionScale;
                 }
 
-                bool isEye = name == "LeftEye" || name == "RightEye";
                 if (deltaTime > 1e-4f && _smoothedBoneAngles.TryGetValue(name, out Vector3 prev))
                 {
                     float tau = isEye ? 0.030f : 0.055f;
@@ -587,19 +748,19 @@ namespace YousaStage.Rig
             if (_idleEyeOpen > 1e-4f)
             {
                 float eyeClose = Mathf.Max(
-                    GetCurrentWeight("blink"),
-                    Mathf.Max(GetCurrentWeight("joy_eyes"), GetCurrentWeight("nagomi")));
+                    _eyes.Blink, Mathf.Max(_eyes.Smile, _eyes.Relax));
                 effIdleEyeOpen = _idleEyeOpen * Mathf.Clamp01(1f - eyeClose * 1.6f);
             }
 
             // Each eyelid morph covers the same travel from open to closed. A blink
             // over a smile must use just the travel left by the other channels.
-            float blink = Mathf.Clamp01(GetCurrentWeight("blink"));
-            float smileEyes = GetCurrentWeight("joy_eyes");
+            float blink = _eyes.Blink;
+            float smileEyes = _eyes.Smile;
             float suppressRelax = Mathf.Max(smileEyes, Mathf.Max(GetCurrentWeight("eye_open"), GetCurrentWeight("angry")));
-            float relaxed = Mathf.Max(GetCurrentWeight("nagomi"), _idleEyeRelax * (1f - Mathf.Clamp01(suppressRelax)));
-            float softClose = smileEyes + relaxed;
-            float softCloseScale = softClose > 0f ? Mathf.Min(1f, (1f - blink) / softClose) : 1f;
+            float relaxed = Mathf.Max(_eyes.Relax, _idleEyeRelax * (1f - Mathf.Clamp01(suppressRelax)));
+            float softCloseScale = _eyes.SoftCloseScale(relaxed);
+            float lid = _morphTargets.ContainsKey("lid_left") && _morphTargets.ContainsKey("lid_right")
+                ? Mathf.Min(_eyes.Lid, blink) : 0f;
             foreach (var kv in _morphTargets)
             {
                 float explicitWeight = _currentWeights.TryGetValue(kv.Key, out float w) ? w : 0f;
@@ -607,20 +768,31 @@ namespace YousaStage.Rig
                 if (kv.Key == "corner_up") weight = Mathf.Clamp01(effIdle + explicitWeight * (1f - effIdle * 0.65f));
                 else if (kv.Key == "brow_up") weight = Mathf.Max(explicitWeight, effIdleBrowUp);
                 else if (kv.Key == "eye_open") weight = Mathf.Max(explicitWeight * (1f - blink), effIdleEyeOpen);
-                else if (kv.Key == "joy_eyes") weight *= softCloseScale;
+                else if (kv.Key == "blink") weight = blink - lid;
+                else if (kv.Key == "lid_left") weight = lid * (_fixation % 2 == 0 ? 1f : .42f);
+                else if (kv.Key == "lid_right") weight = lid * (_fixation % 2 == 0 ? .42f : 1f);
+                else if (kv.Key == "iris_squash") weight = _eyes.Squash;
+                else if (kv.Key == "highlight_down") weight = _eyes.Highlight;
+                else if (kv.Key == "pupil_large") weight = _eyes.Large;
+                else if (kv.Key == "pupil_small") weight = _eyes.Small;
+                else if (kv.Key == "iris_narrow") weight = _eyes.Narrow;
+                else if (kv.Key == "joy_eyes") weight = smileEyes * softCloseScale;
                 else if (kv.Key == "nagomi") weight = relaxed * softCloseScale;
                 if (Mathf.Abs(weight) <= 1e-6f)
                 {
                     continue;
                 }
 
+                float limit = EyeLimit(kv.Key, lid);
                 List<MorphTarget> targets = kv.Value;
                 for (int i = 0; i < targets.Count; i++)
                 {
                     MorphTarget t = targets[i];
                     var key = new TargetKey { Renderer = t.Renderer, BlendShapeIndex = t.BlendShapeIndex };
                     float prev = _accumulatedWeights.TryGetValue(key, out float existing) ? existing : 0f;
-                    _accumulatedWeights[key] = prev + (weight * t.Scale * 100f);
+                    float contribution = weight * t.Scale;
+                    if (limit < 1f) contribution = Mathf.Clamp(contribution, 0f, limit);
+                    _accumulatedWeights[key] = prev + contribution * 100f;
                 }
             }
 
@@ -628,7 +800,9 @@ namespace YousaStage.Rig
             {
                 if (kv.Key.Renderer != null)
                 {
-                    kv.Key.Renderer.SetBlendShapeWeight(kv.Key.BlendShapeIndex, Mathf.Clamp(kv.Value, 0f, 100f));
+                    float limit = _eyeLimits.TryGetValue(kv.Key, out float cap) ? cap : 1f;
+                    if (_lidTargets.Contains(kv.Key)) limit = Mathf.Min(limit, lid);
+                    kv.Key.Renderer.SetBlendShapeWeight(kv.Key.BlendShapeIndex, Mathf.Clamp(kv.Value, 0f, limit * 100f));
                 }
             }
         }

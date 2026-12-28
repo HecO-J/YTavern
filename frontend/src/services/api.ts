@@ -4,6 +4,7 @@ import type {
   BgmTrackItem,
   ChatAttachment,
   HealthInfo,
+  MessageEdit,
   OutfitOverrideTuning,
   PromptInspectResponse,
   ProtocolSpec,
@@ -183,9 +184,9 @@ export const api = {
       method: "POST",
       body: file,
     }),
-  deleteStageOutfit: (id: string) =>
+  deleteStageOutfit: (id: string, pack?: string) =>
     requestJson<{ ok: boolean; deleted_id: string; active_outfit_id: string }>(
-      `/api/stage/outfits/${encodeURIComponent(id)}`,
+      characterAssetUrl(`/api/stage/outfits/${encodeURIComponent(id)}`, pack),
       { method: "DELETE" },
     ),
   patchOutfitOverrides: (id: string, patch: Partial<OutfitOverrideTuning>, characterId?: string) =>
@@ -300,7 +301,7 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-  editMessage: (messageId: string, payload: { raw_content?: string; thought_text?: string; is_hidden?: boolean }) =>
+  editMessage: (messageId: string, payload: Partial<MessageEdit> & { is_hidden?: boolean }) =>
     requestJson<{ ok: boolean }>(`/api/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },

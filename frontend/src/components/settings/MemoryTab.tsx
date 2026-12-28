@@ -1,6 +1,6 @@
 import { uiError } from "../../utils/uiError";
 import { TermTip } from "../TermTip";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { CapsuleItem, HealthInfo, MemoryStatusInfo, SessionInfo } from "../../types";
 import { useDebouncedSettings } from "../../hooks/useDebouncedSave";
 import { api } from "../../services/api";
@@ -8,7 +8,7 @@ import { captureCharacterContext } from "../../state/appStore";
 import { LivingMemoryTab, type MemoryTabProps as LivingMemoryProps } from "./LivingMemoryTab";
 import { AppleSelect } from "../AppleSelect";
 import { GlobalImpressionsSection } from "./GlobalImpressionsSection";
-import { ConfirmDeleteButton, type SettingsTabContextProps } from "./SettingsShared";
+import { useViewState, legacyKeywords, ConfirmDeleteButton, type SettingsTabContextProps } from "./SettingsShared";
 
 interface MemoryTabProps extends SettingsTabContextProps, Pick<LivingMemoryProps,"onOpenSource"> {
   onSelectSession: (id: string) => Promise<boolean | undefined>;
@@ -27,10 +27,11 @@ export function MemoryTab(props: MemoryTabProps & {
     return props.character ? <LivingMemoryTab {...props} sessionId={props.session?.id ?? null}
       key={JSON.stringify([props.character,props.session?.id,props.session?.active_branch_id])}/> : <p>正在读取角色…</p>;
   }
-  return <fieldset class="legacy-memory" disabled={props.legacyReadOnly}><LegacyMemoryTab {...props}/></fieldset>;
+  return <fieldset key={JSON.stringify([props.character, props.session?.id, props.session?.active_branch_id])}
+    class="legacy-memory" disabled={props.legacyReadOnly}><LegacyMemoryTab {...props}/></fieldset>;
 }
 
-function LegacyMemoryTab(props: MemoryTabProps) {
+function LegacyMemoryTab(props: MemoryTabProps & {legacyReadOnly: boolean}) {
   const { config, session, memStatus, capsules, setMemStatus, setCapsules, updateCfg, flashStatus } = props;
   const current = captureCharacterContext(session?.id ?? null);
   const [ms, patchMs] = useDebouncedSettings(config.memory_settings, patch =>
@@ -39,9 +40,11 @@ function LegacyMemoryTab(props: MemoryTabProps) {
     }), 300);
   const [compressing, setCompressing] = useState(false);
   const [sumPromptDraft, setSumPromptDraft] = useState(config.memory_settings.summarizer_prompt || "");
+  const submitting = useRef(false);
+  const [adding, setAdding] = useState(false);
   const [newCapText, setNewCapText] = useState("");
   const [newCapKeys, setNewCapKeys] = useState("");
-  const [capSearch, setCapSearch] = useState("");
+  const [capSearch, setCapSearch] = useViewState("capsules." + session?.id + "." + session?.active_branch_id, "");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
   const [editKeys, setEditKeys] = useState("");
@@ -82,7 +85,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
       <section class="settings-group">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <h3 class="section-heading">对话记忆</h3>
-          {session && (
+          {session && memStatus && (
             <button
               type="button" class="primary-btn"
               disabled={compressing || (memStatus ? !memStatus.can_manual_compress : false)}
@@ -188,7 +191,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
             </label>
           </div>
 
-          <label class="field-label">
+          {!props.legacyReadOnly && <><label class="field-label">
             <span>记忆归纳提示词模板</span>
             <textarea rows={3} value={sumPromptDraft} onInput={(e) => setSumPromptDraft(e.currentTarget.value)} />
           </label>
@@ -215,17 +218,17 @@ function LegacyMemoryTab(props: MemoryTabProps) {
             >
               保存提示词
             </button>
-          </div>
+          </div></>}
         </div>
       </details>
 
-      <section class="settings-group">
+      {memStatus && <section class="settings-group">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <h3 class="section-heading">已存记忆 ({capsules.length})</h3>
           <input type="search" style="max-width:220px;" placeholder="筛选记忆内容/关键词…" value={capSearch} onInput={(e) => setCapSearch(e.currentTarget.value)} />
         </div>
 
-        {session && (
+        {session && memStatus && (
           <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;">
             <label class="field-label" style="flex:2;min-width:180px;">
               <span>手动添加置顶记忆</span>
@@ -238,19 +241,22 @@ function LegacyMemoryTab(props: MemoryTabProps) {
             <button
               type="button"
               class="primary-btn"
+              disabled={adding || !newCapText.trim()}
               onClick={async () => {
-                if (!newCapText.trim()) return;
+                if (submitting.current || !newCapText.trim() || !current()) return;
+                submitting.current = true;
+                setAdding(true);
                 try {
                   const kws = newCapKeys.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
                   const res = await api.createCapsule(session.id, session.active_branch_id, newCapText.trim(), kws, true);
                   if (!current()) return;
                   setCapsules((prev) => [res.capsule, ...prev]);
-                  setNewCapText("");
-                  setNewCapKeys("");
+                  setNewCapText(value => value === newCapText ? "" : value);
+                  setNewCapKeys(value => value === newCapKeys ? "" : value);
                   flashStatus("已添加置顶记忆");
                 } catch (err) {
                   if (current()) flashStatus(uiError("添加记忆失败，请重试。", err));
-                }
+                } finally { submitting.current = false; setAdding(false); }
               }}
             >
               添加
@@ -262,15 +268,10 @@ function LegacyMemoryTab(props: MemoryTabProps) {
           {capsules
             .filter((c) => {
               const q = capSearch.trim().toLowerCase();
-              return !q || c.summary_text.toLowerCase().includes(q) || (c.keywords_json || "").toLowerCase().includes(q);
+              return !q || c.summary_text.toLowerCase().includes(q) || legacyKeywords(c.keywords_json).join(" ").toLowerCase().includes(q);
             })
             .map((c) => {
-              let kwArr: string[] = [];
-              try {
-                kwArr = JSON.parse(c.keywords_json || "[]");
-              } catch {
-                kwArr = [];
-              }
+              const kwArr = legacyKeywords(c.keywords_json);
               if (editingId === c.id) {
                 return (
                   <div key={c.id} class="model-row" style="flex-direction:column;align-items:stretch;">
@@ -282,6 +283,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
                         type="button"
                         class="primary-btn"
                         onClick={async () => {
+                          if (!current()) return;
                           try {
                             const kws = editKeys.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
                             const res = await api.patchCapsule(c.id, { summary_text: editText.trim(), keywords: kws });
@@ -326,6 +328,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
                       disabled={Boolean(session?.is_test_session)}
                       title={session?.is_test_session ? "测试对话不可写入全局核心印象" : "将此记忆升格为跨对话共享的全局核心印象"}
                       onClick={async () => {
+                        if (!current()) return;
                         try {
                           await api.promoteCapsuleToGlobal(c.id);
                           setGlobalRefreshTick((v) => v + 1);
@@ -340,6 +343,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
                     <button
                       type="button"
                       onClick={async () => {
+                        if (!current()) return;
                         try {
                           const res = await api.patchCapsule(c.id, { is_pinned: !c.is_pinned });
                           if (!current()) return;
@@ -354,6 +358,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
                     <ConfirmDeleteButton
                       label="删"
                       onConfirm={async () => {
+                        if (!current()) return;
                         try {
                           await api.deleteCapsule(c.id);
                           if (!current()) return;
@@ -371,7 +376,7 @@ function LegacyMemoryTab(props: MemoryTabProps) {
             <div style="font-size:12.5px;color:var(--text-muted);">暂无记忆。</div>
           )}
         </div>
-      </section>
+      </section>}
     </>
   );
 }

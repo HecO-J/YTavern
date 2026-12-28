@@ -11,21 +11,24 @@ namespace YousaStage.Rig
         {
             public Transform Upper, Lower, Hand, Index, Middle, Ring;
             public Vector3 Outward;
-            public float Lift, Wrist, Fingers;
+            public float Lift, Elbow, Wrist, Fingers;
         }
 
         private Arm _left, _right;
-        private bool _seated, _touch;
+        private bool _seated, _touch, _reduced;
+        private float _singIntensity, _singSway, _singAccent, _singPhase, _singSide;
         private float _poseAt, _localAt, _phase, _cueWeight, _blend, _touchAt;
         private string _cue, _localAction;
         private float _lastYieldMs = -1f;
         private bool _notifyYield;
         public event System.Action<float> TouchSettled;
 
+        public void SetSeated(bool seated) => _seated = seated;
+
         public void Bind(Animator animator, string stance)
         {
             _left = _right = null;
-            _seated = stance != "standing";
+            SetSeated(stance != "standing");
             Reset();
             _lastYieldMs = -1f;
             if (animator == null || !animator.isHuman) return;
@@ -53,15 +56,16 @@ namespace YousaStage.Rig
 
         public void Reset()
         {
-            _touch = _notifyYield = false;
+            _touch = _notifyYield = _reduced = false;
+            _singIntensity = _singSway = _singAccent = _singPhase = _singSide = 0f;
             _poseAt = float.NegativeInfinity;
             _cue = _localAction = null;
             _cueWeight = _phase = _blend = 0f;
-            if (_left != null) _left.Lift = _left.Wrist = _left.Fingers = 0f;
-            if (_right != null) _right.Lift = _right.Wrist = _right.Fingers = 0f;
+            if (_left != null) _left.Lift = _left.Elbow = _left.Wrist = _left.Fingers = 0f;
+            if (_right != null) _right.Lift = _right.Elbow = _right.Wrist = _right.Fingers = 0f;
         }
 
-        public void SetPoseMeta(bool touchActive, JObject gestureCue)
+        public void SetPoseMeta(bool touchActive, JObject gestureCue, JObject singingCue = null, bool reduced = false)
         {
             _poseAt = Time.unscaledTime;
             if (touchActive && !_touch) {
@@ -70,6 +74,12 @@ namespace YousaStage.Rig
                 _lastYieldMs = -1f;
             }
             _touch = touchActive;
+            _reduced = reduced;
+            _singIntensity = Mathf.Clamp01(singingCue?.Value<float?>("intensity") ?? 0f);
+            _singSway = Mathf.Clamp(singingCue?.Value<float?>("sway") ?? 0f, -1f, 1f);
+            _singAccent = Mathf.Clamp01(singingCue?.Value<float?>("accent") ?? 0f);
+            _singPhase = Mathf.Clamp01(singingCue?.Value<float?>("phase") ?? 0f);
+            _singSide = singingCue?.Value<float?>("side") ?? 0f;
             _localAction = null;
             _cue = _touch ? null : gestureCue?.Value<string>("name");
             _cueWeight = Mathf.Clamp01(gestureCue?.Value<float?>("weight") ?? 0f);
@@ -123,7 +133,8 @@ namespace YousaStage.Rig
                     weight = Mathf.SmoothStep(0f, 1f, Mathf.Min(phase / 0.24f, (1f - phase) / 0.46f));
                 }
                 float idle = 0.16f + 0.12f * Mathf.Sin(Time.unscaledTime * 1.35f);
-                float left = idle, right = idle;
+                float gain = _reduced ? .30f : 1f;
+                float left = idle * gain, right = left;
                 float wave = 0f;
                 switch (name)
                 {
@@ -136,7 +147,19 @@ namespace YousaStage.Rig
                     case "shy": left += 1.8f * weight; right += 0.7f * weight; break;
                     case "surprise": left += 2.4f * weight; right += 2.8f * weight; break;
                 }
-                Follow(_left, left, 0f, deltaTime);
+                float leftWrist = 0f;
+                if (fresh && hasActivePoseFrame && name == null && _singIntensity > 0f)
+                {
+                    // Positive lifts only. The existing clearance test rejects any inward/downward step.
+                    float intensity = gain * _singIntensity * (_seated ? .58f : 1f);
+                    float ease = Mathf.Sin(Mathf.PI * _singPhase);
+                    left += intensity * (.43f + .32f * _singSway + .16f * ease);
+                    right += intensity * (.43f - .32f * _singSway + .11f * ease);
+                    float lift = intensity * _singAccent * (.55f + .74f * ease);
+                    if (_singSide < 0f) leftWrist = lift;
+                    else wave = lift;
+                }
+                Follow(_left, left, leftWrist, deltaTime);
                 Follow(_right, right, wave, deltaTime);
             }
             ApplyArm(_left);
@@ -146,7 +169,8 @@ namespace YousaStage.Rig
         private static void Follow(Arm arm, float target, float wave, float deltaTime)
         {
             arm.Lift = Mathf.MoveTowards(arm.Lift, target, deltaTime * 18f);
-            arm.Wrist = Mathf.Lerp(arm.Wrist, arm.Lift + wave, 1f - Mathf.Exp(-deltaTime / 0.095f));
+            arm.Elbow = Mathf.Lerp(arm.Elbow, arm.Lift, 1f - Mathf.Exp(-deltaTime / .055f));
+            arm.Wrist = Mathf.Lerp(arm.Wrist, arm.Elbow + wave, 1f - Mathf.Exp(-deltaTime / 0.095f));
             arm.Fingers = Mathf.Lerp(arm.Fingers, arm.Wrist * 0.85f, 1f - Mathf.Exp(-deltaTime / 0.065f));
         }
 
@@ -157,7 +181,7 @@ namespace YousaStage.Rig
             float fingers = arm.Fingers * _blend;
             Vector3 clearance = (Vector3.up + arm.Outward * (_seated ? 0.7f : 1.1f)).normalized;
             LiftJoint(arm.Upper, arm.Hand, clearance, arm.Outward, lift * 0.43f);
-            LiftJoint(arm.Lower, arm.Hand, clearance, arm.Outward, lift * 0.85f);
+            LiftJoint(arm.Lower, arm.Hand, clearance, arm.Outward, arm.Elbow * _blend * 0.85f);
             LiftJoint(arm.Hand, arm.Middle, clearance, arm.Outward, arm.Wrist * _blend);
             OpenFinger(arm.Index, clearance, fingers);
             OpenFinger(arm.Middle, clearance, fingers * 0.86f);
@@ -186,7 +210,7 @@ namespace YousaStage.Rig
 
         public JObject Inspect() => new JObject {
             ["gesture"] = _cue ?? _localAction, ["gesture_weight"] = _cueWeight,
-            ["touch_active"] = _touch, ["layer_weight"] = _blend,
+            ["singing_intensity"] = _singIntensity, ["touch_active"] = _touch, ["layer_weight"] = _blend,
             ["last_touch_yield_ms"] = _lastYieldMs,
         };
     }

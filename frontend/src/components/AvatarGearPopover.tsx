@@ -10,7 +10,7 @@ import {
   type OutfitOverrideTuning,
 } from "../types/avatar";
 import type { Live2DModelSettings, ThemeSettings, ThemesManifest } from "../types/config";
-import type { AvatarStageStatus } from "../avatar/AvatarAdapter";
+import type { StageViewStatus } from "../hooks/useAvatarStage";
 import { UNITY_STAGE_ADAPTER } from "../avatar/UnityStageAdapter";
 import { setWarudoTouchSfxEnabled, warudoTouchSfxEnabled } from "../avatar/warudoTouchSfx";
 import { api } from "../services/api";
@@ -26,6 +26,8 @@ interface AvatarGearPopoverProps {
   is3d: boolean;
   isUnityStage?: boolean;
   isLive2dStage?: boolean;
+  portraitFallback?: boolean;
+  onKeepPortrait?: () => void;
   cameraPreset: AvatarTuningSettings["camera_preset"];
   physicsMode?: OutfitOverrideTuning["physics_mode"];
   selectedManifest: AvatarManifestItem | null;
@@ -33,7 +35,7 @@ interface AvatarGearPopoverProps {
   live2dManifests?: AvatarManifestItem[];
   live2dInfo?: Live2DRuntimeInfo | null;
   motions: AvatarMotionClip[];
-  status: AvatarStageStatus;
+  status: StageViewStatus;
   themes: ThemesManifest | null;
   themeSettings?: ThemeSettings;
   studioCutoutUrl: string;
@@ -49,7 +51,7 @@ interface AvatarGearPopoverProps {
   onSetLive2DPose?: (group: string, entry: string) => void;
   onSetLive2DView?: (name: string) => void;
   onSetLive2DAdvanced?: (enabled: boolean) => void;
-  onPatchTheme: (patch: Partial<ThemeSettings>) => void;
+  onPatchTheme: (patch: Partial<ThemeSettings>) => void | Promise<void>;
   onThemesUpdated: (th: ThemesManifest) => void;
   onOpenAvatarSettings: () => void;
   onClose: () => void;
@@ -66,6 +68,14 @@ const PHYSICS_MODES: Array<{ id: OutfitOverrideTuning["physics_mode"]; label: st
   { id: "lite", label: "轻量" },
   { id: "off", label: "关闭" },
 ];
+
+type PortraitPatch = Live2DModelSettings & Pick<ThemeSettings, "portrait_2d_url">;
+
+function withoutEditedFields(patch: PortraitPatch, edits: PortraitPatch): PortraitPatch {
+  const remaining = { ...patch };
+  for (const key of Object.keys(edits) as (keyof PortraitPatch)[]) delete remaining[key];
+  return remaining;
+}
 
 export function AvatarGearPopover(props: AvatarGearPopoverProps) {
   const currentPack = captureCharacterContext();
@@ -84,16 +94,59 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
   const quickOverrideEpochRef = useRef(0);
   const liveId = isLive2dStage ? selectedManifest?.id : undefined;
   const placement = liveId ? themeSettings?.live2d_models?.[liveId] : themeSettings;
-  const savePortrait = (patch: Partial<ThemeSettings> & Live2DModelSettings) => {
-    onPatchTheme(liveId ? {live2d_models: {[liveId]: patch}} : patch);
-  };
-  const [portraitDraft, setPortraitDraft] = useState({
+  const savedPlacement = {
     cutout_scale: Number(placement?.cutout_scale ?? 70),
     cutout_opacity: Number(placement?.cutout_opacity ?? 1),
     portrait_2d_x_pct: Number(placement?.portrait_2d_x_pct ?? 0),
     portrait_2d_y_pct: Number(placement?.portrait_2d_y_pct ?? 0),
-  });
-  const pendingPortraitPatchRef = useRef<Partial<ThemeSettings>>({});
+    portrait_2d_flip: Boolean(placement?.portrait_2d_flip),
+  };
+  const [portraitDraft, setPortraitDraft] = useState(savedPlacement);
+  const confirmed = useRef(savedPlacement);
+  const saving = useRef(new Set<PortraitPatch>());
+  const pendingPortraitPatchRef = useRef<PortraitPatch>({});
+  const [failedPatch, setFailedPatch] = useState<PortraitPatch>({});
+  const saveNotice = useRef("");
+  // Config writes are serialized. Keep every unconfirmed edit over the latest
+  // successful placement, including edits still waiting for the debounce timer.
+  const refreshDraft = () => {
+    let draft = confirmed.current;
+    for (const patch of saving.current) draft = { ...draft, ...patch };
+    const next = { ...draft, ...pendingPortraitPatchRef.current };
+    setPortraitDraft(next);
+    props.status.previewPlacement?.(next);
+  };
+  const savePortrait = async (patch: PortraitPatch) => {
+    if (!currentPack()) return;
+    saving.current.add(patch);
+    setFailedPatch(previous => withoutEditedFields(previous, patch));
+    refreshDraft();
+    try {
+      const save = props.status.savePlacement ?? onPatchTheme;
+      await save(liveId ? {live2d_models: {[liveId]: patch}} : patch);
+      if (currentPack()) confirmed.current = { ...confirmed.current, ...patch };
+    } catch (error) {
+      if (!currentPack()) return;
+      let failed = withoutEditedFields(patch, pendingPortraitPatchRef.current);
+      for (const edit of saving.current) {
+        if (edit !== patch) failed = withoutEditedFields(failed, edit);
+      }
+      if (!Object.keys(failed).length) return;
+      setFailedPatch(previous => ({ ...previous, ...failed }));
+      saveNotice.current = uiError("形象设置未能保存，请重试。", error);
+      statusNoticeSignal.value = saveNotice.current;
+    } finally {
+      saving.current.delete(patch);
+      if (currentPack()) refreshDraft();
+    }
+  };
+  const hasFailed = Object.keys(failedPatch).length > 0;
+  useEffect(() => {
+    if (!hasFailed && saveNotice.current && statusNoticeSignal.peek() === saveNotice.current) statusNoticeSignal.value = "";
+  }, [hasFailed]);
+  const saveError = hasFailed && <div role="alert">
+    形象设置未能保存。<button type="button" onClick={() => void savePortrait(failedPatch)}>重试保存</button>
+  </div>;
   const debouncedPatchPortrait = useDebouncedCallback(() => {
     const patch = pendingPortraitPatchRef.current;
     pendingPortraitPatchRef.current = {};
@@ -103,17 +156,15 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
   }, 180);
 
   useEffect(() => {
-    setPortraitDraft({
-      cutout_scale: Number(placement?.cutout_scale ?? 70),
-      cutout_opacity: Number(placement?.cutout_opacity ?? 1),
-      portrait_2d_x_pct: Number(placement?.portrait_2d_x_pct ?? 0),
-      portrait_2d_y_pct: Number(placement?.portrait_2d_y_pct ?? 0),
-    });
+    confirmed.current = savedPlacement;
+    if (saving.current.size || Object.keys(pendingPortraitPatchRef.current).length) refreshDraft();
+    else setPortraitDraft(savedPlacement);
   }, [
     placement?.cutout_scale,
     placement?.cutout_opacity,
     placement?.portrait_2d_x_pct,
     placement?.portrait_2d_y_pct,
+    placement?.portrait_2d_flip,
   ]);
 
   useEffect(() => {
@@ -144,9 +195,10 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
         syncStageOutfitInStore(res.outfit);
         const next = resolveOutfitTuning(res.outfit);
         syncUnityCanvasOffsetVars(next.offset_x_pct, next.offset_y_pct);
-      } catch {
-        if (quickOverrideEpochRef.current === epoch) {
+      } catch (error) {
+        if (currentPack() && quickOverrideEpochRef.current === epoch) {
           setOverridePatch(null);
+          statusNoticeSignal.value = uiError("服装参数未能保存，请重试。", error);
         }
       }
     };
@@ -250,19 +302,20 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
   const opacity = portraitDraft.cutout_opacity;
   const posX = portraitDraft.portrait_2d_x_pct;
   const posY = portraitDraft.portrait_2d_y_pct;
-  const flip = Boolean(ts?.portrait_2d_flip);
+  const flip = portraitDraft.portrait_2d_flip;
 
   const builtIns = portraitOptions(themes, studioCutoutUrl);
-  const choosePortrait = (patch: Partial<ThemeSettings> & Live2DModelSettings) => {
+  const choosePortrait = (patch: PortraitPatch) => {
     debouncedPatchPortrait.cancel();
     const edits = {...pendingPortraitPatchRef.current, ...patch};
     pendingPortraitPatchRef.current = {};
     portraitSelection.current++;
-    savePortrait(edits);
+    void savePortrait(edits);
   };
   const updatePortraitSlider = (patch: Partial<typeof portraitDraft>) => {
-    setPortraitDraft((prev) => ({ ...prev, ...patch }));
+    if (hasFailed) setFailedPatch(previous => withoutEditedFields(previous, patch));
     pendingPortraitPatchRef.current = { ...pendingPortraitPatchRef.current, ...patch };
+    refreshDraft();
     debouncedPatchPortrait();
   };
   const commitPortraitSlider = () => {
@@ -273,6 +326,29 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
       savePortrait(patch);
     }
   };
+
+  if (props.portraitFallback) {
+    const { loading, fallbackReason, retryLoad } = props.status;
+    return (
+      <div class="avatar-gear-popover" role="dialog" tabIndex={-1} aria-label="立绘与 Live2D 恢复设置">
+        <div class="avatar-pop-head">当前显示 2D 立绘</div>
+        <div class="avatar-pop-block">
+          <span>{loading ? "正在重试加载 Live2D…" : fallbackReason || "Live2D 加载失败"}</span>
+          <div class="avatar-pop-chips">
+            {retryLoad && <button type="button" disabled={loading} onClick={retryLoad}>重试加载</button>}
+            <button type="button" onClick={() => { onClose(); props.onKeepPortrait?.(); }}>保留立绘</button>
+          </div>
+        </div>
+        <div class="avatar-pop-chips">
+          {live2dManifests?.filter(m => m.id !== selectedManifest?.id).map(m =>
+            <button type="button" key={m.id} onClick={() => onSwitchModel(m.id)}>{m.name}</button>)}
+        </div>
+        <button type="button" class="avatar-pop-footer" onClick={() => { onClose(); onOpenAvatarSettings(); }}>
+          更多形象设置
+        </button>
+      </div>
+    );
+  }
 
   if (isLive2dStage) {
     const models = live2dManifests || [];
@@ -285,7 +361,6 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
     const opacity = portraitDraft.cutout_opacity;
     const posX = portraitDraft.portrait_2d_x_pct;
     const posY = portraitDraft.portrait_2d_y_pct;
-    const flip = Boolean(placement?.portrait_2d_flip);
     const sections = [
       ...(live2dInfo?.poseGroups.length ? ["服饰"] : []),
       ...(live2dInfo?.clips.length ? ["动作"] : []),
@@ -293,15 +368,13 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
       "位置",
     ];
     const section = sections.includes(liveSection) ? liveSection : sections[0];
-    const nudge = (patch: Partial<typeof portraitDraft>) => {
-      setPortraitDraft((old) => ({ ...old, ...patch }));
-      choosePortrait(patch);
-    };
+    const nudge = choosePortrait;
 
     return (
       <div class="avatar-gear-popover is-live2d" role="dialog" tabIndex={-1} aria-label="动态 2D 快捷设置">
         <div class="avatar-pop-head">
           <span>Live2D 快捷调节</span>
+          {saveError}
           <button
             type="button"
             class="avatar-pop-link"
@@ -500,6 +573,7 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
     <div class="avatar-gear-popover" role="dialog" tabIndex={-1} aria-label="2D 立绘快捷设置">
       <div class="avatar-pop-head">
         <span>2D 立绘设置</span>
+        {saveError}
         <button
           type="button"
           class="avatar-pop-link"
@@ -574,7 +648,7 @@ export function AvatarGearPopover(props: AvatarGearPopoverProps) {
       </div>
 
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-        <input type="checkbox" checked={flip} onChange={(e) => onPatchTheme({ portrait_2d_flip: e.currentTarget.checked })} />
+        <input type="checkbox" checked={flip} onChange={(e) => choosePortrait({ portrait_2d_flip: e.currentTarget.checked })} />
         左右翻转
       </label>
 

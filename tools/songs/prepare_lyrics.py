@@ -14,13 +14,13 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from tools.songs.prepare_demucs import (
-    MANIFEST_NAME,
     RUNTIME,
     _lock_install,
     _pip_install_with_mirrors,
     detect_nvidia_gpu,
     python_exe,
     read_runtime_manifest,
+    staged_runtime,
     worker_env,
 )
 
@@ -33,22 +33,15 @@ ASR_REPOS = {
 
 
 def read_lyrics_runtime(runtime: Path = RUNTIME) -> dict:
-    info = read_runtime_manifest(runtime)
-    manifest_path = runtime / MANIFEST_NAME
-    asr_model = ""
-    aligner_model = ""
-    if manifest_path.is_file():
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            asr_model = str(data.get("asr_model") or "")
-            aligner_model = str(data.get("aligner_model") or "")
-        except (OSError, ValueError):
-            pass
+    return lyrics_runtime_info(read_runtime_manifest(runtime))
+
+
+def lyrics_runtime_info(info: dict) -> dict:
     return {
-        "installed": bool(info["lyrics_installed"] and python_exe(runtime).is_file()),
+        "installed": info["lyrics_installed"],
         "device": info["device"],
-        "asr_model": asr_model,
-        "aligner_model": aligner_model,
+        "asr_model": info["asr_model"],
+        "aligner_model": info["aligner_model"],
     }
 
 
@@ -78,10 +71,15 @@ def _download_modelscope(python: Path, env: dict[str, str], repo_id: str, target
 def main(asr_size: str = "1.7b", *, runtime: Path = RUNTIME) -> None:
     if asr_size not in ASR_REPOS:
         raise ValueError(f"不支持的听写模型规格: {asr_size}")
+    with staged_runtime(runtime) as (candidate, manifest):
+        _prepare(candidate, manifest, asr_size)
+    print(f"歌词生成与字字对轴组件已就绪（{manifest['asr_model']} + {ALIGNER_NAME}，设备: {manifest['device']}）")
+
+
+def _prepare(runtime: Path, manifest: dict, asr_size: str) -> None:
     env = worker_env(runtime)
     python = python_exe(runtime)
-    info = read_runtime_manifest(runtime)
-    resolved_device = info["device"] or ("cuda" if detect_nvidia_gpu() else "cpu")
+    resolved_device = manifest.get("device") or ("cuda" if detect_nvidia_gpu() else "cpu")
 
     if not python.is_file():
         subprocess.run([sys.executable, "-I", "-B", "-m", "venv", runtime / "venv"], env=env, check=True)
@@ -163,21 +161,10 @@ def main(asr_size: str = "1.7b", *, runtime: Path = RUNTIME) -> None:
     _download_modelscope(python, env, ALIGNER_REPO, lyrics_models_dir / ALIGNER_NAME)
     _download_modelscope(python, env, asr_repo, lyrics_models_dir / asr_name)
 
-    manifest_path = runtime / MANIFEST_NAME
-    manifest = {}
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = {}
-    manifest.setdefault("schema", 2)
     manifest["device"] = resolved_device
-    manifest.setdefault("engines", info["engines"])
     manifest["lyrics_installed"] = True
     manifest["asr_model"] = asr_name
     manifest["aligner_model"] = ALIGNER_NAME
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"歌词生成与字字对轴组件已就绪（{asr_name} + {ALIGNER_NAME}，设备: {resolved_device}）")
 
 
 if __name__ == "__main__":

@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import logging
 import math
+import os
 import tempfile
+import threading
+import weakref
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -16,7 +22,13 @@ from backend.avatar.stage_math import CLOSED_FACE, FPS
 
 WINDOW_SECONDS = 6
 CACHE_FILENAME = "mouth_v1.npz"
-CACHE_ALGO_VERSION = "v4"
+CACHE_ALGO_VERSION = "v5"
+MAX_ANALYSIS_SECONDS = 1800
+MAX_ANALYSIS_BYTES = 192 * 1024 * 1024
+_analysis_slots = threading.BoundedSemaphore(2)
+_locks_guard = threading.Lock()
+_song_locks = weakref.WeakValueDictionary()
+MAX_MOUTH_STRENGTH = 0.58
 LOGGER = logging.getLogger(__name__)
 
 # Same 5-vowel (A I U E O) formant targets (F1, F2 Hz) used across stage curves.
@@ -27,7 +39,10 @@ _VOWEL_TARGETS = np.array(
 _DEFAULT_PROPORTIONS = np.array([0.45, 0.10, 0.10, 0.23, 0.12], dtype=np.float64)
 
 
-def _read_mono_audio(path: Path, *, target_rate: int = 12000, start_s: float = 0.0, duration_s: float | None = None) -> tuple[np.ndarray, int]:
+def _read_mono_audio(path: Path, *, target_rate: int = 12000, start_s: float = 0.0,
+                     duration_s: float | None = None, min_duration_s: float = 0.0) -> tuple[np.ndarray, int]:
+    if duration_s is None and path.stat().st_size > MAX_ANALYSIS_BYTES:
+        raise ValueError("音轨过大，无法分析整曲口型")
     with sf.SoundFile(path) as audio:
         rate = int(audio.samplerate)
         if audio.channels > 8 or rate <= 0 or rate > 192000 or len(audio) == 0:
@@ -39,12 +54,20 @@ def _read_mono_audio(path: Path, *, target_rate: int = 12000, start_s: float = 0
         max_frames = len(audio) - start_frame
         if duration_s is not None:
             max_frames = min(max_frames, int(round(max(0.0, duration_s) * rate)))
-        if max_frames <= 0:
+        # Rounding up the resampled length can otherwise turn 44,099 frames
+        # at 44.1 kHz into a nominal full second at 8 kHz.
+        if max_frames <= 0 or max_frames < rate * min_duration_s:
             return np.zeros(0, dtype=np.float32), target_rate
-        # Read in chunks to keep stereo-to-mono memory bounded on long lossless tracks.
-        mono_parts: list[np.ndarray] = []
+        if max_frames > rate * MAX_ANALYSIS_SECONDS:
+            raise ValueError("音轨过长，无法分析整曲口型")
+        # Downsample each whole-second block before retaining it. A small compressed
+        # file may otherwise expand to hundreds of millions of multichannel samples.
+        # At 12 kHz the 30-minute limit retains at most 86.4 MB. Copy each
+        # block into this buffer so even a channel view cannot pin the input.
+        result = np.empty(math.ceil(max_frames * target_rate / rate), dtype=np.float32)
+        written = 0
         remaining = max_frames
-        chunk_frames = rate * 30
+        chunk_frames = rate * 2
         while remaining > 0:
             samples = audio.read(min(remaining, chunk_frames), dtype="float32", always_2d=True)
             if samples.size == 0:
@@ -57,15 +80,12 @@ def _read_mono_audio(path: Path, *, target_rate: int = 12000, start_s: float = 0
                 loudest = int(np.argmax(power))
                 if power[loudest] > 0 and np.dot(mono, mono) < 0.1 * power[loudest]:
                     mono = samples[:, loudest]
-            mono_parts.append(mono)
-        if not mono_parts:
-            return np.zeros(0, dtype=np.float32), target_rate
-        mono_full = np.concatenate(mono_parts)
-    if rate != target_rate and len(mono_full) > 1:
-        step = rate / float(target_rate)
-        positions = np.arange(0.0, len(mono_full), step)
-        mono_full = np.interp(positions, np.arange(len(mono_full)), mono_full).astype(np.float32)
-    return mono_full, target_rate
+            if rate != target_rate:
+                positions = np.arange(math.ceil(len(mono) * target_rate / rate)) * (rate / target_rate)
+                mono = np.interp(positions, np.arange(len(mono)), mono)
+            result[written:written + len(mono)] = mono
+            written += len(mono)
+        return result[:written], target_rate
 
 
 def _shift_lrc_lines(lrc_lines: Sequence[dict], delta_s: float) -> list[dict]:
@@ -196,10 +216,29 @@ def _bandpass_vocal_signal(signal: np.ndarray, sample_rate: int) -> np.ndarray:
     """Keep 280-3400 Hz vocal band so drums and sub-bass in full mixes do not open the mouth."""
     if signal.size < 64:
         return signal
-    spec = np.fft.rfft(signal.astype(np.float64))
-    freqs = np.fft.rfftfreq(signal.size, d=1.0 / sample_rate)
-    spec[(freqs < 280.0) | (freqs > 3400.0)] = 0.0
-    return np.fft.irfft(spec, n=signal.size).astype(np.float64)
+    # Keep FFT workspace bounded even on long mixes. Discard the overlap
+    # on each side to avoid spurious mouth movements at block boundaries.
+    result = np.empty_like(signal)
+    block, overlap = 30 * sample_rate, sample_rate // 4
+    for start in range(0, signal.size, block):
+        end = min(signal.size, start + block)
+        left = max(0, start - overlap)
+        part = signal[left:end + overlap]
+        spec = np.fft.rfft(part.astype(np.float64))
+        freqs = np.fft.rfftfreq(part.size, d=1.0 / sample_rate)
+        spec[(freqs < 280.0) | (freqs > 3400.0)] = 0.0
+        result[start:end] = np.fft.irfft(spec, n=part.size)[start-left:end-left]
+    return result
+
+
+def _window_db(windows: np.ndarray, centres: np.ndarray) -> np.ndarray:
+    """Index a bounded batch of the strided view, never a whole medley's windows."""
+    db = np.empty(len(centres), dtype=np.float64)
+    for start in range(0, len(centres), 1024):
+        batch = windows[centres[start:start + 1024]]
+        power = np.mean(np.square(batch, dtype=np.float64), axis=1)
+        db[start:start + len(batch)] = 10.0 * np.log10(power + 1e-12)
+    return db
 
 
 def compute_song_mouth_curve(
@@ -221,10 +260,11 @@ def compute_song_mouth_curve(
     frame_count = max(1, math.ceil(duration * fps))
     centres = np.clip((np.arange(frame_count) * sample_rate / fps).astype(int), 0, signal.size - 1)
     radius = 240  # 40 ms analysis window at 12 kHz
-    analysis_sig = _bandpass_vocal_signal(signal, sample_rate) if vocal_band_only else signal.astype(np.float64)
-    padded = np.pad(analysis_sig, radius)
-    windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * radius)[centres]
-    db = 10.0 * np.log10(np.mean(np.square(windows), axis=1) + 1e-12)
+    if vocal_band_only:
+        signal = _bandpass_vocal_signal(signal, sample_rate)
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(signal, radius), 2 * radius)
+    del signal
+    db = _window_db(windows, centres)
 
     peak_db = float(np.max(db))
     if peak_db < -48.0:
@@ -292,7 +332,7 @@ def compute_song_mouth_curve(
     sampled_idx = active_indices[::2]
     last_i = -1
     for i in sampled_idx:
-        frame = windows[i]
+        frame = windows[centres[i]].astype(np.float64)
         filtered = np.r_[frame[0], frame[1:] - 0.97 * frame[:-1]] * hamming
         corr = np.correlate(filtered, filtered, "full")[len(frame) - 1:len(frame) + order]
         if corr[0] >= 1e-9:
@@ -318,18 +358,75 @@ def compute_song_mouth_curve(
         proportions[last_i + 1] = proportions[last_i]
 
     amplitude = np.clip((smoothed - 0.06) / 0.94, 0.0, 1.0)
-    faces = 0.58 * (amplitude ** 0.85)[:, None] * proportions
+    faces = MAX_MOUTH_STRENGTH * (amplitude ** 0.85)[:, None] * proportions
     faces[smoothed < 0.05] = 0.0
     return faces.astype(np.float16)
 
 
-def _mouth_signature(audio_path: Path, offset_ms: int, lrc_path: Path | None) -> str:
+def _mix_lyrics_path(folder: Path, entry: dict) -> Path | None:
+    from backend.services.song_audio_files import _child
+
+    return _child(folder, entry["lrc_file"]) if entry.get("lrc_file") else None
+
+
+def _mouth_signature(audio_path: Path, offset_ms: int, lrc_path: Path | None, beat_path: Path | None = None) -> str:
     st = audio_path.stat()
-    parts = [CACHE_ALGO_VERSION, audio_path.name, str(st.st_size), str(st.st_mtime_ns), str(int(offset_ms))]
+    parts = [CACHE_ALGO_VERSION, audio_path.name, str(st.st_ino), str(st.st_size), str(st.st_mtime_ns), str(int(offset_ms))]
+    if beat_path is not None and beat_path != audio_path:
+        mix = beat_path.stat()
+        parts.extend([beat_path.name, str(mix.st_size), str(mix.st_mtime_ns)])
     if lrc_path is not None and lrc_path.is_file():
         lst = lrc_path.stat()
-        parts.extend([lrc_path.name, str(lst.st_size), str(lst.st_mtime_ns)])
+        parts.extend([lrc_path.name, str(lst.st_ino), str(lst.st_size), str(lst.st_mtime_ns)])
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:20]
+
+
+def _motion_markers(music: dict, fps: int) -> dict:
+    """Derive motion tracks from both new and signed legacy envelopes off the render thread."""
+    energy = np.asarray(music["energy"], dtype=np.float32)
+    vocal = np.asarray(music["vocal_act"], dtype=np.float32)
+    if (energy.ndim != 1 or vocal.ndim != 1 or not np.isfinite(energy).all() or not np.isfinite(vocal).all()
+            or not .35 <= music["beat_s"] <= .95 or not math.isfinite(music.get("phase_s", 0.))):
+        raise ValueError("Invalid motion envelopes")
+    if not len(energy) or not len(vocal):
+        return music
+
+    def smooth(values, radius):
+        padded = np.pad(values, radius, mode="edge")
+        return np.convolve(padded, np.full(2 * radius + 1, 1 / (2 * radius + 1)), mode="valid")
+
+    baseline = smooth(energy, fps)
+    lag = max(1, round(music["beat_s"] * fps))
+    onset = np.maximum(0, np.diff(energy, prepend=energy[0]))
+    previous = np.pad(onset, (lag, 0))[:len(onset)]
+    # Local normalized overlap of rising edges one beat apart. Silence has no pulse.
+    confidence = smooth(2 * onset * previous, 2 * lag) / (smooth(onset**2 + previous**2, 2 * lag) + 1e-6)
+    music.update(energy_base=baseline, beat_confidence=confidence,
+                 swell=np.clip((energy - baseline) * 4, 0, 1))
+
+    # Bridge syllabic gaps before deriving look-ahead breath and trailing release.
+    active = smooth(vocal, max(1, fps // 8)) > .22
+    edges = np.diff(np.r_[False, active, False].astype(np.int8))
+    phrases = []
+    for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if phrases and start - phrases[-1][1] < .36 * fps:
+            phrases[-1][1] = end
+        elif end - start >= .16 * fps:
+            phrases.append([start, end])
+    markers = {k: np.zeros_like(vocal) for k in ("breath", "release", "phrase_accent", "phrase_id", "phrase_age", "quiet")}
+    markers["quiet"].fill(1)
+    for index, (start, end) in enumerate(phrases, 1):
+        markers["phrase_id"][start:end] = index
+        markers["phrase_age"][start:end] = np.arange(end - start) / fps
+        markers["quiet"][start:end] = np.clip((.58 - vocal[start:end].mean()) / .32, 0, 1)
+        for key, center, width in (("breath", start - .14 * fps, .23), ("phrase_accent", start + .16 * fps, .32),
+                                   ("release", end + .14 * fps, .36)):
+            lo, hi = max(0, int(center - width * fps)), min(len(vocal), int(center + width * fps) + 1)
+            u = np.clip((np.arange(lo, hi) - center) / (width * fps), -1, 1)
+            markers[key][lo:hi] = np.maximum(markers[key][lo:hi], .5 + .5 * np.cos(np.pi * u))
+    markers["quiet"] = smooth(markers["quiet"], max(1, fps // 6))
+    music.update(markers)
+    return music
 
 
 def compute_song_music_profile(
@@ -359,10 +456,10 @@ def compute_song_music_profile(
         if sig.size == 0:
             z = np.zeros(n_frames, dtype=np.float64)
             return z, z
-        centres = np.clip((np.arange(n_frames) * sr / fps).astype(int), 0, sig.size - 1)
-        padded = np.pad(sig.astype(np.float64), hop)
-        windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * hop)[centres]
-        raw_db = 10.0 * np.log10(np.mean(np.square(windows), axis=1) + 1e-12)
+        count = max(1, math.ceil(sig.size * fps / sr))
+        centres = np.clip((np.arange(count) * sr / fps).astype(int), 0, sig.size - 1)
+        windows = np.lib.stride_tricks.sliding_window_view(np.pad(sig, hop), 2 * hop)
+        raw_db = _window_db(windows, centres)
         hi = max(floor_db + 12.0, float(np.percentile(raw_db, ceil_pct)))
         norm = np.clip((raw_db - floor_db) / max(8.0, hi - floor_db), 0.0, 1.0)
         sm = np.zeros_like(norm)
@@ -411,12 +508,12 @@ def compute_song_music_profile(
                 best_score = score
                 phase_s = round(cand_phi, 4)
 
-    return {
+    return _motion_markers({
         "beat_s": float(beat_s),
         "phase_s": float(phase_s),
         "energy": energy.astype(np.float16),
         "vocal_act": vocal_act.astype(np.float16),
-    }
+    }, fps)
 
 
 def _default_music_profile() -> dict:
@@ -424,74 +521,94 @@ def _default_music_profile() -> dict:
     return {"beat_s": 0.58, "phase_s": 0.0, "energy": empty, "vocal_act": empty}
 
 
+def _load_bundle(path: Path, sig: str) -> tuple[np.ndarray, dict] | None:
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            # The manifest is a hint. A crash between the two atomic replaces,
+            # a legacy file or a stale restore must never authenticate other samples.
+            if data["audio_sig"].item() != sig or data["fps"].item() != FPS:
+                return None
+            faces = np.asarray(data["faces"], dtype=np.float16)
+            max_frames = MAX_ANALYSIS_SECONDS * FPS
+            if (faces.ndim != 2 or not 0 < len(faces) <= max_frames
+                    or faces.shape[1] != 5 or not np.isfinite(faces).all()):
+                return None
+            energy = np.asarray(data["energy"], dtype=np.float16)
+            vocal = np.asarray(data["vocal_act"], dtype=np.float16)
+            if energy.size > max_frames or vocal.size > max_frames:
+                return None
+            return faces, _motion_markers({
+                "beat_s": float(data["beat_s"]),
+                "phase_s": float(data["phase_s"]),
+                "energy": energy,
+                "vocal_act": vocal,
+            }, FPS)
+    except Exception:
+        LOGGER.debug("Invalid mouth cache %s; rebuilding", path)
+        return None
+
+
 def ensure_mouth_bundle(character_id: str, song_id: str, track: str = "vocal") -> tuple[np.ndarray, int, dict]:
-    """Load or build mouth curve + beat/energy profile cache with strict priority: vocal stem -> reliable lyrics -> full mix."""
+    """Serialize each song's cache misses, including requests from the Unity reader."""
     from backend.services import song_store
 
-    entry = song_store.get_song(character_id, song_id)
-    chosen_track = track if (track == "vocal" and entry.get("vocal_audio")) else "full"
-    folder = song_store.song_folder(character_id, song_id)
-    # Priority 1: vocal/acapella stem drives lip-sync directly without being muted by potentially drifted lyrics.
-    use_lyrics_gate = chosen_track == "full" and bool(entry.get("lrc_file"))
-    lrc_path = (folder / entry["lrc_file"]) if use_lyrics_gate else None
-    offset_ms = int(entry.get("vocal_offset_ms") or 0) if chosen_track == "vocal" else 0
+    key = character_id, song_id
+    with _locks_guard:
+        lock = _song_locks.setdefault(key, threading.Lock())
+    with lock, ExitStack() as streams:
+        with song_store.mouth_cache_transaction(*key) as job:
+            entry = job.entry
+            vocal = track == "vocal" and bool(entry.get("vocal_audio"))
+            folder = song_store.song_folder(*key)
+            target = folder / CACHE_FILENAME
+            audio_path = streams.enter_context(song_store.stream_audio(*key, "vocal" if vocal else "full"))
+            beat_path = streams.enter_context(song_store.stream_audio(*key, "full")) if vocal else audio_path
+            offset_ms = int(entry.get("vocal_offset_ms") or 0) if vocal else 0
+            lrc_path = None if vocal else _mix_lyrics_path(folder, entry)
+            sig = _mouth_signature(audio_path, offset_ms, lrc_path, beat_path)
 
-    with song_store.stream_audio(character_id, song_id, chosen_track) as audio_path:
-        sig = _mouth_signature(audio_path, offset_ms, lrc_path)
-        cache_path = folder / (entry.get("mouth_cache") or CACHE_FILENAME)
-        if entry.get("mouth_cache") and entry.get("mouth_cache_sig") == sig and cache_path.is_file():
-            try:
-                with np.load(cache_path) as data:
-                    faces = np.asarray(data["faces"], dtype=np.float16)
-                    if faces.ndim == 2 and faces.shape[1] == 5:
-                        music = {
-                            "beat_s": float(data["beat_s"]) if "beat_s" in data else 0.58,
-                            "phase_s": float(data["phase_s"]) if "phase_s" in data else 0.0,
-                            "energy": np.asarray(data["energy"], dtype=np.float16) if "energy" in data else np.zeros(0, dtype=np.float16),
-                            "vocal_act": np.asarray(data["vocal_act"], dtype=np.float16) if "vocal_act" in data else np.zeros(0, dtype=np.float16),
-                        }
-                        return faces, offset_ms, music
-            except Exception:
-                LOGGER.debug("Invalid mouth cache %s; rebuilding", cache_path)
+        if entry.get("mouth_cache") == target.name and entry.get("mouth_cache_sig") == sig:
+            cached = _load_bundle(target, sig)
+            if cached is not None:
+                return cached[0], offset_ms, cached[1]
 
-        lrc_lines: list[dict] = []
-        if use_lyrics_gate:
-            raw_lrc = song_store.lyrics(character_id, song_id)
-            duration_s = float(entry.get("duration_s") or 0.0)
-            if is_lyrics_reliable_for_mouth(raw_lrc, duration_s):
-                lrc_lines = raw_lrc
-            else:
-                LOGGER.info("歌词对轴质量未达口型门控标准，降级使用原唱人声频段驱动口型 (%s/%s)", character_id, song_id)
-        faces = compute_song_mouth_curve(
-            audio_path,
-            lrc_lines=lrc_lines,
-            fps=FPS,
-            vocal_band_only=(chosen_track == "full"),
-        )
-        # Prefer full mix for beat tracking (percussion punch) and vocal stem for vocal activity.
-        beat_path = song_store.resolve_audio_path(character_id, song_id, "full") if entry.get("full_audio") else None
-        music = compute_song_music_profile(beat_path or audio_path, audio_path, fps=FPS)
-    target = folder / CACHE_FILENAME
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=folder, prefix="mouth-", suffix=".npz", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-        np.savez_compressed(
-            tmp_path,
-            faces=faces,
-            fps=np.int32(FPS),
-            beat_s=np.float32(music["beat_s"]),
-            phase_s=np.float32(music["phase_s"]),
-            energy=music["energy"],
-            vocal_act=music["vocal_act"],
-        )
-        tmp_path.replace(target)
-        song_store.set_mouth_cache(character_id, song_id, target.name, sig)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        LOGGER.debug("Unable to persist mouth cache for %s/%s", character_id, song_id)
-    return faces, offset_ms, music
+        with _analysis_slots:
+            lrc_lines = []
+            if lrc_path:
+                raw_lrc = song_store.lyrics(*key)
+                if is_lyrics_reliable_for_mouth(raw_lrc, float(entry.get("duration_s") or 0)):
+                    lrc_lines = raw_lrc
+            faces = compute_song_mouth_curve(audio_path, lrc_lines=lrc_lines, fps=FPS, vocal_band_only=not vocal)
+            if not len(faces):
+                raise ValueError("音轨没有可分析的口型帧")
+            music = compute_song_music_profile(beat_path, audio_path, fps=FPS)
+
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=folder, prefix="mouth-", suffix=".npz", delete=False) as tmp:
+                pending = Path(tmp.name)
+                np.savez_compressed(
+                    tmp, audio_sig=sig, faces=faces, fps=np.int32(FPS),
+                    beat_s=np.float32(music["beat_s"]), phase_s=np.float32(music["phase_s"]),
+                    energy=music["energy"], vocal_act=music["vocal_act"],
+                )
+            with song_store.mouth_cache_transaction(*key) as current:
+                if (current.audio_revision is not job.audio_revision
+                        or current.entry.get("vocal_revision") != entry.get("vocal_revision")
+                        or current.entry.get("vocal_audio") != entry.get("vocal_audio")
+                        or current.entry.get("full_audio") != entry.get("full_audio")
+                        or (not vocal and (current.lyrics_revision is not job.lyrics_revision
+                                           or current.entry.get("lrc_file") != entry.get("lrc_file")))
+                        or _mouth_signature(audio_path, offset_ms, lrc_path, beat_path) != sig):
+                    raise ValueError("音轨或歌词已更换，丢弃过期口型")
+                os.replace(pending, target)
+                song_store.set_mouth_cache(*key, target.name, sig)
+        except OSError:
+            LOGGER.debug("Unable to persist mouth cache for %s/%s", *key, exc_info=True)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+        return faces, offset_ms, music
 
 
 def ensure_mouth_cache(character_id: str, song_id: str, track: str = "vocal") -> tuple[np.ndarray, int]:
@@ -500,11 +617,35 @@ def ensure_mouth_cache(character_id: str, song_id: str, track: str = "vocal") ->
     return faces, offset_ms
 
 
+# Rows are A I U E O. Columns are spread, rounding and tongue position.
+# Use relative vowel weights, attenuating indistinct shapes near silence.
+_VOWEL_SHAPES = np.array([
+    [.12, .00, .18], [.92, .00, .76], [-.34, .94, -.55],
+    [.62, .04, .48], [-.24, .73, -.38],
+], dtype=np.float32)
+
+
+def vocal_mouth_frames(character_id: str, song_id: str) -> tuple[list[int], str]:
+    """8-bit jaw plus three interleaved signed bytes per frame, all from the stem."""
+    try:
+        faces, _ = ensure_mouth_cache(character_id, song_id, "vocal")
+        strength = faces.sum(axis=1, dtype=np.float32) / MAX_MOUTH_STRENGTH
+        if np.isfinite(strength).all():
+            levels = np.rint(np.clip(strength, 0, 1) * 255).astype(np.uint8)
+            shapes = (faces @ _VOWEL_SHAPES) / (MAX_MOUTH_STRENGTH * np.maximum(strength[:, None], .18))
+            packed = np.rint(np.clip(shapes, -1, 1) * 127).astype(np.int8)
+            packed[levels == 0] = 0
+            return levels.tolist(), base64.b64encode(packed.tobytes()).decode("ascii")
+    except Exception as exc:
+        LOGGER.debug("Vocal curve unavailable (%s)", type(exc).__name__)
+    return [], ""
+
+
 def _vocal_band_envelope(path: Path, *, env_rate: int = 200, max_seconds: float = 90.0) -> np.ndarray:
     """Extract a 300-3000 Hz vocal-band RMS envelope at env_rate Hz for offset cross-correlation."""
     sample_rate = 8000
-    mono, sample_rate = _read_mono_audio(path, target_rate=sample_rate, start_s=0.0, duration_s=max_seconds)
-    if mono.size < sample_rate // 2:
+    mono, sample_rate = _read_mono_audio(path, target_rate=sample_rate, duration_s=max_seconds, min_duration_s=1.0)
+    if mono.size < sample_rate or not np.isfinite(mono).all():
         return np.zeros(0, dtype=np.float32)
     # Band-pass 300-3000 Hz in frequency domain to suppress bass/kick drum while keeping voice energy.
     spec = np.fft.rfft(mono.astype(np.float64))
@@ -517,8 +658,8 @@ def _vocal_band_envelope(path: Path, *, env_rate: int = 200, max_seconds: float 
     env = np.sqrt(np.mean(np.square(blocks), axis=1))
     env = env - np.mean(env)
     std = float(np.std(env))
-    if std < 1e-8:
-        return np.zeros_like(env, dtype=np.float32)
+    if not math.isfinite(std) or std < 1e-8:
+        return np.zeros(0, dtype=np.float32)
     return (env / std).astype(np.float32)
 
 
@@ -529,9 +670,15 @@ def estimate_vocal_offset_ms(full_path: Path, vocal_path: Path, *, max_offset_ms
     vocal_env = _vocal_band_envelope(vocal_path, env_rate=env_rate)
     n = min(full_env.size, vocal_env.size)
     if n < env_rate:
-        return 0, 0.0
+        raise ValueError("自动对齐需要至少一秒有效音频，请检查混音和人声轨")
     a = full_env[:n].astype(np.float64)
     b = vocal_env[:n].astype(np.float64)
+    for signal in (a, b):
+        std = signal.std()
+        if not math.isfinite(std) or std < 1e-8:
+            raise ValueError("音轨缺少可用于对齐的音量变化")
+        signal -= signal.mean()
+        signal /= std
     fft_len = 1 << (2 * n - 1).bit_length()
     # Cross-correlation: lag > 0 means vocal occurs later than full -> positive vocal_offset_ms.
     corr = np.fft.irfft(np.fft.rfft(b, n=fft_len) * np.conj(np.fft.rfft(a, n=fft_len)), n=fft_len)
@@ -543,7 +690,9 @@ def estimate_vocal_offset_ms(full_path: Path, vocal_path: Path, *, max_offset_ms
     best_idx = int(np.argmax(combined))
     best_lag = int(lags[best_idx])
     peak = float(combined[best_idx]) / max(1.0, float(n - abs(best_lag)))
-    confidence = max(0.0, min(1.0, peak))
+    if not math.isfinite(peak) or round(peak, 3) <= 0:
+        raise ValueError("未能可靠估算人声偏移，请手动调整")
+    confidence = min(1.0, peak)
     offset_ms = int(round(best_lag * 1000.0 / env_rate))
     offset_ms = max(-max_offset_ms, min(max_offset_ms, offset_ms))
     return offset_ms, round(confidence, 3)
@@ -562,58 +711,198 @@ def _read_window(resolve: Callable[[str], Path | None], clip: str, block: int):
         return []
 
 
-def _load_clip_curve(resolve: Callable[[str], Path | None], clip: str) -> tuple[np.ndarray, int, dict]:
+def _read_clip_once(resolve: Callable[[str], Path | None], clip: str) -> tuple[np.ndarray, int, dict]:
     try:
         path = resolve(clip)
         if not path or not path.is_file():
             return np.zeros((0, 5), dtype=np.float16), 0, _default_music_profile()
         parts = clip.split(":")
         if len(parts) == 4 and parts[0] == "song":
+            from backend.services import song_store
+
             _, cid, song_id, track = parts
-            try:
-                from backend.services import song_store
-                if song_store.resolve_audio_path(cid, song_id, track) == path:
-                    return ensure_mouth_bundle(cid, song_id, track)
-            except Exception:
-                pass
-        faces = compute_song_mouth_curve(path, fps=FPS)
-        music = compute_song_music_profile(path, path, fps=FPS)
+            # A replaced stem may still exist as a reversible backup. Only
+            # standalone files outside the song's folder bypass the store.
+            if path.parent == song_store.song_folder(cid, song_id):
+                if song_store.resolve_audio_path(cid, song_id, track) != path:
+                    raise ValueError("音轨已更换，重新解析口型音源")
+                return ensure_mouth_bundle(cid, song_id, track)
+        with _analysis_slots:
+            faces = compute_song_mouth_curve(path, fps=FPS)
+            music = compute_song_music_profile(path, path, fps=FPS)
         return faces, 0, music
     except Exception as error:
         LOGGER.debug("Song mouth curve unavailable (%s)", type(error).__name__)
         return np.zeros((0, 5), dtype=np.float16), 0, _default_music_profile()
 
 
+def _load_clip_curve(resolve: Callable[[str], Path | None], clip: str) -> tuple[np.ndarray, int, dict]:
+    # Resolve again after a rejected publication or transient read failure.
+    # Never keep retrying a corrupt or oversized track on the render clock.
+    bundle = _read_clip_once(resolve, clip)
+    return bundle if len(bundle[0]) else _read_clip_once(resolve, clip)
+
+
+def _fingerprint(path: Path) -> tuple[int, int, int]:
+    st = path.stat()
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+@dataclass
+class _ClipVersion:
+    path: Path
+    fingerprint: tuple[int, int, int]
+    key: tuple[str, str] | None = None
+    track: str = ""
+    revision: str = ""
+    offset: int = 0
+    lyrics: tuple[Path, tuple[int, int, int]] | None = None
+    manifest: tuple[int, int, int] | None = None
+
+    @classmethod
+    def capture(cls, clip: str, path: Path):
+        from backend.services import song_store
+
+        stamp = cls(path, _fingerprint(path))
+        parts = clip.split(":")
+        if len(parts) == 4 and parts[0] == "song" and parts[3] in ("vocal", "full"):
+            key = parts[1], parts[2]
+            if path.parent == song_store.song_folder(*key):
+                with song_store.mouth_cache_transaction(*key) as job:
+                    stamp.track = parts[3]
+                    if job.entry.get(stamp.track + "_audio") != path.name:
+                        raise ValueError("音轨已更换")
+                    stamp.key = key
+                    if stamp.track == "vocal":
+                        stamp.revision = job.entry.get("vocal_revision", "")
+                        stamp.offset = int(job.entry.get("vocal_offset_ms") or 0)
+                    elif lrc := _mix_lyrics_path(path.parent, job.entry):
+                        stamp.lyrics = lrc, _fingerprint(lrc)
+                    stamp.manifest = _fingerprint(path.parent.parent / "manifest.json")
+        return stamp
+
+    def current(self, offset: int) -> bool:
+        from backend.services import song_store
+
+        try:
+            if _fingerprint(self.path) != self.fingerprint:
+                return False
+            if self.key is None:
+                return True
+            if offset != self.offset:
+                return False
+            # Background ASR and alignment can replace the same LRC without
+            # changing the queue revision. Also catch edits outside the store.
+            if self.lyrics and _fingerprint(self.lyrics[0]) != self.lyrics[1]:
+                return False
+            # Atomic manifest replacement is the change signal. Avoid parsing the
+            # whole library on the render clock, including for unrelated edits.
+            manifest = self.path.parent.parent / "manifest.json"
+            if _fingerprint(manifest) != self.manifest:
+                with song_store.mouth_cache_transaction(*self.key) as job:
+                    entry = job.entry
+                    if entry.get(self.track + "_audio") != self.path.name:
+                        return False
+                    if self.track == "vocal":
+                        if (entry.get("vocal_revision", "") != self.revision
+                                or int(entry.get("vocal_offset_ms") or 0) != self.offset):
+                            return False
+                    elif entry.get("lrc_file") != (self.lyrics[0].name if self.lyrics else ""):
+                        return False
+                    self.manifest = _fingerprint(manifest)
+            return True
+        except (OSError, ValueError, KeyError):
+            return False
+
+
+def _load_versioned_curve(resolve: Callable[[str], Path | None], clip: str):
+    version = None
+    failure_marker = None
+    parts = clip.split(":")
+    if len(parts) == 4 and parts[0] == "song" and parts[3] in ("vocal", "full"):
+        from backend.services import song_store
+
+        try:
+            manifest = song_store.song_folder(parts[1], parts[2]).parent / "manifest.json"
+            failure_marker = manifest, _fingerprint(manifest) if manifest.exists() else None
+        except (OSError, ValueError):
+            pass
+
+    def snapshot(name):
+        nonlocal version
+        path = resolve(name)
+        # A cold analysis can retry with a new stem. Stamp the actual attempt.
+        version = _ClipVersion.capture(name, path) if path else None
+        return path
+
+    return _load_clip_curve(snapshot, clip), version, failure_marker
+
+
 class SongMouthReader:
     def __init__(self, resolver: Callable[[str], Path | None]):
         self.resolver = resolver
+        self._lock = threading.RLock()
+        self._version: _ClipVersion | None = None
+        self._failed_input: tuple[Path, tuple[int, int, int] | None] | None = None
         self.ready: dict[str, tuple[np.ndarray, int, dict]] = {}
         self.pending = None
         self.loading: str | None = None
+        # The request budget belongs to this playback, not the clip cache.
+        # A switch or stop (clear) allows a fresh load even for the same key.
+        self._attempted: str | None = None
 
     def _poll_pending(self) -> None:
         if self.pending is not None and self.pending.done():
             try:
-                if self.loading is not None:
-                    self.ready = {self.loading: self.pending.result()}
-            except Exception:
+                bundle, version, failure_marker = self.pending.result()
+                if self.loading is not None and len(bundle[0]) and version is not None:
+                    if version.current(bundle[1]):
+                        self.ready = {self.loading: bundle}
+                        self._version = version
+                    else:
+                        self._attempted = None
+                elif self.loading:
+                    # Do not retry a broken file every frame. A background separation
+                    # can still supply a new stem after a failed/missing initial one.
+                    self._failed_input = failure_marker
+            except (Exception, asyncio.CancelledError):
                 pass
             self.pending = None
             self.loading = None
 
-    def frame(self, clip: str, position: float, *, apply_offset: bool = True):
+    def _cached(self, clip: str):
         self._poll_pending()
-
+        if self._failed_input and self._attempted == clip:
+            manifest, previous = self._failed_input
+            try:
+                current = _fingerprint(manifest)
+            except OSError:
+                current = None
+            if current != previous:
+                self._attempted = None
         cached = self.ready.get(clip)
+        if cached is not None and self._version and not self._version.current(cached[1]):
+            self.ready.clear()
+            self._version = self._attempted = None
+            return None
+        return cached
+
+    def frame(self, clip: str, position: float, *, apply_offset: bool = True):
+        with self._lock:
+            return self._frame(clip, position, apply_offset)
+
+    def _frame(self, clip, position, apply_offset):
+        if self._attempted != clip:
+            self._attempted = None
+        cached = self._cached(clip)
         if cached is None:
-            if self.pending is None:
-                self.loading = clip
-                self.pending = asyncio.get_running_loop().run_in_executor(None, _load_clip_curve, self.resolver, clip)
+            if self.pending is None and self._attempted is None:
+                self.loading = self._attempted = clip
+                self._failed_input = None
+                self.pending = asyncio.get_running_loop().run_in_executor(None, _load_versioned_curve, self.resolver, clip)
             return CLOSED_FACE
 
         curve, offset_ms, _ = cached
-        if curve.size == 0:
-            return CLOSED_FACE
         sampled_s = position + (offset_ms / 1000.0 if apply_offset else 0.0)
         if sampled_s < 0.0:
             return CLOSED_FACE
@@ -623,28 +912,58 @@ class SongMouthReader:
         row = curve[idx]
         return tuple(float(v) for v in row) + CLOSED_FACE[5:]
 
-    def music_at(self, clip: str, position: float) -> dict | None:
+    def music_at(self, clip: str, position: float, *, apply_offset: bool = True) -> dict | None:
         """Return instantaneous beat_s, phase_s, energy, and vocal_act for natural beat-locked singing motion."""
-        self._poll_pending()
-        cached = self.ready.get(clip)
+        with self._lock:
+            cached = self._cached(clip)
         if cached is None:
             return None
-        _, _, music = cached
-        energy_arr = music.get("energy")
-        vocal_arr = music.get("vocal_act")
-        idx = max(0, round(max(0.0, position) * FPS))
-        e_val = float(energy_arr[min(idx, len(energy_arr) - 1)]) if energy_arr is not None and len(energy_arr) else 0.55
-        v_val = float(vocal_arr[min(idx, len(vocal_arr) - 1)]) if vocal_arr is not None and len(vocal_arr) else 0.55
+        _, offset_ms, music = cached
+        full = max(0, round(position * FPS))
+        stem_s = position + (offset_ms / 1000.0 if apply_offset else 0.0)
+        stem = round(stem_s * FPS) if stem_s >= 0 else -1
+
+        def sample(key, index, fallback=0.0):
+            values = music.get(key)
+            if values is None or not len(values):
+                return fallback
+            return float(values[index]) if 0 <= index < len(values) else 0.0
+
+        energy = sample("energy", full, .55)
+        # Preserve sub-frame position so a phrase near the middle of a beat
+        # cannot flip between adjacent anchors on successive render ticks.
+        phrase_age = sample("phrase_age", stem) + stem_s - stem / FPS if sample("phrase_id", stem) else 0.
         return {
-            "beat_s": max(0.35, min(0.95, float(music.get("beat_s", 0.58)))),
-            "phase_s": float(music.get("phase_s", 0.0)),
-            "energy": max(0.0, min(1.0, e_val)),
-            "vocal_act": max(0.0, min(1.0, v_val)),
+            "phrase_age": phrase_age,
+            "beat_s": max(.35, min(.95, float(music.get("beat_s", .58)))),
+            "phase_s": float(music.get("phase_s", 0)),
+            "energy": energy, "energy_base": sample("energy_base", full, energy),
+            "beat_confidence": sample("beat_confidence", full), "swell": sample("swell", full),
+            "vocal_act": sample("vocal_act", stem, .55),
+            **{key: sample(key, stem) for key in ("breath", "release", "phrase_accent", "phrase_id", "quiet")},
         }
 
+    def invalidate(self, character_id: str | None = None, song_id: str | None = None) -> None:
+        def matches(clip):
+            if character_id is None and song_id is None:
+                return True
+            parts = (clip or "").split(":")
+            return (len(parts) == 4 and parts[0] == "song"
+                    and (character_id is None or parts[1] == character_id)
+                    and (song_id is None or parts[2] == song_id))
+
+        with self._lock:
+            for clip in tuple(self.ready):
+                if matches(clip):
+                    del self.ready[clip]
+                    self._version = None
+            if matches(self._attempted):
+                self._attempted = None
+                self._failed_input = None
+            if matches(self.loading):
+                # Routes may run on another thread. Detach the future so a late
+                # completion cannot republish, without touching its event loop.
+                self.pending = self.loading = None
+
     def clear(self):
-        self.ready.clear()
-        if self.pending is not None:
-            self.pending.cancel()
-            self.pending = None
-            self.loading = None
+        self.invalidate()

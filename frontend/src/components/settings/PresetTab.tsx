@@ -72,9 +72,8 @@ export function PresetTab(props: PresetTabProps) {
     try {
       const saved = await api.savePreset(activePreset.id, activePreset, characterId);
       if (!current()) return;
-      if (latest()) setActivePreset(saved);
+      if (latest()) { setActivePreset(saved); flashStatus("预设已保存"); }
       await refreshPresets();
-      if (latest()) flashStatus("预设已保存");
     } catch (err) {
       if (latest()) flashStatus(uiError("保存预设失败，请重试。", err));
     }
@@ -127,9 +126,8 @@ export function PresetTab(props: PresetTabProps) {
                 try {
                   const reset = await api.resetPresetOverride(activePreset.id, characterId);
                   if (!current()) return;
-                  if (latest()) setActivePreset(reset);
+                  if (latest()) { setActivePreset(reset); flashStatus("已恢复默认预设"); }
                   await refreshPresets();
-                  if (latest()) flashStatus("已恢复默认预设");
                 } catch (err) {
                   if (latest()) flashStatus(uiError("恢复默认预设失败，请重试。", err));
                 }
@@ -139,7 +137,7 @@ export function PresetTab(props: PresetTabProps) {
             </button>
           )}
           {activePreset && !activeSummary?.has_base && presets.length > 1 && (
-            <ConfirmDeleteButton
+            <ConfirmDeleteButton targetId={activePreset.id}
               onConfirm={async () => {
                 const latest = beginPresetChoice();
                 try {

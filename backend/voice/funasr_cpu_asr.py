@@ -14,31 +14,24 @@ import numpy as np
 
 from backend.core.logging_setup import get_logger
 from backend.core.config_manager import load_user_config
-from backend.core.paths import discover_gsv_root, nonempty_file, resolve_asr_models_dir, resolve_engine_layout
+from backend.core.paths import ASR_PACKAGES, bundled_asr_layout, discover_gsv_root, resolve_asr_models_dir
 from backend.voice.asr_process import ASRProcess
 from backend.voice.audio_decode import decode_audio_to_16k_mono
 from backend.voice.funasr_inference import load_cpu_model, recognize
 
 _LOGGER = get_logger("voice.funasr_cpu_asr")
-_ASR_PACKAGES = ("funasr", "av", "torch", "torchaudio")
 
 
 def is_asr_dependencies_installed() -> bool:
     try:
-        return all(importlib.util.find_spec(name) is not None for name in _ASR_PACKAGES)
+        return all(importlib.util.find_spec(name) is not None for name in ASR_PACKAGES)
     except (ImportError, ValueError):
         return False
 
 
 def _bundled_layout():
     configured = load_user_config().get("voice_settings", {}).get("gsv_root")
-    root = discover_gsv_root(configured_root=configured)
-    if root:
-        layout = resolve_engine_layout(gsv_root=root)
-        packages = layout.python_exe.parent / "Lib/site-packages"
-        if nonempty_file(layout.python_exe) and all((packages / name).is_dir() for name in _ASR_PACKAGES):
-            return layout
-    return None
+    return bundled_asr_layout(discover_gsv_root(configured_root=configured))
 
 
 def _local_models() -> Optional[Path]:

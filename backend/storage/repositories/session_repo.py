@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from backend.storage.db import TavernDB, utc_now_iso
-from backend.storage.history import history_range
+from backend.storage.history import VISIBLE_SWIPE_ID, history_range
 from backend.storage.repositories.memory_v2_repo import resolve_primary_in
-from backend.storage.repositories.primary_timeline import require_branch_change_allowed
+from backend.storage.repositories.primary_timeline import (
+    PrimaryTimelineConflict, require_branch_change_allowed, require_latest_round,
+)
 from backend.storage.repositories.recall_turns import detach_primary_recall
 
 
@@ -50,6 +52,10 @@ def require_writable_branch(conn: sqlite3.Connection, session_id: str, branch_id
         raise CheckpointReadOnly("检查点为只读，请从检查点创建分支后继续")
 
 
+def _character_matches(session, active_character: str | None) -> bool:
+    return not active_character or not session["character_id"] or session["character_id"] == active_character
+
+
 def require_active_writable_branch(conn: sqlite3.Connection, session_id: str,
                                    expected_branch_id: Optional[str] = None, *,
                                    expected_character_id: str | None = None) -> str:
@@ -57,7 +63,7 @@ def require_active_writable_branch(conn: sqlite3.Connection, session_id: str,
                            (session_id,)).fetchone()
     if session is None:
         raise BranchNotFound("会话不存在")
-    if expected_character_id and session["character_id"] and session["character_id"] != expected_character_id:
+    if not _character_matches(session, expected_character_id):
         raise ActiveBranchChanged("当前对话所属角色已切换，请刷新后重试")
     branch_id = str(session["active_branch_id"])
     if expected_branch_id is not None and expected_branch_id != branch_id:
@@ -77,10 +83,32 @@ def recover_active_branches(conn: sqlite3.Connection, session_id: Optional[str] 
     """, (session_id, session_id))
 
 
+def _message_capabilities(conn, session, branch, messages, active_character):
+    """Use the write guard on the tail only. Once locked, every older row is locked too."""
+    primary = session["is_primary_companion"] and not session["is_test_session"]
+    can_generate = branch["id"] == session["active_branch_id"] and _character_matches(session, active_character)
+    reason = "检查点为只读，请从检查点创建分支后继续" if branch["is_checkpoint"] else ""
+    for msg in reversed(messages):
+        if primary and not reason:
+            try:
+                require_latest_round(conn, msg)
+            except PrimaryTimelineConflict as exc:
+                reason = str(exc)
+        msg["capabilities"] = {
+            "can_edit": not reason and bool(msg["swipes"]),
+            "can_regen": not reason and msg["role"] == "assistant" and can_generate,
+            "can_switch_swipe": not reason and len(msg["swipes"]) > 1,
+            "can_delete": not reason,
+            "reason": reason,
+        }
+
+
 class SessionRepository:
     def __init__(self, db: TavernDB, *, on_branch_switch: Optional[Callable[[str], Any]] = None,
-                 on_delete: Optional[Callable[[str], Any]] = None) -> None:
+                 on_delete: Optional[Callable[[str], Any]] = None,
+                 active_character: Callable[[], str] | None = None) -> None:
         self.db = db
+        self._active_character = active_character
         # Invalidate the old turn before another writer can reserve a turn on the new branch.
         self._on_branch_switch = on_branch_switch
         self._on_delete = on_delete
@@ -90,10 +118,10 @@ class SessionRepository:
     def list_sessions(self, character_id: Optional[str] = None, *, trash: bool = False) -> List[Dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.*,
                        COALESCE((SELECT substr(w.display_text,1,30) FROM messages m
-                                 JOIN swipes w ON w.message_id=m.id AND w.swipe_index=m.active_swipe_index
+                                 JOIN swipes w ON w.id={VISIBLE_SWIPE_ID}
                                  WHERE m.session_id=s.id AND m.branch_id=s.active_branch_id
                                    AND m.is_hidden=0 AND m.role IN ('user','assistant') AND w.display_text!=''
                                  ORDER BY m.seq DESC LIMIT 1), '') AS last_message_preview,
@@ -135,7 +163,7 @@ class SessionRepository:
 
     def get_session_detail(self, session_id: str, branch_id: Optional[str] = None,
                            *, history_cursor: str | None = None) -> Optional[Dict[str, Any]]:
-        """整段读取使用五次查询。增量请求再核对一次历史版本。"""
+        """整段读取使用固定次数查询。增量请求再核对一次历史版本。"""
         with self.db.connect() as conn:
             conn.execute("BEGIN")
             sess = conn.execute("SELECT * FROM sessions WHERE id = ? AND library_state!='trash'", (session_id,)).fetchone()
@@ -156,7 +184,8 @@ class SessionRepository:
                 ).fetchall()
             ]
             target_br = str(sess["active_branch_id"]) if branch_id is None else branch_id
-            if not any(b["id"] == target_br for b in branches):
+            branch = next((b for b in branches if b["id"] == target_br), None)
+            if branch is None:
                 return None
             # Bind a fixed number of parameters. Long histories can exceed SQLite's
             # variable limit when every message or swipe has its own placeholder.
@@ -199,6 +228,8 @@ class SessionRepository:
                 swipes_by_message[swipe["message_id"]].append(swipe)
                 segments_by_swipe[swipe["id"]] = swipe["segments"] = []
 
+            _message_capabilities(conn, sess, branch, messages,
+                                  self._active_character() if self._active_character else None)
             for segment in _rows(conn.execute(
                 """
                 SELECT a.* FROM messages m JOIN swipes w ON w.message_id = m.id
@@ -244,26 +275,24 @@ class SessionRepository:
                 "SELECT COUNT(*) FROM messages WHERE session_id=? AND branch_id=?", timeline,
             ).fetchone()[0]
             recent = []
-            # Use the same array index and first-version fallback as the full detail view.
-            versions = {}
+            # Match the stored key, falling back to the first visible version as in the UI.
             for row in conn.execute(
                 """
                 WITH tail AS (
                     SELECT id, seq, rowid AS position, role, active_swipe_index FROM messages
                     WHERE session_id=? AND branch_id=? ORDER BY seq DESC, rowid DESC LIMIT 6
                 )
-                SELECT t.id, t.seq, t.role, t.active_swipe_index, w.display_text
+                SELECT t.id, t.seq, t.role, t.active_swipe_index, w.swipe_index, w.display_text
                 FROM tail t LEFT JOIN swipes w ON w.message_id=t.id AND w.reply_status!='regenerating'
                 ORDER BY t.seq, t.position, w.swipe_index
                 """, timeline,
             ):
                 mid = row["id"]
-                if mid not in versions:
+                first = not recent or recent[-1]["id"] != mid
+                if first:
                     recent.append({"id": mid, "seq": row["seq"], "role": row["role"], "display_text": ""})
-                    versions[mid] = 0
-                if versions[mid] in (0, row["active_swipe_index"]):
+                if first or row["swipe_index"] == row["active_swipe_index"]:
                     recent[-1]["display_text"] = str(row["display_text"] or "")[:160]
-                versions[mid] += 1
         return {"branch_id": branch_id, "message_count": count, "recent": recent}
 
     def update_session(self, session_id: str, updates: Dict[str, Any]) -> bool:

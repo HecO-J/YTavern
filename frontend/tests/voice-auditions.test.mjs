@@ -102,11 +102,21 @@ test("switching previews cancels the slow one and only the newest audio is playe
 
 test("a playing preview reports its activity until the listener stops it", async t=>{
   const page = await voice(t, url => url.pathname === "/api/emotions/audition" ? {json:sample("warm")} : undefined);
+  const audio = Promise.withResolvers();
+  await page.route("**/api/audio/warm.wav", async route => {
+    await audio.promise;
+    await route.fallback();
+  });
   const presence = active => page.waitForRequest(request =>
     request.url().endsWith("/api/voice/playback-presence") && request.postDataJSON().active === active);
   const start = presence(true);
   await page.getByRole("button",{name:"试听",exact:true}).first().click();
   const started = (await start).postDataJSON();
+  try {
+    await page.waitForFunction(()=>window.audioReads.length===1);
+    await page.getByRole("button",{name:"停止试听",exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.played),0);
+  } finally { audio.resolve(); }
   await page.waitForFunction(()=>window.played === 1);
   const stop = presence(false);
   await page.getByRole("button",{name:"停止试听",exact:true}).click();

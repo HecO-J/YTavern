@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import threading
 from contextlib import contextmanager
@@ -154,6 +155,26 @@ def validate_public_settings(value: Any) -> None:
             validate_public_settings(item)
 
 
+def validate_connection_options(provider: dict) -> None:
+    timeout = provider.get("timeout_s", 90.0)
+    try:
+        valid = type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError("模型超时时间必须是大于零的有限数值。")
+    for field in ("extra_body", "extra_headers"):
+        if not isinstance(provider.get(field, {}), dict):
+            raise ValueError(f"{field} 必须为 JSON 对象。")
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in provider.get("extra_headers", {}).items()):
+        raise ValueError("模型附加请求头的名称和值必须为字符串。")
+
+
+def validate_api_key(key: str) -> None:
+    if key.strip().startswith("••••"):
+        raise ValueError("不能将密钥提示保存为密钥，请填写完整密钥或留空以保留原密钥。")
+
+
 def validate_providers(providers: list[dict]) -> None:
     if not providers:
         raise ValueError("至少保留一个模型渠道。")
@@ -164,6 +185,7 @@ def validate_providers(providers: list[dict]) -> None:
                 or "::" in pid or "/" in pid or pid == "deepseek-official"):
             raise ValueError("模型服务标识无效或重复，请检查后保存。")
         seen.add(pid)
+        validate_connection_options(provider)
         url = provider.get("base_url", "")
         # An empty endpoint is valid for a newly added custom service with no key.
         if not isinstance(url, str) or (url and not url_origin(url)[0]):
@@ -182,6 +204,7 @@ def _provider_slots(pid: str):
 
 
 def _store_key(sec: dict, pid: str, key: str, base_url: str | None = None) -> None:
+    validate_api_key(key)
     for group, name in _provider_slots(pid):
         if not key:
             sec[group].pop(name, None)

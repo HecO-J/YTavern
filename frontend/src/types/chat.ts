@@ -45,6 +45,14 @@ export interface SwipeItem {
   segments: SpeechSegment[];
 }
 
+export interface MessageEdit {
+  raw_content: string;
+  thought_text: string;
+  expected_swipe_id: string;
+  expected_text: string;
+  expected_thought: string;
+}
+
 export interface MessageItem {
   source?: "chat" | "proactive" | "screen_watch" | "sing_outro";
   id: string;

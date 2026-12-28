@@ -246,6 +246,18 @@ def resolve_default_v2pp_weights(layout: Optional[EngineLayout] = None) -> tuple
     return gpt, sovits
 
 
+ASR_PACKAGES = ("funasr", "av", "torch", "torchaudio")
+
+
+def bundled_asr_layout(gsv_root: Optional[Path]) -> Optional[EngineLayout]:
+    if gsv_root:
+        layout = resolve_engine_layout(gsv_root=gsv_root)
+        packages = layout.python_exe.parent / "Lib/site-packages"
+        if nonempty_file(layout.python_exe) and all((packages / name).is_dir() for name in ASR_PACKAGES):
+            return layout
+    return None
+
+
 def asr_model_candidates(gsv_root: Optional[Path], *, app_root: Optional[Path] = None) -> list[Path]:
     candidates = [ASR_MODELS_DIR if app_root is None else app_root / "data/models/asr"]
     if gsv_root is not None:

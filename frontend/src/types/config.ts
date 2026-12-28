@@ -201,6 +201,7 @@ export interface QuickReplyItem {
   category: string;
   enabled: boolean;
   send_mode: "send" | "fill";
+  extensions?: Record<string, unknown>;
 }
 
 export type TtsEngine = "none" | "cosyvoice3" | "gsv";

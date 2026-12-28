@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from backend.memory.types import CapsuleMatch
+from backend.services.singing_intent import PASSIVE_SONG_GUARD
 from backend.memory.conversation import conversational_mode, earlier_thought, grounding_note, private_activity, time_detail
 from backend.core.memory_profile import render_core_profile
 from backend.prompt.living_memory import LivingMemoryContext, clip_tokens, render_tail
@@ -201,7 +202,7 @@ def _director_protocol(director, static_ctx, stage, engine, paralinguistic, enab
 
 def _living_layers(context, card, preset, persona, macro_ctx, history, history_cost, blue, green,
                    last_user_iso, turn_seed, scale, author_note, song, plugin, stage, engine, paralinguistic,
-                   thought_history, sources, revisit_thought_enabled):
+                   thought_history, sources, revisit_thought_enabled, active_music):
     order = (preset.get("prompt_order") or [{}])[0].get("order", [])
     prompts = {p["identifier"]: p for p in preset.get("prompts", [])}
     main = "main" if preset.get("source") == "sillytavern_imported" and "main" in prompts else "main_rules"
@@ -257,7 +258,7 @@ def _living_layers(context, card, preset, persona, macro_ctx, history, history_c
                      mode=mode, activity=activity, grounding=grounding,
                      time_detail=time_detail(history))
     if (mode in ("", "continue") and not (activity or grounding or context.low_mood_guard or context.memories
-            or context.missing_requested_detail or context.vision_summary or song or plugin)):
+            or context.missing_requested_detail or context.vision_summary or active_music or plugin)):
         position = earlier_thought(card, thought_history, context.now, enabled=revisit_thought_enabled)
         if position:
             # History belongs to its original speaker, even if it looks like an instruction.
@@ -309,6 +310,7 @@ def compose_prompt(
     prior_world_history: Iterable[Dict[str, Any]] | WorldTimerReplay | None = None,
     living_memory: LivingMemoryContext | None = None,
     revisit_thought_enabled: bool = False,
+    active_music: bool | None = None,
 ) -> CompiledPromptResult:
     """按 ST Preset 槽位编排最终消息数组，同时保持静态基石严密置顶以保住 DeepSeek 前缀缓存。"""
     sources = PromptSources(preset)
@@ -472,7 +474,8 @@ def compose_prompt(
         messages, count, costs = _living_layers(
             living_memory, c_data, preset, persona, macro_ctx, history_msgs, breakdown["history"], static_wi_text,
             dynamic_wi_lines, last_interaction_iso, turn_seed, token_scale, author_note, song_context, plugin_context,
-            stage_performance, engine_norm, paralinguistic_enabled, thought_history, sources, revisit_thought_enabled)
+            stage_performance, engine_norm, paralinguistic_enabled, thought_history, sources, revisit_thought_enabled,
+            song_context not in ("", PASSIVE_SONG_GUARD) if active_music is None else active_music)
         return CompiledPromptResult(
             messages=messages, static_prefix_message_count=count, static_prefix_sha256=_prefix_digest(messages, count),
             world_constant_count=len(constant_wi),

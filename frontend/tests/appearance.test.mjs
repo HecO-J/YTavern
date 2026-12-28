@@ -194,8 +194,10 @@ test("portrait themes apply costume, background and palette together; manual cho
   await selectSettingsTab(page, "interface");
   await page.getByRole("button", {name:"跟随系统", exact:true}).click();
   await selectSettingsTab(page, "avatar");
-  await sets.focus();
-  await page.keyboard.press("Space");
+  if (!await sets.evaluate(el => el.closest("details").open)) {
+    await sets.focus();
+    await page.keyboard.press("Space");
+  }
   await page.getByRole("button", {name:"恢复默认套装", exact:true}).press("Enter");
   await t.waitFor(async () => assert.equal(await art.getAttribute("src"), asset("original")));
   assert.equal(cfg.theme_settings.appearance, "system");

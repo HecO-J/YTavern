@@ -15,28 +15,84 @@ namespace YousaStage.Rendering
     {
         private readonly Camera _targetCamera;
         private readonly StageWsServer _wsServer;
-        private int _width;
-        private int _height;
-        private int _msaaSamples;
+        private sealed class RenderTargets : IDisposable
+        {
+            public int Width, Height, Samples;
+            public byte[] StagingRgba, QoiBuffer;
+            public RenderTexture Msaa;
+            public RenderTexture ResolvedHdr;
+            public RenderTexture HalfA;
+            public RenderTexture HalfB;
+            public RenderTexture QuarterA;
+            public RenderTexture QuarterB;
+            public RenderTexture EighthA;
+            public RenderTexture EighthB;
+            public readonly RenderTexture[] Straight = new RenderTexture[2];
+
+            public void Allocate(int width, int height, int samples)
+            {
+                Width = width;
+                Height = height;
+                Samples = samples;
+                Msaa = CreateHdrRt(Width, Height, "YousaStage_MSAA_HDR", Samples, 24);
+                ResolvedHdr = CreateHdrRt(Width, Height, "YousaStage_Resolved_HDR");
+                int halfW = Mathf.Max(1, Width / 2);
+                int halfH = Mathf.Max(1, Height / 2);
+                int quarterW = Mathf.Max(1, Width / 4);
+                int quarterH = Mathf.Max(1, Height / 4);
+                int eighthW = Mathf.Max(1, Width / 8);
+                int eighthH = Mathf.Max(1, Height / 8);
+                HalfA = CreateHdrRt(halfW, halfH, "YousaStage_BloomHalf_A");
+                HalfB = CreateHdrRt(halfW, halfH, "YousaStage_BloomHalf_B");
+                QuarterA = CreateHdrRt(quarterW, quarterH, "YousaStage_BloomQuarter_A");
+                QuarterB = CreateHdrRt(quarterW, quarterH, "YousaStage_BloomQuarter_B");
+                EighthA = CreateHdrRt(eighthW, eighthH, "YousaStage_BloomEighth_A");
+                EighthB = CreateHdrRt(eighthW, eighthH, "YousaStage_BloomEighth_B");
+
+                for (int i = 0; i < Straight.Length; i++)
+                {
+                    Straight[i] = new RenderTexture(Width, Height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+                    {
+                        antiAliasing = 1,
+                        name = $"YousaStage_Straight_{i}",
+                    };
+                    CreateTexture(Straight[i]);
+                }
+
+                StagingRgba = new byte[Width * Height * 4];
+                QoiBuffer = new byte[14 + (Width * Height * 5) + 8];
+            }
+
+            public void Dispose()
+            {
+                ReleaseRt(ref Msaa);
+                ReleaseRt(ref ResolvedHdr);
+                ReleaseRt(ref HalfA);
+                ReleaseRt(ref HalfB);
+                ReleaseRt(ref QuarterA);
+                ReleaseRt(ref QuarterB);
+                ReleaseRt(ref EighthA);
+                ReleaseRt(ref EighthB);
+
+                for (int i = 0; i < Straight.Length; i++)
+                {
+                    ReleaseRt(ref Straight[i]);
+                }
+                StagingRgba = null;
+                QoiBuffer = null;
+            }
+        }
+
+        private RenderTargets _targets = new RenderTargets();
+        private long _outputSession;
         private volatile int _generation;
         private Task _encodeTask;
         private readonly QoiEncoder _encoder = new QoiEncoder();
 
-        private RenderTexture _msaaRt;
-        private RenderTexture _resolvedHdrRt;
-        private RenderTexture _bloomHalfA;
-        private RenderTexture _bloomHalfB;
-        private RenderTexture _bloomQuarterA;
-        private RenderTexture _bloomQuarterB;
-        private RenderTexture _bloomEighthA;
-        private RenderTexture _bloomEighthB;
-        private readonly RenderTexture[] _straightRts = new RenderTexture[2];
         private readonly bool[] _slotInFlight = new bool[2];
         private readonly Action<AsyncGPUReadbackRequest>[] _readbackCallbacks = new Action<AsyncGPUReadbackRequest>[2];
         private Material _blitMat;
         private bool _hasPostFxShader;
-        private byte[] _stagingRgba;
-        private byte[] _qoiOutBuffer;
 
         private float _targetInterval;
         private float _lastCaptureTime = -999f;
@@ -57,12 +113,12 @@ namespace YousaStage.Rendering
         private int _encodeInFlight;
 
         private volatile bool _paused = true;
-        private volatile bool _holdOutput;
+        private volatile bool _holdOutput = true;
         private volatile bool _disposed;
 
         private int _framesSentWindow;
         private long _lastFpsTicks;
-        private float _measuredFps;
+        private volatile float _measuredFps;
 
         public float MeasuredFps => _measuredFps;
         public float Brightness => _brightness;
@@ -112,11 +168,11 @@ namespace YousaStage.Rendering
             }
 
             _lastFpsTicks = DateTime.UtcNow.Ticks;
-
+            _wsServer.PictureSent += UpdateFpsCounter;
             Camera.onPostRender += OnCameraPostRender;
         }
 
-        public int MsaaSamples => _msaaRt != null ? _msaaRt.antiAliasing : 0;
+        public int MsaaSamples => _targets.Msaa != null ? _targets.Msaa.antiAliasing : 0;
 
         public void Resize(int width, int height, int fps, int msaaSamples)
         {
@@ -124,60 +180,38 @@ namespace YousaStage.Rendering
             height = Mathf.Clamp(height, 64, 4096) & ~1;
             int samples = msaaSamples >= 8 && height <= 720 ? 8 :
                           msaaSamples >= 4 ? 4 : msaaSamples >= 2 ? 2 : 1;
-            SetTargetFps(fps);
-            if (width == _width && height == _height && samples == _msaaSamples) return;
+            if (width == _targets.Width && height == _targets.Height && samples == _targets.Samples &&
+                _targets.Msaa != null && _targets.Msaa.IsCreated())
+            {
+                SetTargetFps(fps);
+                return;
+            }
 
-            InvalidateCaptures();
-            ReleaseTargets();
-            _width = width;
-            _height = height;
-            _msaaSamples = samples;
+            var candidate = new RenderTargets();
+            RenderTargets previous = _targets;
             try
             {
-                CreateTargets();
+                candidate.Allocate(width, height, samples);
+                InvalidateCaptures();
+                _targetCamera.targetTexture = candidate.Msaa;
+                _targetCamera.aspect = (float)width / height;
             }
             catch
             {
-                ReleaseTargets();
-                _width = _height = 0; // Allow a retry of the same viewport.
-                _targetCamera.enabled = false;
+                if (_targetCamera.targetTexture == candidate.Msaa)
+                    _targetCamera.targetTexture = previous.Msaa;
+                candidate.Dispose();
                 throw;
             }
-            _targetCamera.targetTexture = _msaaRt;
-            _targetCamera.aspect = (float)_width / _height;
-            _lastCaptureTime = -999f;
+
+            _targets = candidate;
+            SetTargetFps(fps);
+            previous.Dispose();
         }
 
-        private void CreateTargets()
-        {
-            _msaaRt = CreateHdrRt(_width, _height, "YousaStage_MSAA_HDR", _msaaSamples, 24);
-            _resolvedHdrRt = CreateHdrRt(_width, _height, "YousaStage_Resolved_HDR");
-            int halfW = Mathf.Max(1, _width / 2);
-            int halfH = Mathf.Max(1, _height / 2);
-            int quarterW = Mathf.Max(1, _width / 4);
-            int quarterH = Mathf.Max(1, _height / 4);
-            int eighthW = Mathf.Max(1, _width / 8);
-            int eighthH = Mathf.Max(1, _height / 8);
-            _bloomHalfA = CreateHdrRt(halfW, halfH, "YousaStage_BloomHalf_A");
-            _bloomHalfB = CreateHdrRt(halfW, halfH, "YousaStage_BloomHalf_B");
-            _bloomQuarterA = CreateHdrRt(quarterW, quarterH, "YousaStage_BloomQuarter_A");
-            _bloomQuarterB = CreateHdrRt(quarterW, quarterH, "YousaStage_BloomQuarter_B");
-            _bloomEighthA = CreateHdrRt(eighthW, eighthH, "YousaStage_BloomEighth_A");
-            _bloomEighthB = CreateHdrRt(eighthW, eighthH, "YousaStage_BloomEighth_B");
-
-            for (int i = 0; i < _straightRts.Length; i++)
-            {
-                _straightRts[i] = new RenderTexture(_width, _height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
-                {
-                    antiAliasing = 1,
-                    name = $"YousaStage_Straight_{i}",
-                };
-                CreateTexture(_straightRts[i]);
-            }
-
-            _stagingRgba = new byte[_width * _height * 4];
-            _qoiOutBuffer = new byte[14 + (_width * _height * 5) + 8];
-        }
+        public int Width => _targets.Width;
+        public int Height => _targets.Height;
+        public int RequestedMsaa => _targets.Samples;
 
         // Called on the player thread. Fence both consumers before reusing slots or buffers.
         private void InvalidateCaptures()
@@ -186,6 +220,7 @@ namespace YousaStage.Rendering
             if (_readbacksInFlight > 0) AsyncGPUReadback.WaitAllRequests();
             _encodeTask?.GetAwaiter().GetResult();
             _encodeTask = null;
+            _wsServer.DiscardPendingFrame();
             _readbacksInFlight = 0;
             for (int i = 0; i < _slotInFlight.Length; i++)
             {
@@ -209,17 +244,21 @@ namespace YousaStage.Rendering
                 wrapMode = TextureWrapMode.Clamp,
                 name = rtName,
             };
-            while (!rt.Create())
+            try
             {
-                if (rt.antiAliasing <= 1)
+                while (!rt.Create())
                 {
-                    ReleaseRt(ref rt);
-                    throw new InvalidOperationException("Could not create " + rtName);
+                    if (rt.antiAliasing <= 1) throw new InvalidOperationException("Could not create " + rtName);
+                    rt.Release();
+                    rt.antiAliasing /= 2;
                 }
-                rt.Release();
-                rt.antiAliasing /= 2;
+                return rt;
             }
-            return rt;
+            catch
+            {
+                ReleaseRt(ref rt);
+                throw;
+            }
         }
 
         public void SetPaused(bool paused)
@@ -237,9 +276,10 @@ namespace YousaStage.Rendering
             }
         }
 
-        public void SetHoldOutput(bool hold)
+        public void SetHoldOutput(bool hold, long session = 0)
         {
             bool wasHeld = _holdOutput;
+            if (!hold) _outputSession = session;
             _holdOutput = hold;
             if (hold && !wasHeld) InvalidateCaptures();
             if (!hold && wasHeld)
@@ -333,11 +373,11 @@ namespace YousaStage.Rendering
         }
 
         /// <summary>
-        /// Driven by Camera.onPostRender right after MainCamera renders into _msaaRt.
+        /// Driven by Camera.onPostRender right after MainCamera renders into _targets.Msaa.
         /// </summary>
         private void CaptureIfDue()
         {
-            if (_disposed || _paused || _holdOutput || _msaaRt == null || !_wsServer.IsAuthenticated)
+            if (_disposed || _paused || _holdOutput || _targets.Msaa == null || !_wsServer.IsAuthenticated)
             {
                 return;
             }
@@ -353,29 +393,30 @@ namespace YousaStage.Rendering
                 return;
             }
 
+            RenderTexture prevActive = RenderTexture.active;
+            bool submitted = false;
             int slot = _activeSlot;
             _activeSlot = (slot + 1) & 1;
             _lastCaptureTime = now;
             _slotInFlight[slot] = true;
             Interlocked.Increment(ref _readbacksInFlight);
 
-            RenderTexture targetRt = _straightRts[slot];
-            RenderTexture prevActive = RenderTexture.active;
             try
             {
+                RenderTexture targetRt = _targets.Straight[slot];
                 if (_blitMat != null && _hasPostFxShader)
                 {
                     SyncPostFxUniforms();
-                    Graphics.Blit(_msaaRt, _resolvedHdrRt, _blitMat, 0);
+                    Graphics.Blit(_targets.Msaa, _targets.ResolvedHdr, _blitMat, 0);
                     if (_diffusionIntensity > 0.001f)
                     {
-                        Graphics.Blit(_resolvedHdrRt, _bloomHalfA, _blitMat, 4);
-                        Graphics.Blit(_bloomHalfA, _bloomQuarterA);
-                        BlurSeparable(_bloomQuarterA, _bloomQuarterB, 1.5f);
-                        Graphics.Blit(_bloomQuarterA, _bloomEighthA);
-                        BlurSeparable(_bloomEighthA, _bloomEighthB, 1.5f);
-                        BlurSeparable(_bloomEighthA, _bloomEighthB, 2.5f);
-                        _blitMat.SetTexture("_DiffusionTex", _bloomEighthA);
+                        Graphics.Blit(_targets.ResolvedHdr, _targets.HalfA, _blitMat, 4);
+                        Graphics.Blit(_targets.HalfA, _targets.QuarterA);
+                        BlurSeparable(_targets.QuarterA, _targets.QuarterB, 1.5f);
+                        Graphics.Blit(_targets.QuarterA, _targets.EighthA);
+                        BlurSeparable(_targets.EighthA, _targets.EighthB, 1.5f);
+                        BlurSeparable(_targets.EighthA, _targets.EighthB, 2.5f);
+                        _blitMat.SetTexture("_DiffusionTex", _targets.EighthA);
                     }
                     else
                     {
@@ -384,42 +425,43 @@ namespace YousaStage.Rendering
 
                     if (_bloomIntensity > 0.001f)
                     {
-                        Graphics.Blit(_resolvedHdrRt, _bloomHalfA, _blitMat, 1);
-                        BlurSeparable(_bloomHalfA, _bloomHalfB, 1.0f);
-                        Graphics.Blit(_bloomHalfA, _bloomQuarterA);
-                        BlurSeparable(_bloomQuarterA, _bloomQuarterB, 1.0f);
-                        _blitMat.SetTexture("_BloomTex", _bloomQuarterA);
+                        Graphics.Blit(_targets.ResolvedHdr, _targets.HalfA, _blitMat, 1);
+                        BlurSeparable(_targets.HalfA, _targets.HalfB, 1.0f);
+                        Graphics.Blit(_targets.HalfA, _targets.QuarterA);
+                        BlurSeparable(_targets.QuarterA, _targets.QuarterB, 1.0f);
+                        _blitMat.SetTexture("_BloomTex", _targets.QuarterA);
                     }
                     else
                     {
                         _blitMat.SetTexture("_BloomTex", Texture2D.blackTexture);
                     }
 
-                    Graphics.Blit(_resolvedHdrRt, targetRt, _blitMat, 3);
+                    Graphics.Blit(_targets.ResolvedHdr, targetRt, _blitMat, 3);
                 }
                 else if (_blitMat != null)
                 {
-                    Graphics.Blit(_msaaRt, targetRt, _blitMat);
+                    Graphics.Blit(_targets.Msaa, targetRt, _blitMat);
                 }
                 else
                 {
-                    Graphics.Blit(_msaaRt, targetRt);
+                    Graphics.Blit(_targets.Msaa, targetRt);
                 }
-            }
-            finally
-            {
-                RenderTexture.active = prevActive;
-            }
 
-            try
-            {
                 AsyncGPUReadback.Request(targetRt, 0, TextureFormat.RGBA32, _readbackCallbacks[slot]);
+                submitted = true;
             }
             catch (Exception ex)
             {
-                _slotInFlight[slot] = false;
-                Interlocked.Decrement(ref _readbacksInFlight);
-                Debug.LogWarning($"[FrameStreamer] AsyncGPUReadback.Request error: {ex.Message}");
+                Debug.LogWarning($"[FrameStreamer] Post-FX/readback error: {ex.Message}");
+            }
+            finally
+            {
+                if (!submitted && _slotInFlight[slot])
+                {
+                    _slotInFlight[slot] = false;
+                    Interlocked.Decrement(ref _readbacksInFlight);
+                }
+                RenderTexture.active = prevActive;
             }
         }
 
@@ -442,13 +484,13 @@ namespace YousaStage.Rendering
             try
             {
                 NativeArray<byte> data = req.GetData<byte>();
-                if (data.Length != _stagingRgba.Length)
+                if (data.Length != _targets.StagingRgba.Length)
                 {
                     Interlocked.Exchange(ref _encodeInFlight, 0);
                     return;
                 }
 
-                data.CopyTo(_stagingRgba);
+                data.CopyTo(_targets.StagingRgba);
                 _encodeTask = Task.Run(() => EncodeAndSend(generation));
             }
             catch (Exception ex)
@@ -467,13 +509,10 @@ namespace YousaStage.Rendering
                     return;
                 }
 
-                int encodedLen = _encoder.EncodeRgba(_stagingRgba, _width, _height, true, ref _qoiOutBuffer);
+                int encodedLen = _encoder.EncodeRgba(_targets.StagingRgba, _targets.Width, _targets.Height, true, ref _targets.QoiBuffer);
                 if (generation == _generation && !_disposed && !_paused && !_holdOutput && encodedLen > 0 && encodedLen <= 16 * 1024 * 1024)
                 {
-                    if (_wsServer.SendBinary(_qoiOutBuffer, encodedLen))
-                    {
-                        UpdateFpsCounter();
-                    }
+                    _wsServer.SendBinary(_outputSession, ref _targets.QoiBuffer, encodedLen);
                 }
             }
             catch (Exception ex)
@@ -491,6 +530,7 @@ namespace YousaStage.Rendering
 
         private void UpdateFpsCounter()
         {
+            if (_disposed || _paused || _holdOutput) return;
             Interlocked.Increment(ref _framesSentWindow);
             long nowTicks = DateTime.UtcNow.Ticks;
             long prevTicks = Interlocked.Read(ref _lastFpsTicks);
@@ -507,6 +547,7 @@ namespace YousaStage.Rendering
             if (_disposed) return;
             _disposed = true;
             _paused = true;
+            _wsServer.PictureSent -= UpdateFpsCounter;
             Camera.onPostRender -= OnCameraPostRender;
 
             InvalidateCaptures();
@@ -520,26 +561,12 @@ namespace YousaStage.Rendering
 
         private void ReleaseTargets()
         {
-            if (_targetCamera != null && _targetCamera.targetTexture == _msaaRt)
+            if (_targetCamera != null && _targetCamera.targetTexture == _targets.Msaa)
             {
                 _targetCamera.targetTexture = null;
             }
 
-            ReleaseRt(ref _msaaRt);
-            ReleaseRt(ref _resolvedHdrRt);
-            ReleaseRt(ref _bloomHalfA);
-            ReleaseRt(ref _bloomHalfB);
-            ReleaseRt(ref _bloomQuarterA);
-            ReleaseRt(ref _bloomQuarterB);
-            ReleaseRt(ref _bloomEighthA);
-            ReleaseRt(ref _bloomEighthB);
-
-            for (int i = 0; i < _straightRts.Length; i++)
-            {
-                ReleaseRt(ref _straightRts[i]);
-            }
-            _stagingRgba = null;
-            _qoiOutBuffer = null;
+            _targets.Dispose();
         }
 
         private void BlurSeparable(RenderTexture srcDst, RenderTexture scratch, float stride)

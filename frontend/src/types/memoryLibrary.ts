@@ -10,6 +10,7 @@ export interface MemoryQuery {
   view?:MemoryView; kind?:MemoryKind; scope?:MemoryScope; source?:MemorySource; state?:MemoryState;
   activity?:"new"|"changed"|"disabled"|"automatic";
   q?:string; date_from?:string; date_to?:string; limit?:number; cursor?:string;
+  date_from_offset?:number; date_to_offset?:number;
 }
 export interface MemoryEntry extends MemoryKey {
   text:string; version:string; state:MemoryState; status:string; source:MemorySource; scope:MemoryScope;

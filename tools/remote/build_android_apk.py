@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -250,7 +251,17 @@ def _verify_digest_any(path: Path, digest_type: str, expected_hex: str) -> None:
         raise ValueError(f"{digest_type} 校验失败 ({path.name}): expected={expected_hex}, actual={actual}")
 
 
+def _batch_command(script: Path | str, *args: str) -> str:
+    """Pass cmd /s a quoted command with its own outer pair of quotes."""
+    parts = [str(Path(script).resolve()), *args]
+    if any(any(ch in arg for ch in '"%\r\n\0') for arg in parts):
+        raise ValueError("Android 工具路径或参数包含不支持的命令行字符")
+    command = " ".join(f'"{part}"' for part in parts)
+    return f'cmd.exe /d /v:off /s /c "{command}"'
+
+
 def _isolated_tool_env(android_runtime: Path) -> Dict[str, str]:
+    android_runtime = Path(android_runtime).resolve()
     jdk_dir = android_runtime / "jdk-17"
     gradle_dir = android_runtime / f"gradle-{_GRADLE_VERSION}"
     sdk_dir = android_runtime / "sdk"
@@ -271,8 +282,8 @@ def _isolated_tool_env(android_runtime: Path) -> Dict[str, str]:
     env["GRADLE_USER_HOME"] = str(gradle_home)
     env["TMP"] = str(tmp_dir)
     env["TEMP"] = str(tmp_dir)
-    env["GRADLE_OPTS"] = f"-Djava.io.tmpdir={tmp_dir}"
-    env["JAVA_TOOL_OPTIONS"] = f"-Djava.io.tmpdir={tmp_dir}"
+    env["GRADLE_OPTS"] = f'"-Djava.io.tmpdir={tmp_dir}"'
+    env["JAVA_TOOL_OPTIONS"] = env["GRADLE_OPTS"]
     env["PATH"] = os.pathsep.join(
         [
             str(jdk_dir / "bin"),
@@ -286,6 +297,7 @@ def _isolated_tool_env(android_runtime: Path) -> Dict[str, str]:
 
 
 def ensure_android_sdk(android_runtime: Path) -> Dict[str, Any]:
+    android_runtime = Path(android_runtime).resolve()
     sdk_dir = android_runtime / "sdk"
     cmdline_latest = sdk_dir / "cmdline-tools" / "latest"
     sdkmanager_bat = cmdline_latest / "bin" / "sdkmanager.bat"
@@ -318,7 +330,7 @@ def ensure_android_sdk(android_runtime: Path) -> Dict[str, Any]:
 
     if not (aapt2_exe.is_file() and apksigner_bat.is_file() and zipalign_exe.is_file() and android_jar.is_file() and adb_exe.is_file()):
         lic = subprocess.run(
-            ["cmd.exe", "/c", str(sdkmanager_bat), f"--sdk_root={sdk_dir}", "--licenses"],
+            _batch_command(sdkmanager_bat, f"--sdk_root={sdk_dir}", "--licenses"),
             input="y\n" * 40,
             capture_output=True,
             text=True,
@@ -331,15 +343,13 @@ def ensure_android_sdk(android_runtime: Path) -> Dict[str, Any]:
             raise RuntimeError(f"接受 Android SDK 许可失败 (exit={lic.returncode}): {lic.stderr or lic.stdout}")
 
         inst = subprocess.run(
-            [
-                "cmd.exe",
-                "/c",
-                str(sdkmanager_bat),
+            _batch_command(
+                sdkmanager_bat,
                 f"--sdk_root={sdk_dir}",
                 "platform-tools",
                 _PLATFORM_PKG,
                 _BUILD_TOOLS_PKG,
-            ],
+            ),
             input="y\n" * 10,
             capture_output=True,
             text=True,
@@ -361,18 +371,35 @@ def ensure_android_sdk(android_runtime: Path) -> Dict[str, Any]:
 
 
 def ensure_local_keystore(android_runtime: Path) -> Dict[str, Path]:
+    android_runtime = Path(android_runtime).resolve()
     ks_dir = android_runtime / "keystore"
     ks_dir.mkdir(parents=True, exist_ok=True)
     ks_path = ks_dir / "tavern-local.jks"
     cred_path = ks_dir / "tavern-local.cred"
-    keytool_exe = android_runtime / "jdk-17" / "bin" / "keytool.exe"
 
-    if ks_path.is_file() and cred_path.is_file():
+    if all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in (ks_path, cred_path)):
         return {"keystore": ks_path, "cred_file": cred_path}
 
-    if ks_path.exists():
-        ks_path.unlink()
-    cred_path.write_bytes(secrets.token_urlsafe(24).encode("ascii"))
+    if any(p.exists() or p.is_symlink() for p in (ks_path, cred_path)):
+        raise RuntimeError("Android 签名密钥或凭据缺失或无效。已保留原文件，请从备份恢复配套的 .jks 和 .cred。")
+    with tempfile.TemporaryDirectory(dir=ks_dir, prefix=".new-") as tmp:
+        staged_key, staged_cred = Path(tmp) / ks_path.name, Path(tmp) / cred_path.name
+        _generate_signing_pair(android_runtime, staged_key, staged_cred)
+        # Exclusive creation also protects a pair initialized by a concurrent build.
+        os.link(staged_cred, cred_path)
+        try:
+            os.link(staged_key, ks_path)
+        except BaseException:
+            if cred_path.samefile(staged_cred):
+                cred_path.unlink()
+            raise
+    return {"keystore": ks_path, "cred_file": cred_path}
+
+
+def _generate_signing_pair(android_runtime: Path, ks_path: Path, cred_path: Path) -> None:
+    keytool_exe = android_runtime / "jdk-17" / "bin" / "keytool.exe"
+    with cred_path.open("xb") as credential:
+        credential.write(secrets.token_urlsafe(24).encode("ascii"))
 
     cmd = [
         str(keytool_exe),
@@ -406,9 +433,8 @@ def ensure_local_keystore(android_runtime: Path) -> Dict[str, Path]:
         env=_isolated_tool_env(android_runtime),
         timeout=60,
     )
-    if res.returncode != 0 or not ks_path.is_file():
+    if res.returncode != 0 or not ks_path.is_file() or not ks_path.stat().st_size:
         raise RuntimeError(f"生成本地签名证书失败 (exit={res.returncode}): {res.stderr or res.stdout}")
-    return {"keystore": ks_path, "cred_file": cred_path}
 
 
 def stage_easytier_jnilib(android_runtime: Path, remote_runtime: Path) -> Dict[str, Any]:
@@ -496,7 +522,8 @@ def _find_built_release_apk(project_dir: Path) -> Path:
 
 
 def verify_apk(apk_path: Path, android_runtime: Path) -> Dict[str, Any]:
-    apk = Path(apk_path)
+    apk = Path(apk_path).resolve()
+    android_runtime = Path(android_runtime).resolve()
     if not apk.is_file():
         raise FileNotFoundError(f"APK 文件不存在: {apk}")
 
@@ -506,7 +533,7 @@ def verify_apk(apk_path: Path, android_runtime: Path) -> Dict[str, Any]:
     env = _isolated_tool_env(android_runtime)
 
     sig = subprocess.run(
-        ["cmd.exe", "/c", str(apksigner_bat), "verify", "--verbose", str(apk)],
+        _batch_command(apksigner_bat, "verify", "--verbose", str(apk)),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -622,7 +649,10 @@ def build_and_verify_apk(
     output_apk: Path = DEFAULT_OUTPUT_APK,
     skip_tests: bool = False,
 ) -> Dict[str, Any]:
-    android_rt = Path(android_runtime)
+    android_rt = Path(android_runtime).resolve()
+    remote_runtime = Path(remote_runtime).resolve()
+    output_apk = Path(output_apk).absolute()
+    output_apk = output_apk.parent.resolve() / output_apk.name
     android_rt.mkdir(parents=True, exist_ok=True)
 
     jdk_info = ensure_jdk17(android_rt)
@@ -638,9 +668,6 @@ def build_and_verify_apk(
     jni_libs_dir = android_rt / "jniLibs"
 
     common_args = [
-        "cmd.exe",
-        "/c",
-        str(gradle_bat),
         "--no-daemon",
         "--console=plain",
         "--project-cache-dir",
@@ -655,7 +682,7 @@ def build_and_verify_apk(
     try:
         if not skip_tests:
             test_res = subprocess.run(
-                [*common_args, "testDebugUnitTest"],
+                _batch_command(gradle_bat, *common_args, "testDebugUnitTest"),
                 cwd=str(ANDROID_PROJECT_DIR),
                 env=env,
                 capture_output=True,
@@ -676,7 +703,7 @@ def build_and_verify_apk(
                 raise RuntimeError(f"Android 单元测试结果异常: {test_summary}")
 
         build_res = subprocess.run(
-            [*common_args, "assembleRelease"],
+            _batch_command(gradle_bat, *common_args, "assembleRelease"),
             cwd=str(ANDROID_PROJECT_DIR),
             env=env,
             capture_output=True,
@@ -709,9 +736,7 @@ def build_and_verify_apk(
                 raise RuntimeError(f"zipalign 失败: {align_res.stderr or align_res.stdout}")
 
             sign_res = subprocess.run(
-                [
-                    "cmd.exe",
-                    "/c",
+                _batch_command(
                     sdk_info["apksigner"],
                     "sign",
                     "--ks",
@@ -726,10 +751,12 @@ def build_and_verify_apk(
                     "true",
                     "--v3-signing-enabled",
                     "true",
+                    "--v4-signing-enabled",
+                    "false",
                     "--out",
                     str(staged_signed),
                     str(aligned_apk),
-                ],
+                ),
                 env=env,
                 capture_output=True,
                 text=True,
@@ -739,7 +766,9 @@ def build_and_verify_apk(
             )
             if sign_res.returncode != 0:
                 raise RuntimeError(f"apksigner sign 失败: {sign_res.stderr or sign_res.stdout}")
+            verify_summary = verify_apk(staged_signed, android_rt)
             staged_signed.replace(output_apk)
+            verify_summary["apk_path"] = str(output_apk)
         finally:
             if aligned_apk.exists():
                 aligned_apk.unlink(missing_ok=True)
@@ -748,7 +777,6 @@ def build_and_verify_apk(
     finally:
         cleaned = clean_android_source_tree(ANDROID_PROJECT_DIR)
 
-    verify_summary = verify_apk(output_apk, android_rt)
     return {
         "jdk": jdk_info,
         "gradle": gradle_info,

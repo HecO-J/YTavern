@@ -465,6 +465,7 @@ test("remote mobile session enforces lock overlay, local-only 2D saver toggle, c
         sent = [];
         constructor(url) {
           this.url = String(url);
+          if (url.pathname === "/api/stage/stream") window.stageStream = this;
           setTimeout(() => this.onopen?.(), 0);
         }
         send(d) { this.sent.push(d); }
@@ -606,6 +607,14 @@ test("remote mobile session enforces lock overlay, local-only 2D saver toggle, c
   await stageToggle.waitFor();
   await stageToggle.click();
   await page.waitForFunction(() => document.querySelector(".app-shell")?.getAttribute("data-stage-mode") === "3d");
+  // The preference alone cannot confirm a picture. Deliver a real WebP frame.
+  await page.waitForFunction(() => window.stageStream?.sent.includes("frame"));
+  assert.equal(await page.locator(".top-stage-saver-toggle").getAttribute("aria-pressed"), "false");
+  await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/webp"));
+    window.stageStream.onmessage({data:await blob.arrayBuffer()});
+  });
   await page.getByRole("button", { name: "3D 舞台", exact: true }).click();
   await page.waitForFunction(() => document.querySelector(".app-shell")?.getAttribute("data-stage-mode") === "2d");
   assert.deepEqual(configPatches, [], "Mobile 2D/3D toggle must NEVER PATCH /api/config");

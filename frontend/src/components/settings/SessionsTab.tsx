@@ -1,3 +1,4 @@
+import { useViewState } from "./SettingsShared";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { BranchItem, SessionInfo } from "../../types";
 import { api } from "../../services/api";
@@ -8,6 +9,7 @@ import { ConfirmDeleteButton } from "./SettingsShared";
 import { SessionBranchTree } from "./SessionBranchTree";
 import { DeferredRows } from "../DeferredRows";
 import { activeCharacterSignal, captureCharacterContext, openingSessionSignal } from "../../state/appStore";
+import { forgetConversationDraft } from "../../state/conversationDraft";
 import { ConfirmAction } from "./MemoryMaintenance";
 import { TermTip } from "../TermTip";
 import { UiIcon } from "../UiIcon";
@@ -28,9 +30,9 @@ interface SessionsTabProps {
 
 export function SessionsTab(props: SessionsTabProps) {
   const { session, sessions, branches, onSelectSession, onSessionReload, onSessionsChanged, flashStatus } = props;
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useViewState("sessions.search", "");
   const {character, canManage} = props;
-  const [filterMode, setFilterMode] = useState<"all" | "normal" | "test" | "archived" | "trash">("all");
+  const [filterMode, setFilterMode] = useViewState<"all" | "normal" | "test" | "archived" | "trash">("sessions.filter", "all");
   const [marked, setMarked] = useState<string[]>([]);
   const [trash, setTrash] = useState<SessionInfo[] | null>(null);
   const [trashError, setTrashError] = useState(false);
@@ -38,7 +40,7 @@ export function SessionsTab(props: SessionsTabProps) {
   const [saving, setSaving] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [expandedMap, setExpandedMap] = useViewState<Record<string, boolean>>("sessions.expanded", {});
   const [timelines, setTimelines] = useState<Record<string, Timeline>>({});
   const reads = useRef(new Map<string, AbortController>());
   const selection = useRef(0);
@@ -128,6 +130,24 @@ export function SessionsTab(props: SessionsTabProps) {
     }
   };
 
+  useEffect(() => {
+    for (const item of sessions) {
+      if (item.id !== session?.id && (expandedMap[item.id] ?? false) && !timelines[item.id] && !reads.current.has(item.id)) {
+        void readTimeline(item);
+      }
+    }
+  }, [expandedMap, sessions, session?.id]);
+  useEffect(() => {
+    if (!session) return;
+    reads.current.get(session.id)?.abort();
+    setTimelines(prev => {
+      if (!prev[session.id]) return prev;
+      const next = {...prev};
+      delete next[session.id];
+      return next;
+    });
+  }, [session?.id, session?.active_branch_id]);
+
   return (
     <section class="settings-group session-library">
       <div class="session-toolbar">
@@ -209,7 +229,10 @@ export function SessionsTab(props: SessionsTabProps) {
               <button type="button" disabled={saving} onClick={() =>
                 manage(() => api.changeLibraryItem("restore", character, s.id), "已恢复到临时对话")}>恢复</button>
               <ConfirmDeleteButton label="永久删除" disabled={saving} onConfirm={() =>
-                manage(() => api.changeLibraryItem("purge", character, s.id), "已永久删除")} />
+                manage(async () => {
+                  await api.changeLibraryItem("purge", character, s.id);
+                  forgetConversationDraft(character, s.id);
+                }, "已永久删除")} />
             </div>
           </div>;
           const isCurrent = session?.id === s.id;
@@ -322,6 +345,7 @@ export function SessionsTab(props: SessionsTabProps) {
                       onConfirm={async () => {
                         try {
                           await api.deleteSession(s.id);
+                          forgetConversationDraft(s.character_id || character, s.id);
                           onSessionsChanged();
                           flashStatus(`已删除对话「${s.title}」`);
                         } catch (err) {
@@ -349,9 +373,13 @@ export function SessionsTab(props: SessionsTabProps) {
                   beginSelection={beginSelection}
                   isCurrentSession={isCurrent}
                   branches={cardBranches}
-                  onBranchesChange={(next) => {
-                    if (!isCurrent) setTimelines(prev => ({...prev, [s.id]: {state:"ready", branches:next,
-                      active:next.some(b => b.id === active) ? active : next[0]?.id}}));
+                  onBranchesChange={(next, serverActive) => {
+                    reads.current.get(s.id)?.abort();
+                    setTimelines(prev => {
+                      const cached = prev[s.id];
+                      const branch = serverActive ?? (cached?.state === "ready" && !isCurrent ? cached.active : active);
+                      return {...prev, [s.id]: {state:"ready", branches:next, active:branch}};
+                    });
                     onSessionsChanged();
                   }}
                   onSelectSession={openSession}

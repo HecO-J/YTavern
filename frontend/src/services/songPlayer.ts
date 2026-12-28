@@ -1,8 +1,28 @@
-import type {LrcLine, SongCuePayload, SongOutcome} from "./apiSongs";
+import type {LrcLine, SongCuePayload, SongOutcome, VocalMouth} from "./apiSongs";
+import type {SongAudioFrame} from "../types/avatar";
 import { acquireAudioOutput, releaseAudioOutput } from "./audioOutput.ts";
 import { DuetMix } from "./songDuetMix.ts";
 
 export const SONG_CLOCK_TICK_MS = 50;
+
+export function vocalLevelAt(mouth: VocalMouth | undefined, time: number): number | undefined {
+  return vocalFrameAt(mouth, time)?.vocalLevel;
+}
+
+export function vocalFrameAt(mouth: VocalMouth | undefined, time: number, offsetMs = mouth?.offset_ms ?? 0): SongAudioFrame | undefined {
+  if (!mouth?.levels?.length) return undefined;
+  // Positive offset means the stem starts later. Never accumulate elapsed
+  // ticks: both seeking and transport stalls must follow the audible mix.
+  const frame = (time + offsetMs / 1000) * mouth.fps;
+  if (frame < 0 || frame >= mouth.levels.length) return {rms:0, peak:0, vocalLevel:0};
+  const i = Math.floor(frame);
+  const mix = (a:number, b = 0) => a + (b - a) * (frame - i);
+  const vocalLevel = mix(mouth.levels[i], mouth.levels[i+1]) / 255;
+  const shapes = mouth.shapes;
+  if (!shapes || !vocalLevel) return {rms:0, peak:0, vocalLevel};
+  const channel = (n:number) => mix(shapes[3*i+n], shapes[3*i+n+3]) / 127;
+  return {rms:0, peak:0, vocalLevel, vocalShape:{form:channel(0), pucker:channel(1), tongue:channel(2)}};
+}
 
 export function findActiveLrcLine(lines: LrcLine[], timeS: number) {
   let low = 0, high = lines.length;
@@ -142,13 +162,13 @@ interface Callbacks {
   onBufferingChange?: (buffering: boolean) => void;
   onEnd: (cue: SongCuePayload, outcome: SongOutcome, played: number) => void;
   onError: (message: string) => void;
-  onAudio?: (rms: number, peak: number, bins: Uint8Array, rate: number) => void;
 }
 
-function sampleVoice(ctx: AudioContext, source: MediaElementAudioSourceNode, onAudio: NonNullable<Callbacks["onAudio"]>) {
+function sampleVoice(ctx: AudioContext, source: MediaElementAudioSourceNode) {
   const meter = ctx.createAnalyser();
-  meter.fftSize = 1024;
-  meter.smoothingTimeConstant = .3;
+  // About 43 ms at 48 kHz. Overlap windows even at a 30 Hz render rate.
+  meter.fftSize = 2048;
+  meter.smoothingTimeConstant = .5;
   source.connect(meter);
   const samples = new Float32Array(meter.fftSize);
   const bins = new Uint8Array(meter.frequencyBinCount);
@@ -160,7 +180,7 @@ function sampleVoice(ctx: AudioContext, source: MediaElementAudioSourceNode, onA
       sum += sample * sample;
       peak = Math.max(peak, Math.abs(sample));
     }
-    onAudio(Math.sqrt(sum / samples.length), peak, bins, ctx.sampleRate);
+    return {rms:Math.sqrt(sum / samples.length), peak, bins, rate:ctx.sampleRate};
   };
 }
 
@@ -171,18 +191,41 @@ export class SongPlayer {
   private audio?: HTMLAudioElement;
   private gain?: GainNode;
   private source?: MediaElementAudioSourceNode;
+  private meter?: () => SongAudioFrame;
   private prepared?: {cue: SongCuePayload; audio: HTMLAudioElement};
   private mix?: DuetMix;
+  private cancelSwitch?: () => void;
   private levelOffset = 0;
   private playAttempt = 0;
   private timer?: ReturnType<typeof setInterval>;
   private tickFn?: () => void;
+  private clockPaused = false;
+  private waiting = false;
+  private seeking = false;
   private fullVolume = 0.72;
   private acapellaVolume = 0.55;
   constructor(callbacks: Callbacks) { this.callbacks = callbacks; }
   get currentTime(): number { return this.audio?.currentTime ?? 0; }
   get playbackGain(): number { return this.targetGain(); }
   get paused(): boolean { return this.audio?.paused ?? false; }
+  get isActivelyPlaying(): boolean {
+    const audio = this.audio;
+    return !!audio && this.timer !== undefined && !audio.paused && !audio.ended
+      && !audio.seeking && !this.seeking && !this.waiting && this.ctx?.state !== "suspended";
+  }
+
+  private reportBuffering() {
+    this.callbacks.onBufferingChange?.(this.waiting || this.seeking || !!this.audio?.seeking);
+  }
+
+  // Pull from the Live2D render loop, never the coarse lyric / Unity timer.
+  // Other stages need neither an analyser nor a second animation loop.
+  sampleAudio(): SongAudioFrame | null {
+    if (!this.isActivelyPlaying || !this.source ||
+        !this.ctx || typeof this.ctx.createAnalyser !== "function") return null;
+    this.meter ??= sampleVoice(this.ctx, this.source);
+    return this.meter();
+  }
 
   preload(cue: SongCuePayload) {
     this.cancelPreload();
@@ -248,6 +291,25 @@ export class SongPlayer {
     this.applyGainEnvelope();
   }
 
+  private startClock() {
+    if (!this.tickFn || this.timer !== undefined) return;
+    this.clockPaused = false;
+    this.reportBuffering();
+    this.callbacks.onPauseChange?.(false);
+    this.timer = setInterval(this.tickFn, SONG_CLOCK_TICK_MS);
+    this.tickFn();
+  }
+
+  private pauseClock(audio: HTMLAudioElement) {
+    this.clockPaused = true;
+    this.mix?.pause();
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.applyGainEnvelope();
+    this.callbacks.onPauseChange?.(true);
+    this.callbacks.onClock(null, audio.currentTime);
+  }
+
   togglePause(): boolean {
     const audio = this.audio;
     const cue = this.cue;
@@ -256,15 +318,10 @@ export class SongPlayer {
     const attempt = ++this.playAttempt;
     if (audio.paused) {
       void Promise.all([this.ctx?.state === "suspended" ? this.ctx.resume() : undefined, audio.play()]).then(() => {
-        if (this.audio === audio && this.cue === cue && attempt === this.playAttempt) {
+        if (this.audio === audio && this.cue === cue && !audio.paused && attempt === this.playAttempt) {
           this.mix?.start();
           this.applyGainEnvelope();
-          this.callbacks.onPauseChange?.(false);
-          clearInterval(this.timer);
-          if (this.tickFn) {
-            this.timer = setInterval(this.tickFn, SONG_CLOCK_TICK_MS);
-            this.tickFn();
-          }
+          this.startClock();
         }
       }).catch(() => {
         if (this.audio === audio && attempt === this.playAttempt) this.fail();
@@ -272,12 +329,7 @@ export class SongPlayer {
       return false;
     }
     audio.pause();
-    this.mix?.pause();
-    clearInterval(this.timer);
-    this.timer = undefined;
-    this.applyGainEnvelope();
-    this.callbacks.onPauseChange?.(true);
-    this.callbacks.onClock(null, audio.currentTime);
+    this.pauseClock(audio);
     return true;
   }
 
@@ -287,12 +339,47 @@ export class SongPlayer {
     if (!audio || !cue || !Number.isFinite(timeS)) return;
     const clamped = Math.max(cue.start_s, Math.min(Math.max(cue.start_s, cue.end_s - 0.05), timeS));
     audio.currentTime = clamped;
+    if (audio.seeking) {
+      this.seeking = true;
+      this.reportBuffering();
+    }
     this.mix?.sync();
     this.applyGainEnvelope();
     this.callbacks.onClock(audio.paused ? null : cue, clamped);
   }
 
-  async playCue(cue: SongCuePayload, duet?: {instrumental?: string}) {
+  // Keep the old source audible while the replacement is fetched and decoded.
+  // The candidate is silent until the owner revalidates the request after play().
+  async switchCue(cue: SongCuePayload, valid: () => boolean, commit: () => void) {
+    this.cancelSwitch?.();
+    if (!valid()) return;
+    const audio = new window.Audio();
+    const cancel = () => {
+      this.cancelSwitch = undefined;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    };
+    this.cancelSwitch = cancel;
+    try {
+      const ctx = this.ctx ??= acquireAudioOutput();
+      audio.muted = true;
+      audio.src = cue.audio_url;
+      audio.currentTime = cue.start_s;
+      await Promise.all([ctx.state === "suspended" ? ctx.resume() : undefined, audio.play()]);
+      if (this.cancelSwitch !== cancel || !valid() || audio.paused || audio.ended) return;
+      commit();
+      if (this.cancelSwitch !== cancel || !valid()) return;
+      this.cancelSwitch = undefined;
+      await this.playCue(cue, undefined, audio);
+    } catch (error) {
+      if (this.cancelSwitch === cancel && valid()) throw error;
+    } finally {
+      if (this.cancelSwitch === cancel) cancel();
+    }
+  }
+
+  async playCue(cue: SongCuePayload, duet?: {instrumental?: string}, started?: HTMLAudioElement) {
     const ready = this.prepared?.cue === cue ? this.prepared.audio : null;
     if (ready) this.prepared = undefined;
     this.stop("stopped");
@@ -304,22 +391,19 @@ export class SongPlayer {
     this.callbacks.onState(cue);
     try {
       const ctx = this.ctx ??= acquireAudioOutput();
-      const audio = this.audio = ready ?? new window.Audio();
+      const audio = this.audio = started ?? ready ?? new window.Audio();
       const master = this.gain = ctx.createGain();
       master.gain.setValueAtTime(cue.mode === "full" && cue.cue_id ? this.targetGain(cue) : 0, ctx.currentTime);
       this.source = ctx.createMediaElementSource(audio);
       if (duet) this.mix = new DuetMix(ctx, audio, this.source, master, duet.instrumental);
       else this.source.connect(master);
       master.connect(ctx.destination);
-      const sample = this.callbacks.onAudio && cue.vocal_clip_key && typeof ctx.createAnalyser === "function"
-        ? sampleVoice(ctx, this.source, this.callbacks.onAudio) : undefined;
       const tick = () => {
         if (this.cue !== cue || this.audio !== audio || audio.paused) return;
-        if (audio.currentTime >= cue.end_s) this.finish("completed");
+        if (audio.currentTime >= cue.end_s && this.isActivelyPlaying) this.finish("completed");
         else {
           this.mix?.sync();
           this.callbacks.onClock(cue, audio.currentTime);
-          sample?.();
         }
       };
       this.tickFn = tick;
@@ -332,22 +416,52 @@ export class SongPlayer {
       audio.ontimeupdate = tick;
       audio.onwaiting = () => {
         if (this.audio !== audio) return;
+        this.waiting = true;
         this.mix?.pause();
-        this.callbacks.onBufferingChange?.(true);
+        this.reportBuffering();
       };
-      audio.onstalled = () => { if (this.audio === audio && !audio.paused && audio.readyState < 3) this.callbacks.onBufferingChange?.(true); };
-      audio.oncanplay = () => { if (this.audio === audio) this.callbacks.onBufferingChange?.(false); };
-      audio.onplaying = () => {
-        if (this.audio === audio) {
-          this.mix?.start();
-          this.callbacks.onBufferingChange?.(false);
-          scheduleFade();
+      audio.onstalled = () => {
+        if (this.audio === audio && !audio.paused && audio.readyState < 3) {
+          this.waiting = true;
+          this.reportBuffering();
         }
+      };
+      const leaveWaiting = () => {
+        const wasWaiting = this.waiting;
+        this.waiting = false;
+        this.reportBuffering();
+        if (wasWaiting && this.isActivelyPlaying) tick();
+      };
+      audio.oncanplay = () => {
+        if (this.audio === audio) leaveWaiting();
+      };
+      // Native media controls can bypass togglePause. Ignore the queued
+      // pause event from our own button, an ended clip or a newer resume.
+      audio.onpause = () => {
+        if (this.audio === audio && audio.paused && !audio.ended && this.timer !== undefined) {
+          this.pauseClock(audio);
+        }
+      };
+      audio.onplaying = () => {
+        if (this.audio === audio && !audio.paused) {
+          this.mix?.start();
+          leaveWaiting();
+          scheduleFade();
+          if (this.clockPaused) this.startClock();
+        }
+      };
+      audio.onseeking = () => {
+        if (this.audio !== audio) return;
+        this.seeking = true;
+        this.reportBuffering();
       };
       audio.onseeked = () => {
         if (this.audio === audio) {
-          if (audio.readyState >= 3) this.callbacks.onBufferingChange?.(false);
+          this.seeking = false;
+          if (audio.readyState < 3) this.waiting = true;
+          this.reportBuffering();
           scheduleFade();
+          if (this.isActivelyPlaying) tick();
         }
       };
       if (cue.start_s > 0) {
@@ -357,14 +471,18 @@ export class SongPlayer {
           }
         };
       }
-      if (!ready) audio.src = cue.audio_url;
-      if (!ready || Math.abs(audio.currentTime - cue.start_s) > .05) audio.currentTime = cue.start_s;
-      await Promise.all([ctx.state === "suspended" ? ctx.resume() : undefined, audio.play()]);
+      if (started) {
+        if (audio.currentTime - cue.start_s > .05) audio.currentTime = cue.start_s;
+        audio.muted = false;
+      } else {
+        if (!ready) audio.src = cue.audio_url;
+        if (!ready || Math.abs(audio.currentTime - cue.start_s) > .05) audio.currentTime = cue.start_s;
+        await Promise.all([ctx.state === "suspended" ? ctx.resume() : undefined, audio.play()]);
+      }
       if (this.audio !== audio || audio.paused || this.playAttempt !== attempt) return;
       this.mix?.start();
       scheduleFade();
-      this.timer = setInterval(tick, SONG_CLOCK_TICK_MS);
-      tick();
+      this.startClock();
     } catch {
       // Our pause/resume buttons change the attempt. An external AbortError on
       // the active attempt must still clear the buffering state and the cue.
@@ -376,6 +494,7 @@ export class SongPlayer {
     this.callbacks.onError("未能开始演唱，请检查音频文件，再从点歌台播放。");
   }
   stop(reason: "stopped" | "barge_in" | "switch") {
+    this.cancelSwitch?.();
     this.cancelPreload();
     this.finish(reason === "switch" ? "stopped" : reason);
   }
@@ -390,12 +509,15 @@ export class SongPlayer {
     this.mix = undefined;
     this.timer = undefined;
     this.tickFn = undefined;
+    this.clockPaused = false;
+    this.waiting = this.seeking = false;
     const time = Math.min(cue.end_s, audio?.currentTime ?? cue.start_s);
     if (audio) {
-      audio.onloadedmetadata = audio.onplaying = audio.onended = audio.ontimeupdate = audio.onseeked = audio.onerror = audio.onwaiting = audio.onstalled = audio.oncanplay = null;
+      audio.onloadedmetadata = audio.onplaying = audio.onpause = audio.onended = audio.ontimeupdate = audio.onseeking = audio.onseeked = audio.onerror = audio.onwaiting = audio.onstalled = audio.oncanplay = null;
       audio.pause(); audio.removeAttribute("src"); audio.load();
     }
     this.source?.disconnect(); this.gain?.disconnect();
+    this.meter = undefined;
     this.source = undefined; this.gain = undefined;
     this.callbacks.onPauseChange?.(false);
     this.callbacks.onBufferingChange?.(false);

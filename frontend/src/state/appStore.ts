@@ -1,6 +1,6 @@
 import { batch, computed, signal } from "@preact/signals";
 import { api } from "../services/api";
-import { openConversationDraft } from "./conversationDraft";
+import { flushConversationDraft, openConversationDraft, type Draft } from "./conversationDraft";
 import type { ActiveCharacterMeta, CharacterSummary, EmotionLibrary } from "../services/apiAssets";
 import {
   mergeStageOutfitIntoManifests,
@@ -17,6 +17,7 @@ import {
   type SessionInfo,
   type SettingsPatch,
   type SpeechSegment,
+  type SwipeItem,
   type StageOutfitItem,
   type ThemesManifest,
   type VoiceChoice,
@@ -33,7 +34,6 @@ export const characterDisplayName = computed(() => activeCharacterSignal.value?.
 export const characterNickname = computed(() => activeCharacterSignal.value?.character_nickname || characterDisplayName.value);
 export const characterEmotionsSignal = signal<EmotionRecipeItem[]>([]);
 export const recipeErrorSignal = signal<EmotionLibrary["recipe_error"]>(undefined);
-export const emotionLabels = computed(() => new Map(characterEmotionsSignal.value.map(item => [item.id, item.label])));
 export const characterSoundsSignal = signal<Record<string, string[]>>({});
 export const configSignal = signal<UserConfig | null>(null);
 export const themesSignal = signal<ThemesManifest | null>(null);
@@ -56,9 +56,15 @@ export function loadedHistory(sessionId: string) {
   if (cursor) return {cursor, branch: session.active_branch_id, messages: messagesSignal.peek()};
 }
 
+export const admissionPendingSignal = signal(false);
+export const stoppingSignal = signal(false);
+export const draftAcceptedSignal = signal(0);
+export { failedSendSignal } from "./conversationDraft";
+export const idleHandshakeGeneration = signal(0);
 export const isBusySignal = signal(false);
 export const isSpeakingSignal = signal(false);
 export const pendingSpeechSignal = signal(false);
+export const speechActiveSignal = computed(() => isSpeakingSignal.value || pendingSpeechSignal.value);
 export const speechGapSignal = signal(false);
 export const isSingingSignal = signal(false);
 export const bgmTracksSignal = signal<BgmTrackItem[]>([]);
@@ -71,7 +77,6 @@ export const streamingVoiceExpected = signal(false);
 export const readingHistorySignal = signal(false);
 export const streamingThoughtSignal = signal("");
 export const streamingContentSignal = signal("");
-export const writingReply = computed(() => streamingContentSignal.value.length > 0);
 export const activeSegmentSignal = signal<{ swipeId: string; segIdx: number } | null>(null);
 export const avatarStateSignal = signal<AvatarStateEventData | null>(null);
 export const mascotStateHintSignal = signal("");
@@ -88,6 +93,7 @@ export function clearReplyFailure() {
 
 export function endStreaming(): void {
   batch(() => {
+    pendingSwipe = undefined;
     isBusySignal.value = false;
     streamingTurnIdSignal.value = null;
     streamingVoiceExpected.value = false;
@@ -100,7 +106,9 @@ export function endStreaming(): void {
 
 /** Invalidate work immediately, even if a later switch returns to the same character. */
 export function beginCharacterSwitch(): void {
+  flushConversationDraft();
   batch(() => {
+    resetPendingTurn();
     switchingCharacterSignal.value = true;
     openingSessionSignal.value = null;
     characterGeneration.value += 1;
@@ -119,41 +127,96 @@ export function captureCharacterContext(sessionId?: string | null): () => boolea
       && (activeSessionSignal.peek()?.id ?? null) === sessionId && activeSessionSignal.peek()?.active_branch_id === branch));
 }
 
-let visualPatchRevision = 0;
-
-export function applyOptimisticConfigPatch(patch: SettingsPatch): UserConfig | null {
-  const prev = configSignal.peek();
-  if (!prev) return null;
-  const next: UserConfig = {
+function visualConfig(prev: UserConfig, patch: SettingsPatch): UserConfig {
+  return {
     ...prev,
     ...(patch.active_theme_id !== undefined ? { active_theme_id: patch.active_theme_id } : {}),
     ...(patch.theme_settings ? { theme_settings: { ...prev.theme_settings, ...patch.theme_settings } } : {}),
   };
-  configSignal.value = next;
+}
+
+export function applyOptimisticConfigPatch(patch: SettingsPatch): UserConfig | null {
+  const prev = configSignal.peek();
+  if (prev) configSignal.value = visualConfig(prev, patch);
   return prev;
 }
 
-export async function patchVisualConfigOptimistic(
-  patch: SettingsPatch,
-  current = captureCharacterContext(),
-): Promise<void> {
+// api.patchConfig serializes server writes. Rebase every still-pending preview
+// on the latest confirmed response, never on another unconfirmed preview.
+interface PendingConfig {
+  preview?: SettingsPatch;
+}
+let configQueue: { generation: number; confirmed: UserConfig | null; pending: PendingConfig[] } | undefined;
+export let configAccessRevision = 0;
+
+// Discard the previous permission's confirmation baseline, including responses
+// still in flight. Keep chat usable while waiting for the server's new view.
+export function refreshConfigAccess(chatOnly: boolean, verified = true) {
+  const access = ++configAccessRevision;
+  configQueue = undefined;
+  const previous = configSignal.peek();
+  if (!previous) return;
+  if (chatOnly) {
+    const memory = {...previous.memory_settings};
+    delete memory.summarizer_prompt;
+    const voice = {...previous.voice_settings};
+    delete voice.tts_engine;
+    delete voice.gsv_root;
+    delete voice.cosyvoice_runtime_dir;
+    configSignal.value = {...previous, memory_settings: memory, voice_settings: voice,
+      providers: [], vision_settings: undefined, remote_settings: undefined, update_settings: undefined};
+  }
+  if (!verified) return;
+  const baseline = configSignal.peek();
+  const current = captureCharacterContext();
+  void api.getConfig().then(cfg => {
+    if (current() && access === configAccessRevision && configSignal.peek() === baseline && !configQueue &&
+        (!cfg.active_character_id || cfg.active_character_id === activeCharacterSignal.peek()?.id)) {
+      configSignal.value = cfg;
+    }
+  }).catch(() => {
+    if (current() && access === configAccessRevision && configSignal.peek() === baseline) {
+      statusNoticeSignal.value = "权限已变更，配置刷新失败，请重新加载。";
+    }
+  });
+}
+
+async function writeConfig(patch: SettingsPatch, current: () => boolean, optimistic: boolean) {
   if (!current()) return;
-  const rev = ++visualPatchRevision;
-  const prev = applyOptimisticConfigPatch(patch);
+  const generation = characterGeneration.peek();
+  if (!configQueue || configQueue.generation !== generation || !configQueue.pending.length) {
+    configQueue = { generation, confirmed: configSignal.peek(), pending: [] };
+  }
+  const queue = configQueue;
+  const item: PendingConfig = { preview: optimistic ? patch : undefined };
+  queue.pending.push(item);
+  if (optimistic) applyOptimisticConfigPatch(patch);
   try {
     const updated = await api.patchConfig(patch, activeCharacterSignal.peek()?.id);
-    if (current() && rev === visualPatchRevision) configSignal.value = updated;
-  } catch (err) {
-    if (current() && rev === visualPatchRevision && prev) configSignal.value = prev;
-    throw err;
+    const index = queue.pending.indexOf(item);
+    if (index >= 0) {
+      queue.confirmed = updated;
+      queue.pending.splice(0, index + 1);
+    }
+  } finally {
+    const index = queue.pending.indexOf(item);
+    if (index >= 0) queue.pending.splice(index, 1);
+    if (configQueue === queue && generation === characterGeneration.peek() && current()) {
+      let next = queue.confirmed;
+      for (const pending of queue.pending) {
+        if (pending.preview && next) next = visualConfig(next, pending.preview);
+      }
+      configSignal.value = next;
+    }
   }
 }
 
-export async function patchCurrentConfig(patch: SettingsPatch, current = captureCharacterContext()): Promise<void> {
-  if (!current()) return;
-  const rev = ++visualPatchRevision;
-  const updated = await api.patchConfig(patch, activeCharacterSignal.peek()?.id);
-  if (current() && rev === visualPatchRevision) configSignal.value = updated;
+export function patchVisualConfigOptimistic(patch: SettingsPatch, current = captureCharacterContext()) {
+  return writeConfig(patch, current, true);
+}
+
+export function patchCurrentConfig(patch: SettingsPatch, current = captureCharacterContext()) {
+  return writeConfig(patch, current, false);
 }
 
 export function normalizeQuickReplies(items: UserConfig["quick_replies"] | undefined): QuickReplyItem[] {
@@ -174,10 +237,140 @@ export function normalizeQuickReplies(items: UserConfig["quick_replies"] | undef
   });
 }
 
-export function applySessionDetailToStore(detail: SessionDetailResponse): void {
+export function applySessionDetailToStore(detail: SessionDetailResponse): boolean {
   const character = activeCharacterSignal.peek()?.id;
-  if (character && detail.session.character_id && detail.session.character_id !== character) return;
+  if (!character || !detail.session?.id || detail.session.character_id !== character) return false;
   batch(() => applyTimeline(detail));
+  return true;
+}
+
+let localSequence = 0;
+let pendingUser: MessageItem | undefined;
+let submission: { row: MessageItem; accepted: boolean } | undefined;
+let pendingSwipe: SwipeItem | undefined;
+
+// Only a dispatched POST can be confirmed by a local chat start. Its token
+// survives a fast terminal event and stays distinct from later admissions.
+export function trackSubmission(row: MessageItem) {
+  submission = { row, accepted: false };
+  return submission;
+}
+
+export function confirmSubmission() {
+  if (submission && submission.row === pendingUser) submission.accepted = true;
+}
+
+export function resetPendingTurn() {
+  pendingUser = undefined;
+  submission = undefined;
+  pendingSwipe = undefined;
+  admissionPendingSignal.value = false;
+  stoppingSignal.value = false;
+}
+
+function emptySwipe(messageId: string, id: string, index: number): SwipeItem {
+  return { id, message_id: messageId, swipe_index: index, segments: [], display_text: "", raw_content: "",
+    thought_text: "", model_id: "", prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0 };
+}
+
+export function appendPendingUser(session: SessionInfo, draft: Draft) {
+  const messages = messagesSignal.peek();
+  const id = "pending-user-" + ++localSequence;
+  const now = new Date().toISOString();
+  const text = draft.text.trim();
+  const row = {
+    id, session_id: session.id, branch_id: session.active_branch_id, role: "user" as const,
+    seq: (messages.at(-1)?.seq ?? -1) + 1, is_hidden: 0, active_swipe_index: 0, created_at: now, updated_at: now,
+    swipes: [{...emptySwipe(id, id, 0), display_text: text, raw_content: text, attachments: draft.attachments}],
+    capabilities: {can_edit: false, can_delete: false, can_regen: false, can_switch_swipe: false, reason: "发送中…"},
+  };
+  pendingUser = row;
+  messagesSignal.value = [...messages, row];
+  return row;
+}
+
+export function settlePendingUser(row: MessageItem | undefined, serverId?: string | null) {
+  if (!row || pendingUser !== row) return;
+  pendingUser = undefined;
+  submission = undefined;
+  const messages = messagesSignal.peek();
+  const index = messages.indexOf(row);
+  if (index < 0) return;
+  const next = messages.slice();
+  if (!serverId || messageIndex(serverId) >= 0) next.splice(index, 1);
+  else next[index] = { ...row, id: serverId, swipes: [{ ...row.swipes[0], message_id: serverId }] };
+  messagesSignal.value = next;
+}
+
+const messageIndices = new WeakMap<MessageItem[], Map<string, number>>();
+export function messageIndex(id: string): number {
+  const messages = messagesSignal.peek();
+  let indices = messageIndices.get(messages);
+  if (!indices) {
+    const lookup = new Map<string, number>();
+    messages.forEach((m, i) => lookup.set(m.id, i));
+    messageIndices.set(messages, lookup);
+    indices = lookup;
+  }
+  return indices.get(id) ?? -1;
+}
+
+export function replaceMessage(index: number, row: MessageItem) {
+  const messages = messagesSignal.peek();
+  const next = messages.slice();
+  next[index] = row;
+  const indices = messageIndices.get(messages);
+  if (indices && messages[index].id === row.id) messageIndices.set(next, indices);
+  messagesSignal.value = next;
+}
+
+export function reserveReplySwipe(messageId: string, id: string, index?: number) {
+  const row = messagesSignal.peek()[messageIndex(messageId)];
+  if (!row || !id || row.swipes.some(sw => sw.id === id)) return;
+  if (pendingSwipe?.id === id) {
+    if (index !== undefined) pendingSwipe.swipe_index = index;
+    return;
+  }
+  const next = row.swipes.reduce((maximum, sw) => Math.max(maximum, sw.swipe_index + 1), 0);
+  pendingSwipe = emptySwipe(messageId, id, index ?? next);
+}
+
+export function takeReplySwipe(messageId: string, id: string) {
+  if (pendingSwipe?.message_id !== messageId || pendingSwipe.id !== id) return;
+  const swipe = pendingSwipe;
+  pendingSwipe = undefined;
+  return swipe;
+}
+
+export function syncCurrentSummary() {
+  const session = activeSessionSignal.peek();
+  if (!session) return;
+  const messages = messagesSignal.peek();
+  let count = 0;
+  let preview = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.is_hidden || m === pendingUser) continue;
+    count++;
+    if (!preview && m.role !== "system") {
+      preview = (m.swipes.find(sw => sw.swipe_index === m.active_swipe_index) ?? m.swipes[0])?.display_text || "";
+    }
+  }
+  const sessions = sessionsSignal.peek();
+  const index = sessions.findIndex(item => item.id === session.id);
+  const summary = {...sessions[index], ...session, message_count: count, last_message_preview: preview.slice(0, 160),
+    branch_count: branchesSignal.peek().length};
+  if (index < 0) sessionsSignal.value = [summary, ...sessions];
+  else if (!sameValue(sessions[index], summary)) {
+    const next = sessions.slice();
+    next[index] = summary;
+    sessionsSignal.value = next;
+  }
+  const branches = branchesSignal.peek();
+  const branch = branches.find(b => b.id === session.active_branch_id);
+  if (branch && branch.message_count !== count) {
+    branchesSignal.value = branches.map(b => b === branch ? {...b, message_count: count} : b);
+  }
 }
 
 // JSON history is a fresh object graph on every read. Keep the identity of
@@ -197,6 +390,7 @@ function applyTimeline(detail: SessionDetailResponse): void {
   const branch = detail.active_branch_id ?? detail.session.active_branch_id;
   if (previous?.id !== detail.session.id || previous?.active_branch_id !== branch) {
     timelineGeneration.value++;
+    resetPendingTurn();
     clearReplyFailure();
     endStreaming();
     readingHistorySignal.value = false;
@@ -213,12 +407,21 @@ function applyTimeline(detail: SessionDetailResponse): void {
   branchesSignal.value = detail.branches;
   const prev = messagesSignal.peek();
   const sameTimeline = prev[0]?.session_id === detail.session.id && prev[0]?.branch_id === branch;
+  // A refresh can see the reserved user row before POST returns its ID.
+  // Match only a new row at the expected sequence, never a repeated old text.
+  let incomingMessages = detail.messages;
+  const optimistic = pendingUser;
+  if (optimistic && !incomingMessages.some(m => m.seq === optimistic.seq && m.role === "user" &&
+      m.swipes[0]?.display_text === optimistic.swipes[0].display_text)) {
+    incomingMessages = [...incomingMessages, optimistic];
+  }
   if (!sameTimeline) {
-    messagesSignal.value = detail.messages;
+    messagesSignal.value = incomingMessages;
+    syncCurrentSummary();
     return;
   }
   let shifted: Map<string, MessageItem> | undefined;
-  const next = detail.messages.map((m, i) => {
+  const next = incomingMessages.map((m, i) => {
     if (prev[i] === m) return m;
     const old = (!prev[i] && !shifted) || prev[i]?.id === m.id ? prev[i]
       : (shifted ??= new Map(prev.map(pm => [pm.id, pm]))).get(m.id);
@@ -250,30 +453,30 @@ function applyTimeline(detail: SessionDetailResponse): void {
     return { ...m, swipes };
   });
   if (next.length !== prev.length || next.some((m, i) => m !== prev[i])) messagesSignal.value = next;
+  syncCurrentSummary();
 }
 
 /** Segments can precede the first history refresh. Only reject an actual stale revision. */
 export function upsertSegmentInMessages(messageId: string, incomingSeg: SpeechSegment): boolean {
-  const messages = messagesSignal.peek();
-  const index = messages.findIndex(m => m.id === messageId);
+  const index = messageIndex(messageId);
   if (index < 0) return true;
-  const msg = messages[index];
-  const swipes = msg.swipes.slice();
-  const pos = swipes.findIndex(sw => sw.id === incomingSeg.swipe_id);
-  if (pos < 0) return true;
-  const sw = swipes[pos];
-  const segments = (sw.segments || []).slice();
-  const old = segments.findIndex(s => s.seg_idx === incomingSeg.seg_idx);
-  if (old >= 0 && segments[old].revision > incomingSeg.revision) return false;
-  if (old >= 0) segments[old] = incomingSeg;
+  const msg = messagesSignal.peek()[index];
+  const pos = msg.swipes.findIndex(sw => sw.id === incomingSeg.swipe_id);
+  const sw = pos >= 0 ? msg.swipes[pos] : pendingSwipe;
+  if (!sw || sw.id !== incomingSeg.swipe_id || (pos < 0 && sw.message_id !== messageId)) return true;
+  const old = sw.segments?.find(s => s.seg_idx === incomingSeg.seg_idx);
+  if (old && old.revision > incomingSeg.revision) return false;
+  // Stream end and whole-clip playback still need separate audio callbacks.
+  if (old && old.revision === incomingSeg.revision && old.audio_url === incomingSeg.audio_url &&
+      (!incomingSeg.synthesis_ms || old.synthesis_ms === incomingSeg.synthesis_ms)) return true;
+  const segments = old ? sw.segments.map(s => s === old ? incomingSeg : s)
+    : [...(sw.segments || []), incomingSeg].sort((a, b) => a.seg_idx - b.seg_idx);
+  if (pos < 0) pendingSwipe = { ...sw, segments };
   else {
-    segments.push(incomingSeg);
-    segments.sort((a, b) => a.seg_idx - b.seg_idx);
+    const swipes = msg.swipes.slice();
+    swipes[pos] = { ...sw, segments };
+    replaceMessage(index, { ...msg, swipes });
   }
-  swipes[pos] = { ...sw, segments };
-  const next = messages.slice();
-  next[index] = { ...msg, swipes };
-  messagesSignal.value = next;
   return true;
 }
 

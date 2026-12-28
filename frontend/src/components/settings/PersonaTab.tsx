@@ -11,7 +11,9 @@ interface PersonaTabProps {
   personas: PersonaItem[];
   editingPersona: PersonaItem | null;
   setPersonas: (next: PersonaItem[] | ((prev: PersonaItem[]) => PersonaItem[])) => void;
-  setEditingPersona: (next: PersonaItem | null) => void;
+  setEditingPersona: (next: PersonaItem) => void;
+  selectPersona: (id: string) => void;
+  clearPersonaDraft: (id: string, submitted?: PersonaItem) => void;
   onSessionReload: () => void;
   onSelectSession: (id: string) => Promise<boolean | undefined>;
   onSessionsChanged: () => void;
@@ -60,7 +62,7 @@ export function PersonaTab(props: PersonaTabProps) {
               const res = await api.createPersona({ name: "新朋友", description: "" });
               if (!current()) return;
               setPersonas((prev) => [...prev, res.persona]);
-              setEditingPersona(res.persona);
+              props.selectPersona(res.persona.id);
               flashStatus("已新建身份");
             } catch (err) {
               if (current()) flashStatus(uiError("新建身份失败，请重试。", err));
@@ -85,7 +87,7 @@ export function PersonaTab(props: PersonaTabProps) {
                 if (!current()) return;
                 onSessionReload();
               }
-              if (found) setEditingPersona({ ...found });
+              if (found) props.selectPersona(found.id);
               flashStatus("已切换用户人设");
             } catch (err) {
               if (current()) flashStatus(uiError("切换用户人设失败，请重试。", err));
@@ -96,6 +98,7 @@ export function PersonaTab(props: PersonaTabProps) {
 
       {editingPersona && (
         <>
+          <p class="panel-note">正在编辑「{saved?.name ?? editingPersona.name}」{editingPersona.id !== (session?.persona_id || "default_user") && "（尚未用于当前会话）"}</p>
           <label class="field-label">
             <span>{characterNickname.value}如何称呼你</span>
             <input
@@ -115,19 +118,16 @@ export function PersonaTab(props: PersonaTabProps) {
           <div style="display:flex;justify-content:space-between;">
             {editingPersona.id !== "default_user" ? (
               <ConfirmDeleteButton
-                label="删除身份"
+                targetId={editingPersona.id} label="删除身份"
                 onConfirm={async () => {
+                  if (!current()) return;
                   const targetId = editingPersona.id;
                   try {
                     await api.deletePersona(targetId);
                     if (!current()) return;
-                    let nextSelected: PersonaItem | null = null;
-                    setPersonas((prev) => {
-                      const rem = prev.filter((x) => x.id !== targetId);
-                      nextSelected = rem[0] || null;
-                      return rem;
-                    });
-                    setEditingPersona(nextSelected);
+                    setPersonas(prev => prev.filter(x => x.id !== targetId));
+                    props.clearPersonaDraft(targetId);
+                    props.selectPersona(session?.persona_id && session.persona_id !== targetId ? session.persona_id : "default_user");
                     onSessionReload();
                     flashStatus("身份已删除");
                   } catch (err) {
@@ -143,9 +143,11 @@ export function PersonaTab(props: PersonaTabProps) {
               class="primary-btn"
               onClick={async () => {
                 try {
+                  if (!current()) return;
                   const res = await api.updatePersona(editingPersona.id, editingPersona);
                   if (!current()) return;
                   setPersonas((prev) => prev.map((x) => (x.id === res.persona.id ? res.persona : x)));
+                  props.clearPersonaDraft(editingPersona.id, editingPersona);
                   flashStatus("用户人设已保存");
                 } catch (err) {
                   if (current()) flashStatus(uiError("保存用户人设失败，请重试。", err));

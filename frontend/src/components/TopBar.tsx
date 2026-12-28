@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { remoteStageView } from "../hooks/useMobileRemoteMode";
+import { stageListeningState } from "../hooks/useAvatarStage";
 import { lastActivity } from "../utils/sessionTime";
 import { getDesktopApi, minimizeToTray, setAlwaysOnTop, subscribeDesktopState, toggleMiniMode, type DesktopState } from "../utils/desktopBridge";
 import type { ChatLayoutMode, HealthInfo, RemoteSessionInfo, SessionInfo, TavernMobileConnectionInfo, UserConfig } from "../types";
@@ -6,7 +8,7 @@ import { UiIcon } from "./UiIcon";
 import { AppleSelect } from "./AppleSelect";
 import { BgmPopover } from "./BgmPopover";
 import { LiveCompanionPopover, LivePrivacyPills, type CompanionPanel, type LiveCompanionProps } from "./LiveCompanionPopover";
-import { activeCharacterSignal, appTitle, FRAMEWORK_TITLE, openingSessionSignal } from "../state/appStore";
+import { activeCharacterSignal, appTitle, FRAMEWORK_TITLE, openingSessionSignal, switchingCharacterSignal } from "../state/appStore";
 import { handleStarlightSheenLeave, handleStarlightSheenMove } from "../utils/glassSheen";
 import type { ViewTransitionOrigin } from "../utils/viewTransition";
 
@@ -42,6 +44,11 @@ interface TopBarProps {
 export function TopBar(props: TopBarProps) {
   const { avatarThumb, health, sessions, activeSession, config, resolvedMode, chatLayoutMode, onSelectSession, onCreateSession, onToggleThemeMode, onToggleLayoutMode, onOpenSettings } = props;
   const isGalgame = chatLayoutMode === "galgame";
+
+  const stage = remoteStageView(!!props.mobileStageEnabled, props.has3dModels);
+  const listening = props.liveCompanion?.voice.listeningStage ?? "idle";
+  useEffect(() => { stageListeningState.value = listening; }, [listening]);
+  useEffect(() => () => { stageListeningState.value = "idle"; }, []);
 
   const [desktop, setDesktop] = useState<DesktopState | null>(null);
   const headerRef = useRef<HTMLElement>(null);
@@ -137,7 +144,7 @@ export function TopBar(props: TopBarProps) {
 
         <button type="button" class="top-tool new-session" aria-label="新对话"
           title={sessions.some(s => s.is_primary_companion) ? "新建临时对话，不影响主陪伴记忆" : "新建主陪伴对话"}
-          onClick={onCreateSession} disabled={!config}>
+          onClick={onCreateSession} disabled={!config || !!openingSessionSignal.value || switchingCharacterSignal.value}>
           <UiIcon name="plus" /><span>新对话</span>
         </button>
 
@@ -194,16 +201,16 @@ export function TopBar(props: TopBarProps) {
             {props.onToggleMobileStage && (
               <button
                 type="button"
-                class={`top-stage-saver-toggle ${props.mobileStageEnabled ? "is-3d-active" : ""}`}
-                aria-pressed={Boolean(props.mobileStageEnabled)}
+                class={`top-stage-saver-toggle ${stage.active ? "is-3d-active" : ""}`}
+                aria-pressed={stage.active}
                 disabled={!props.mobileStageEnabled && props.has3dModels === false}
-                title={props.mobileStageEnabled ? "当前为 3D 舞台，点击切回省流 2D 立绘" : "当前为省流 2D 立绘，点击开启 3D 舞台"}
+                title={stage.title}
                 onClick={props.onToggleMobileStage}
               >
-                {props.mobileStageEnabled ? "3D 舞台" : "省流立绘"}
+                {stage.label}
               </button>
             )}
-            {props.mobileStageEnabled && props.onToggleRemoteStageHd && (
+            {stage.active && props.onToggleRemoteStageHd && (
               <button
                 type="button"
                 class={`top-stage-hd-pill ${props.remoteStageHd ? "is-hd" : ""}`}

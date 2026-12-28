@@ -4,7 +4,7 @@ import { useImageSelection } from "../../hooks/useImageSelection";
 import { DEFAULT_APPEARANCE, currentScene, selectedWallpaper } from "../../utils/appearance";
 import { resolveAppearanceMode } from "../../hooks/useThemeEffect";
 import { runSafeViewTransition } from "../../utils/viewTransition";
-import { applyOptimisticConfigPatch, configSignal } from "../../state/appStore";
+import { activeCharacterSignal, captureCharacterContext, configSignal, patchVisualConfigOptimistic } from "../../state/appStore";
 import type {
   ChatLayoutMode,
   SingingBarAnchor,
@@ -22,6 +22,7 @@ import { UiIcon } from "../UiIcon";
 import type { SettingsTabContextProps } from "./SettingsShared";
 
 interface InterfaceTabProps extends SettingsTabContextProps {
+  ready: boolean;
   page: "interface" | "background";
   themes: ThemesManifest | null;
   activePack?: ThemePack;
@@ -78,14 +79,25 @@ const SLIDERS = [
   { key: "bg_blur_px", label: "壁纸虚化", min: 0, max: 28, step: 1, unit: "px" },
 ] as const;
 
-export function InterfaceTab({ page, config, themes, activePack, updateCfg, flashStatus, onThemesUpdated }: InterfaceTabProps) {
+export function InterfaceTab({ ready, page, config, themes, activePack, updateCfg, flashStatus, onThemesUpdated }: InterfaceTabProps) {
+  const current = captureCharacterContext();
   const [ts, setTs] = useState(config.theme_settings);
+  const character = activeCharacterSignal.value;
+  const shared = !themes?.pack_id || themes.pack_id === character?.id ? themes?.shared : null;
+  const mascotOptions = ([
+    { value: "chibi", label: "Q 版全身小人", url: shared?.chibi_url },
+    { value: "waist", label: "半身立绘挂件", url: shared?.pet_waist_url },
+    { value: "cutout", label: "完整抠图立绘", url: character?.cutout_image_url || shared?.cutout_url },
+  ] as const).filter(option => option.url?.trim());
+  const available = !!character?.corner_mascot_enabled && mascotOptions.length > 0;
+  const mascotVisible = available && ts.show_corner_mascot && mascotOptions.some(item => item.value === ts.corner_mascot_type);
   const [uploading, setUploading] = useState(false);
   const selection = useImageSelection();
   const pending = useRef(0);
   useEffect(() => { if (!pending.current) setTs(config.theme_settings); }, [config.theme_settings]);
 
   function save(patch: Partial<ThemeSettings>, packId?: string) {
+    if (!current()) return;
     if (patch.bg_image_url !== undefined || patch.bg_mode !== undefined) selection.current++;
     setTs(prev => ({ ...prev, ...patch }));
     const isInstantVisual =
@@ -95,17 +107,16 @@ export function InterfaceTab({ page, config, themes, activePack, updateCfg, flas
       patch.chat_layout_mode !== undefined ||
       patch.top_bar_style !== undefined ||
       patch.singing_bar_anchor !== undefined;
-    const prevCfg = isInstantVisual && !packId
-      ? applyOptimisticConfigPatch({ theme_settings: patch })
-      : null;
     pending.current++;
-    void updateCfg({
-      theme_settings: patch, ...(packId ? { active_theme_id: packId } : {}),
-    }).catch(err => {
-      if (prevCfg && pending.current === 1) configSignal.value = prevCfg;
+    const change = { theme_settings: patch, ...(packId ? { active_theme_id: packId } : {}) };
+    // The shared visual queue rebases newer previews on the last confirmed
+    // configuration and owns rollback for this workspace generation.
+    const save = isInstantVisual && !packId ? patchVisualConfigOptimistic(change, current) : updateCfg(change);
+    void save.catch(err => {
+      if (!current()) return;
       flashStatus(uiError("外观设置未能保存。", err));
     }).finally(() => {
-      if (--pending.current === 0 && configSignal.value) setTs(configSignal.value.theme_settings);
+      if (--pending.current === 0 && current() && configSignal.value) setTs(configSignal.value.theme_settings);
     });
   }
 
@@ -282,7 +293,7 @@ export function InterfaceTab({ page, config, themes, activePack, updateCfg, flas
       {activePack?.credit && <details class="art-credits"><summary>素材与致谢</summary><p>{activePack.credit}</p></details>}
     </section>}
 
-    {page === "interface" && <>
+    {ready && page === "interface" && <>
       <section class="settings-group">
         <h3 class="section-heading">主界面布局</h3>
         <div class="appearance-row">
@@ -340,13 +351,19 @@ export function InterfaceTab({ page, config, themes, activePack, updateCfg, flas
             <span>显示角落小人</span>
             <input
               type="checkbox"
-              checked={ts.show_corner_mascot}
-              onChange={(e) => save({ show_corner_mascot: e.currentTarget.checked })}
+              checked={mascotVisible}
+              disabled={!available}
+              aria-describedby={available ? undefined : "mascot-unavailable"}
+              onChange={(e) => save({
+                show_corner_mascot: e.currentTarget.checked,
+                corner_mascot_type: mascotOptions.find(item => item.value === ts.corner_mascot_type)?.value ?? mascotOptions[0].value,
+              })}
             />
           </label>
         </header>
 
-        {ts.show_corner_mascot && (
+        {!available && <p class="panel-note" id="mascot-unavailable">当前角色包没有提供角落小人。</p>}
+        {mascotVisible && (
           <>
             <div class="check-options">
               <label>
@@ -364,11 +381,7 @@ export function InterfaceTab({ page, config, themes, activePack, updateCfg, flas
                 <AppleSelect
                   ariaLabel="小人造型"
                   value={ts.corner_mascot_type}
-                  options={[
-                    { value: "chibi", label: "Q 版全身小人" },
-                    { value: "waist", label: "半身立绘挂件" },
-                    { value: "cutout", label: "完整抠图立绘" },
-                  ]}
+                  options={mascotOptions}
                   onChange={(v) => save({ corner_mascot_type: v as ThemeSettings["corner_mascot_type"] })}
                 />
               </label>

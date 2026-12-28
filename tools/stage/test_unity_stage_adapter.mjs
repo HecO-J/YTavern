@@ -1,5 +1,6 @@
 /** End-to-end Chrome verification for UnityStageAdapter, CharacterOutput, and UI adapter wiring. */
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -35,6 +36,8 @@ async function buildTestBundle() {
   const entry = `
     export { h, render } from "preact";
     export { App } from "./src/App.tsx";
+    export { TopBar } from "./src/components/TopBar.tsx";
+    export { useMobileRemoteMode } from "./src/hooks/useMobileRemoteMode.ts";
     export { UnityStageAdapter, UNITY_STAGE_ADAPTER } from "./src/avatar/UnityStageAdapter.ts";
     export { createAvatarAdapter } from "./src/avatar/AvatarAdapter.ts";
     export { QoiWorkerClient } from "./src/avatar/qoiWorkerClient.ts";
@@ -70,6 +73,9 @@ function installCharacterApiFixture() {
   };
   window.fetch = (url, init) => {
     const pathname = new URL(url, location.href).pathname;
+    if (pathname === "/api/remote/session") {
+      return Promise.resolve(Response.json({remote: false, authenticated: true, permission: "local", device: null}));
+    }
     if (pathname === "/api/characters/active") return Promise.resolve(Response.json(pack));
     if (pathname === "/api/characters") return Promise.resolve(Response.json({characters: [{...pack, source: "builtin", is_active: true}]}));
     return fetchStage(url, init);
@@ -445,7 +451,8 @@ test("UnityStageAdapter streams QOI frames, handles errors/recovery, Sleep Gate 
         assert.equal(fk in msg, false, `set_tuning must never send per-outfit key ${fk}`);
       }
     }
-    assert.equal(frameCheck.streamMsgs[0], "frame");
+    assert.equal(frameCheck.streamMsgs.at(-1), "frame");
+    assert.ok(frameCheck.streamMsgs.some(m => m.includes("activity_state")));
 
     // 2. Outfit switch + global tuning + setCanvasOffset + pointer_3d + playback + reaction ack + Sleep Gate hide.
     await page.evaluate(() => {
@@ -508,7 +515,18 @@ test("UnityStageAdapter streams QOI frames, handles errors/recovery, Sleep Gate 
     assert.ok(controlCheck.sent.some((m) => m.type === "stop"));
     assert.equal(controlCheck.bubbleCount, 1, "Reaction ack must trigger WarudoTouchFeedback mood bubble");
 
-    // Simulate document.hidden -> must send "hide" on /api/stage/stream and {type:"hide"} on /api/stage/ws.
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      const stream = window.sockets.find(s => s.url.endsWith("/api/stage/stream"));
+      const control = window.sockets.find(s => s.url.endsWith("/api/stage/ws"));
+      if (stream.sent.at(-1) === "hide" || JSON.parse(control.sent.at(-1)).type === "hide") {
+        throw new Error("pause_on_hidden=false must keep both channels alive");
+      }
+      window.adapter.updateTuning({ pause_on_hidden: true, fps_limit: 30 }, "dark");
+    });
+
+    // With pause_on_hidden enabled, hide both channels.
     await page.evaluate(() => {
       Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -1624,11 +1642,17 @@ test("stream negotiates push after first draw, debounces physical viewport, and 
     entryPoints: [fileURLToPath(new URL("frontend/src/avatar/UnityStageAdapter.ts", root))],
     bundle: true, write: false, format: "iife", globalName: "Stage",
   });
+  const resolutions = [];
   const win = Object.assign(new EventTarget(), {
     location: new URL("http://localhost/"), devicePixelRatio: 2,
-    setTimeout, clearTimeout, setInterval, clearInterval, matchMedia: () => ({matches: false}),
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    matchMedia(media) {
+      const query = Object.assign(new EventTarget(), {media, matches: false});
+      if (media.includes("resolution")) resolutions.push(query);
+      return query;
+    },
   });
-  const context = {clearRect: t.mock.fn(), drawImage: t.mock.fn()};
+  const context = {getImageData: t.mock.fn(), clearRect: t.mock.fn(), drawImage: t.mock.fn()};
   const doc = Object.assign(new EventTarget(), {
     documentElement: Object.assign(new EventTarget(), {dataset: {}}),
     hidden: false, hasFocus: () => true,
@@ -1665,7 +1689,10 @@ test("stream negotiates push after first draw, debounces physical viewport, and 
   const stream = sockets.find(s => s.url === "/api/stage/stream");
   stream.readyState = Socket.OPEN;
   stream.onopen();
-  assert.equal(stream.sent[0], "frame");
+  assert.deepEqual(stream.sent, [
+    {type: "activity_state", activity: "foreground"},
+    {type: "set_viewport", display_height: 840, quality_preset: "hd60"}, "frame",
+  ]);
   worker.onmessage({data: {ready: true}});
   await new Promise(resolve => setImmediate(resolve));
   function startDecode() { return stream.onmessage({data: buildSolidQoi(1, 1, 0, 0, 0, 255).buffer}); }
@@ -1684,7 +1711,17 @@ test("stream negotiates push after first draw, debounces physical viewport, and 
   assert.equal(drawn.close.mock.callCount(), 1);
   assert.equal(stream.sent.at(-1), "stream_ack");
 
-  const viewports = () => stream.sent.filter(m => m.type === "set_viewport");
+  await stream.onmessage({data: JSON.stringify({type: "frame_meta", seq: 71})});
+  const tagged = startDecode();
+  finishDecode();
+  await tagged;
+  assert.equal(stream.sent.at(-1), 'stream_ack:{"seq":71}');
+  const untagged = startDecode();
+  finishDecode();
+  await untagged;
+  assert.equal(stream.sent.at(-1), "stream_ack", "metadata applies to a single binary frame");
+
+  const viewports = () => stream.sent.filter(m => m.type === "set_viewport").slice(1);
   resize();
   await new Promise(resolve => setTimeout(resolve, 120));
   height = 530;
@@ -1707,15 +1744,35 @@ test("stream negotiates push after first draw, debounces physical viewport, and 
   const sends = stream.sent.length;
   const stale = finishDecode();
   await job;
-  assert.equal(context.drawImage.mock.callCount(), 2);
+  assert.equal(context.drawImage.mock.callCount(), 4);
   assert.equal(stale.close.mock.callCount(), 1);
   assert.equal(stream.sent.length, sends);
+  height = 560;
+  resize();
   doc.hidden = true;
   doc.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(resolve => setTimeout(resolve, 230));
   assert.deepEqual(stream.sent.slice(-2), [{type: "activity_state", activity: "hidden"}, "hide"]);
   doc.hidden = false;
   doc.dispatchEvent(new Event("visibilitychange"));
-  assert.equal(stream.sent.at(-1), "frame");
+  assert.deepEqual(stream.sent.slice(-3), [
+    {type: "activity_state", activity: "foreground"},
+    {type: "set_viewport", display_height: 1120, quality_preset: "eco30"}, "frame",
+  ]);
+
+  // Moving between displays need not trigger a CSS resize.
+  for (const ratio of [1.25, 1.5]) {
+    const query = resolutions.at(-1);
+    assert.equal(query?.media, `(resolution: ${win.devicePixelRatio}dppx)`);
+    win.devicePixelRatio = ratio;
+    query.dispatchEvent(new Event("change"));
+    assert.equal(getEventListeners(query, "change").length, 0);
+    await new Promise(resolve => setTimeout(resolve, 230));
+    assert.deepEqual(stream.sent.at(-1), {type:"set_viewport", display_height:560*ratio, quality_preset:"eco30"});
+  }
+  assert.equal(getEventListeners(resolutions.at(-1), "change").length, 1);
+  adapter.dispose();
+  assert.equal(getEventListeners(resolutions.at(-1), "change").length, 0);
 });
 
 test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and stream_ack, and toggles stream mode", async t => {
@@ -1728,7 +1785,7 @@ test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and s
     location: new URL("http://localhost/"), devicePixelRatio: 1,
     setTimeout, clearTimeout, setInterval, clearInterval, matchMedia: () => ({matches: false}),
   });
-  const context = {clearRect: t.mock.fn(), drawImage: t.mock.fn(), putImageData: t.mock.fn()};
+  const context = {getImageData: t.mock.fn(), clearRect: t.mock.fn(), drawImage: t.mock.fn(), putImageData: t.mock.fn()};
   const canvasEl = Object.assign(new EventTarget(), {
     style: { setProperty() {} },
     setAttribute() {}, remove() {}, dataset: {}, getContext: () => context,
@@ -1790,8 +1847,8 @@ test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and s
   assert.ok(stream);
   stream.readyState = Socket.OPEN;
   stream.onopen();
-  assert.equal(stream.sent[0], 'stream_mode:{"format":"webp","max_width":540,"fps":24,"quality":68}');
-  assert.equal(stream.sent[1], "frame");
+  assert.equal(stream.sent[0], 'stream_mode:{"format":"webp"}');
+  assert.equal(stream.sent.at(-1), "frame");
 
   // Wait for /api/stage/status capability fetch
   await new Promise(resolve => setImmediate(resolve));
@@ -1801,13 +1858,13 @@ test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and s
     0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
   ]).buffer;
 
-  // Frame 1 -> draws via clearRect + drawImage, closes bitmap, sends stream_push
+  // Frame 1 -> draws via copy + drawImage, closes bitmap, sends stream_push
   const job1 = stream.onmessage({data: webpFrame});
   assert.equal(bitmapResolvers.length, 1);
   bitmapResolvers.shift()();
   await job1;
   assert.equal(createdBlobs.at(-1).type, "image/webp");
-  assert.equal(context.clearRect.mock.callCount(), 1);
+  assert.equal(context.globalCompositeOperation, "copy", "copy replaces transparent pixels without a separate clear");
   assert.equal(context.drawImage.mock.callCount(), 1);
   assert.equal(context.putImageData.mock.callCount(), 0);
   assert.equal(decodedBitmaps[0].close.mock.callCount(), 1);
@@ -1824,7 +1881,8 @@ test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and s
   assert.equal(stream.sent.at(-1), "stream_ack");
 
   // Stale WebP bitmap invalidated by stream error JSON must close without drawing
-  const job3 = stream.onmessage({data: webpFrame});
+  const job3 = stream.onmessage({data: webpFrame, frame_seq: 83});
+  assert.equal(stream.sent.at(-1), 'stream_ack:{"seq":83}', "early WebP ACK echoes the frame sequence");
   await stream.onmessage({data: JSON.stringify({error: "busy"})});
   const sendsBeforeStale = stream.sent.length;
   bitmapResolvers.shift()();
@@ -1837,8 +1895,28 @@ test("decodes RIFF....WEBP frames via createImageBitmap, sends stream_mode and s
   adapter.setStreamMode("qoi");
   assert.equal(stream.sent.at(-1), 'stream_mode:{"format":"qoi"}');
   adapter.setStreamMode("webp");
-  assert.equal(stream.sent.at(-1), 'stream_mode:{"format":"webp","max_width":540,"fps":24,"quality":68}');
+  assert.equal(stream.sent.at(-1), 'stream_mode:{"format":"webp"}');
   assert.deepEqual(qualityEvents, ["qoi", "webp"]);
+
+  const before = stream.sent.length;
+  const slow = stream.onmessage({data: webpFrame, seq: 100});
+  for (let seq = 101; seq < 124; seq++) {
+    const data = webpFrame.slice(0);
+    new Uint8Array(data)[15] = seq;
+    stream.onmessage({data, seq});
+  }
+  assert.equal(bitmapResolvers.length, 1, "only one decode in flight");
+  bitmapResolvers.shift()();
+  await slow;
+  assert.equal(canvasEl.dataset.frames, "3", "completed slow frame must still be drawn");
+  assert.equal(bitmapResolvers.length, 1, "only the newest pending frame survives");
+  assert.equal(new Uint8Array(createdBlobs.at(-1).parts[0])[15], 123);
+  bitmapResolvers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(canvasEl.dataset.frames, "4");
+  assert.ok(decodedBitmaps.every(b => b.close.mock.callCount() === 1));
+  assert.deepEqual(stream.sent.slice(before), Array.from({length: 24}, (_, i) =>
+    'stream_ack:' + JSON.stringify({seq: 100 + i})), "return each credit once, in arrival order");
 });
 
 test("real Chrome Playwright decodes RIFF....WEBP frames in UnityStageAdapter", async () => {
@@ -1922,8 +2000,128 @@ test("real Chrome Playwright decodes RIFF....WEBP frames in UnityStageAdapter", 
     assert.equal(result.height, 16);
     assert.ok(result.frames >= 1);
     assert.ok(result.px[2] > 200 && result.px[3] > 240, `Expected blue opaque pixel, got ${JSON.stringify(result.px)}`);
-    assert.equal(result.sentBeforeToggle[0], 'stream_mode:{"format":"webp","max_width":540,"fps":24,"quality":68}');
+    assert.equal(result.sentBeforeToggle[0], 'stream_mode:{"format":"webp"}');
     assert.equal(result.sentAfterToggle.at(-1), 'stream_mode:{"format":"qoi"}');
+  } finally {
+    await browser.close();
+  }
+});
+
+test("remote view follows the drawn stage, forwards live listening, and releases pointer and typing", async () => {
+  const browser = await chromium.launch({channel:"chrome", headless:true});
+  try {
+    const page = await browser.newPage();
+    await page.route("http://127.0.0.1/stage-view", route => route.fulfill({
+      contentType:"text/html", body:'<div class="app-shell"></div><textarea id="chat-composer-input"></textarea>',
+    }));
+    await page.goto("http://127.0.0.1/stage-view");
+    await page.addScriptTag({content: await buildTestBundle()});
+    await page.evaluate(bytes => {
+      const {h, render, useAvatarStage, useMobileRemoteMode, TopBar} = window.UnityStageBundle;
+      window.fetch = async () => Response.json({});
+      window.WebSocket = class {
+        static OPEN = 1;
+        readyState = 0;
+        sent = [];
+        constructor(url) {
+          if (url.pathname === "/api/stage/ws") window.control = this;
+          else window.stream = this;
+          queueMicrotask(() => { this.readyState = 1; this.onopen(); });
+        }
+        send(payload) { this.sent.push(payload.startsWith("{") ? JSON.parse(payload) : payload); }
+        close() { this.readyState = 3; this.onclose?.(); }
+      };
+      const manifests = [{id:"test", adapter_id:"unity_stage", available:true, source:"builtin"}];
+      function Harness({available}) {
+        const remote = useMobileRemoteMode({remote:true});
+        window.hook = useAvatarStage({
+          showCutoutLayer:true, avatarAdapterId:remote.resolveAvatarAdapterId("unity_stage"),
+          avatarManifests:available ? manifests : [], studioCutoutUrl:"/portrait.png",
+          appearanceMode:"light", remoteStreamMode:remote.remoteStreamMode,
+        });
+        return h("div", {}, h(TopBar, {
+          sessions:[], isRemoteOrMobile:true, has3dModels:hook.has3dModels,
+          mobileStageEnabled:remote.mobileStageEnabled, onToggleMobileStage:remote.toggleMobileStage,
+          onToggleRemoteStageHd:remote.toggleRemoteStageHd,
+          liveCompanion:{voice:{listeningStage:"listening"}, hideVision:true},
+        }), h("div", {ref:hook.stageContainerRef}));
+      }
+      window.draw = () => stream.onmessage({data:new Uint8Array(bytes).buffer});
+      window.mount = available => render(h(Harness, {available}), document.querySelector(".app-shell"));
+      mount(true);
+    }, Array.from(buildSolidQoi(2, 2, 1, 2, 3, 255)));
+    const toggle = page.locator(".top-stage-saver-toggle");
+    const hd = page.locator(".top-stage-hd-pill");
+    assert.equal(await toggle.textContent(), "省流立绘");
+    assert.equal(await page.evaluate(() => !!window.stream), false);
+    await toggle.click();
+    await page.waitForFunction(() => window.control?.sent.some(m => m.listening_state === "listening"));
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await hd.count(), 0);
+    assert.match(await page.evaluate(() => stream.sent[0]), /"format":"webp"/);
+    await page.evaluate(() => draw());
+    await page.waitForFunction(() => hook.stageStatus.actualAdapterId === "unity_stage");
+    assert.equal(await toggle.textContent(), "3D 舞台");
+    assert.equal(await hd.count(), 1);
+
+    const ends = await page.evaluate(() => {
+      const adapter = hook.avatarAdapterRef.current;
+      control.sent.length = 0;
+      for (const event of ["pointerleave","blur","visibilitychange"]) {
+        adapter.setPointer(.5, .2, false);
+        if (event === "visibilitychange") {
+          Object.defineProperty(document, "hidden", {value:true, configurable:true});
+          document.dispatchEvent(new Event(event));
+          delete document.hidden;
+          document.dispatchEvent(new Event(event));
+        } else if (event === "pointerleave") document.querySelector("canvas").dispatchEvent(new Event(event));
+        else window.dispatchEvent(new Event(event));
+      }
+      return control.sent.filter(m => m.type === "pointer_3d" && m.phase === "end" && !m.active);
+    });
+    assert.equal(ends.length, 3);
+    const gaze = await page.evaluate(async () => {
+      const input = document.querySelector("textarea");
+      const calls = [];
+      const adapter = hook.avatarAdapterRef.current;
+      const pointer = adapter.setPointer.bind(adapter);
+      adapter.setPointer = (...args) => { calls.push(args[2]); pointer(...args); };
+      const timeout = window.setTimeout;
+      let expire;
+      window.setTimeout = (fn, ms, ...args) => {
+        if (ms === 4000) { expire = fn; return 123456; }
+        return timeout(fn, ms, ...args);
+      };
+      input.focus();
+      const move = () => window.dispatchEvent(new PointerEvent("pointermove", {clientX:200,clientY:300}));
+      for (let i = 0; i < 500; i++) move();
+      await new Promise(requestAnimationFrame);
+      input.value = "draft";
+      input.dispatchEvent(new InputEvent("input", {bubbles:true}));
+      move();
+      await new Promise(requestAnimationFrame);
+      expire();
+      move();
+      await new Promise(requestAnimationFrame);
+      window.setTimeout = timeout;
+      return [calls, document.activeElement === input];
+    });
+    assert.deepEqual(gaze, [[false,true,true,false,false], true]);
+
+    await page.evaluate(() => stream.onmessage({data:JSON.stringify({error:"offline"})}));
+    await page.waitForFunction(() => hook.stageStatus.fallbackReason === "offline");
+    assert.equal(await toggle.textContent(), "2D 立绘");
+    assert.equal(await hd.count(), 0);
+    await page.evaluate(() => hook.stageStatus.retryLoad());
+    await page.evaluate(() => draw());
+    await page.waitForFunction(() => hook.stageStatus.actualAdapterId === "unity_stage");
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => hook.stageStatus.fallbackReason), undefined);
+    await page.evaluate(() => mount(false));
+    await page.waitForFunction(() => hook.stageStatus.actualAdapterId === "portrait_2d");
+    assert.equal(await page.evaluate(() => hook.stageStatus.desiredAdapterId), "unity_stage");
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await hd.count(), 0);
   } finally {
     await browser.close();
   }

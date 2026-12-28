@@ -5,6 +5,9 @@ import re
 from dataclasses import dataclass, field
 
 
+PASSIVE_SONG_GUARD = "这轮不演唱，照常聊。不要承诺播放或输出演唱标签。"
+
+
 DECLINE = re.compile(
     r"(?:别|不要|不想|不必|不用|停止|不许|拒绝|先不|不准|禁止|不再|不爱|讨厌).{0,6}(?:唱|哼|听|放歌|点歌|音乐)"
     r"|(?:没(?:有)?|不是|并非|哪有|从没).{0,4}(?:让|叫|说|要|请|想).{0,6}(?:唱|听|哼|放歌)"
@@ -116,6 +119,60 @@ def stated_preferences(history: list[str], names: dict[str, list[str]]) -> dict[
     return choices
 
 
+def song_tags(song):
+    tags = set()
+    for key in ("mood", "scene", "style", "genre", "language", "tags"):
+        values = song.get(key)
+        if isinstance(values, str):
+            values = re.split(r"[,，/、;；|]", values)
+        if isinstance(values, (list, tuple)):
+            tags.update(v.strip().casefold() for v in values if isinstance(v, str) and 2 <= len(v.strip()) <= 32)
+    return tags
+
+
+_AVOID = re.compile(r"(?:避开|不要|(?<!特)别|不想听)(?:再)?(?:唱|听|放)?\s*([^，,。！？!?；;\n]+)")
+
+
+def song_constraints(request, tags):
+    """Separate a local tag veto from a refusal to sing at all."""
+    excluded = set()
+
+    def constraint(match):
+        parts = re.split(r"[、/]|或者|和|或", match[1].casefold())
+        values = {re.sub(r"(?:风格)?(?:的?歌曲?|的)?[吧了]?$", "", part.strip()) for part in parts}
+        known = values.intersection(tags)
+        if known:
+            excluded.update(known)
+            return ""
+        return match[0]
+
+    positive = _AVOID.sub(constraint, request)
+    return (positive.strip(" ，,。；;") if excluded else request), excluded
+
+
+def confirmed_tastes(slots):
+    # Only active user facts from the prompt snapshot. No draft, reflection or assistant inference.
+    for slot in slots:
+        if slot.get("status") != "active" or slot.get("slot_type") not in ("hard_fact", "long_term_trait"):
+            continue
+        text = slot["content"].strip()
+        if text.startswith(("用户", "对方", "听众")):
+            yield "我" + text[2:]
+        elif slot.get("user_locked") and text.startswith("我"):
+            yield text
+
+
+def song_rank(song, turn):
+    """Explicit scene > confirmed taste > spacing. Playback never becomes a taste claim."""
+    sid = song["id"]
+    tags = song_tags(song)
+    positive = _AVOID.sub("", turn.request).casefold()
+    requested = sum(tag in positive for tag in tags - turn.excluded_tags)
+    taste = sum(1 if turn.tag_preferences[tag] else -1 for tag in tags if tag in turn.tag_preferences)
+    spacing = sum(1 / (i + 1) for i, played in enumerate(turn.recent_plays) if played == sid)
+    return (-requested, -int(turn.preferences.get(sid, False)), -taste, spacing)
+
+
 def suitable_for_spontaneous(history: list[str], source: str) -> bool:
     if not history or source not in ("chat", "proactive"):
         return False
@@ -144,6 +201,9 @@ class SongTurn:
     lyric: str = ""
     preferences: dict[str, bool] = field(default_factory=dict)
     previous: dict | None = None
+    recent_plays: list[str] = field(default_factory=list)
+    tag_preferences: dict[str, bool] = field(default_factory=dict)
+    excluded_tags: set[str] = field(default_factory=set)
 
     @property
     def allowed(self) -> bool:

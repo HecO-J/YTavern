@@ -87,6 +87,23 @@ const editor=page=>page.getByRole("dialog",{name:"修改记忆",exact:true});
 const panel=page=>page.getByRole("region",{name:"记忆详情"});
 const openEntry=(page,text)=>record(page,text).locator(".ml-open").click();
 
+test("update filters include the local offsets of both day boundaries, event dates omit them",async t=>{
+  const {page,button,requests}=await fixture(t);
+  await button("筛选").click();
+  await page.getByLabel("更新开始日期").fill("2025-03-09");
+  await page.getByLabel("更新结束日期").fill("2025-11-02");
+  await t.waitFor(()=>assert.equal(requests.at(-1).date_to,"2025-11-02"));
+  const [start,end]=await page.evaluate(()=>[
+    -new Date(2025,2,9).getTimezoneOffset(),-new Date(2025,10,2,23,59,59).getTimezoneOffset(),
+  ]);
+  assert.equal(requests.at(-1).date_from_offset,start||0);
+  assert.equal(requests.at(-1).date_to_offset,end||0);
+  await button("时间轴").click();
+  await t.waitFor(()=>assert.equal(requests.at(-1).view,"timeline"));
+  assert.equal(requests.at(-1).date_from_offset,undefined);
+  assert.equal(requests.at(-1).date_to_offset,undefined);
+});
+
 test("recent changes filter the last action and do not carry it to the timeline",async t=>{
   const {page,button,requests}=await fixture(t);
   await button("最近变化").click();

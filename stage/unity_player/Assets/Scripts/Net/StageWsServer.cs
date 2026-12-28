@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -23,7 +22,7 @@ namespace YousaStage.Net
         private const int AuthTimeoutMs = 5000;
 
         private const string ReadyJson =
-            "{\"type\":\"ready\",\"version\":\"0.1.0\",\"capabilities\":[\"vrm0\",\"vrm1\",\"liltoon\",\"ulipsync\",\"spout\",\"lookdev\"]}";
+            "{\"type\":\"ready\",\"version\":\"0.1.0\",\"capabilities\":[\"vrm0\",\"vrm1\",\"liltoon\",\"ulipsync\",\"spout\",\"lookdev\",\"outfit_ack\",\"set_viewport\"]}";
 
         private readonly int _port;
         private readonly string _expectedToken;
@@ -31,10 +30,40 @@ namespace YousaStage.Net
 
         private TcpListener _listener;
         private Thread _acceptThread;
-        private ClientSession _activeClient;
+        private volatile ClientSession _activeClient;
         private volatile bool _stopped;
 
-        public ConcurrentQueue<string> InboundCommands { get; } = new ConcurrentQueue<string>();
+        private readonly StageCommandQueue<JObject> _commands = new StageCommandQueue<JObject>();
+        private long _sequence;
+        internal event Action PictureSent;
+
+        internal long ActiveGeneration
+        {
+            get { lock (_activeLock) return IsAuthenticated ? _activeClient.Generation : 0; }
+        }
+
+        // A reconnect cannot interleave between validation and side effects.
+        internal bool DispatchNext(long generation, Action<JObject, float> handle)
+        {
+            lock (_activeLock)
+            {
+                if (generation == 0 || generation != ActiveGeneration ||
+                    !_commands.TryDequeue(generation, out JObject cmd, out float peak)) return false;
+                Monitor.PulseAll(_activeLock);
+                handle(cmd, peak);
+                return true;
+            }
+        }
+
+        internal bool IfCurrent(long generation, Action apply)
+        {
+            lock (_activeLock)
+            {
+                if (generation == 0 || generation != ActiveGeneration) return false;
+                apply();
+                return true;
+            }
+        }
 
         public bool IsAuthenticated
         {
@@ -75,12 +104,13 @@ namespace YousaStage.Net
             return client.SendFrame(0x01, utf8, utf8.Length);
         }
 
-        public bool SendBinary(byte[] buffer, int length)
+        public bool SendBinary(long session, ref byte[] buffer, int length)
         {
             ClientSession client = _activeClient;
-            if (client == null || !client.IsOpen || buffer == null || length <= 0) return false;
-            return client.SendFrame(0x02, buffer, length);
+            return client != null && client.Generation == session && client.QueuePicture(ref buffer, length);
         }
+
+        public void DiscardPendingFrame() => _activeClient?.DiscardPicture();
 
         public void Dispose()
         {
@@ -93,6 +123,7 @@ namespace YousaStage.Net
             ClientSession prev;
             lock (_activeLock)
             {
+                _commands.Reset(0);
                 prev = _activeClient;
                 _activeClient = null;
             }
@@ -167,6 +198,11 @@ namespace YousaStage.Net
                         session.CloseWithCode(1001, "Server stopping");
                         return;
                     }
+                    byte[] readyBytes = Encoding.UTF8.GetBytes(ReadyJson);
+                    if (!session.SendFrame(0x01, readyBytes, readyBytes.Length)) return;
+                    session.Generation = ++_sequence;
+                    session.PictureSent = () => PictureSent?.Invoke();
+                    _commands.Reset(session.Generation);
                     previous = _activeClient;
                     _activeClient = session;
                 }
@@ -174,12 +210,6 @@ namespace YousaStage.Net
                 previous?.CloseWithCode(1000, "Superseded by new authenticated session");
 
                 stream.ReadTimeout = Timeout.Infinite;
-
-                byte[] readyBytes = Encoding.UTF8.GetBytes(ReadyJson);
-                if (!session.SendFrame(0x01, readyBytes, readyBytes.Length))
-                {
-                    return;
-                }
 
                 RunAuthenticatedReadLoop(session);
             }
@@ -198,10 +228,11 @@ namespace YousaStage.Net
                     {
                         if (ReferenceEquals(_activeClient, session))
                         {
+                            _commands.Reset(0);
                             _activeClient = null;
                         }
                     }
-                    session.CloseImmediate();
+                    session.FinishReading();
                 }
                 else
                 {
@@ -373,7 +404,32 @@ namespace YousaStage.Net
                 if (opcode == 0x01 && payload != null)
                 {
                     string text = Encoding.UTF8.GetString(payload);
-                    InboundCommands.Enqueue(text);
+                    JObject cmd;
+                    try { cmd = JObject.Parse(text); }
+                    catch (Newtonsoft.Json.JsonException)
+                    {
+                        session.CloseWithCode(1007, "Invalid command JSON");
+                        return;
+                    }
+                    string type = cmd.Value<string>("type");
+                    float blink = 0f;
+                    if (cmd["semantic_weights"] is JObject weights && weights["blink"] is JValue value &&
+                        (value.Type == JTokenType.Float || value.Type == JTokenType.Integer))
+                    {
+                        double sample = value.Value<double>();
+                        if (sample > 0 && !double.IsInfinity(sample)) blink = (float)Math.Min(sample, 1d);
+                    }
+                    // Pause socket reads until the main thread frees control capacity.
+                    // Retry this exact command, unless its session has been retired.
+                    lock (_activeLock)
+                    {
+                        while (!_stopped && session.IsOpen && ReferenceEquals(session, _activeClient))
+                        {
+                            if (_commands.TryEnqueue(session.Generation, type, cmd, payload.Length, blink)) break;
+                            Monitor.Wait(_activeLock, 100);
+                        }
+                        if (!ReferenceEquals(session, _activeClient)) return;
+                    }
                 }
             }
         }
@@ -555,105 +611,183 @@ namespace YousaStage.Net
         private sealed class ClientSession
         {
             private readonly TcpClient _tcp;
-            private readonly object _writeLock = new object();
+            private const int MaxControls = 128;
+            private const int MaxControlBytes = 8 * 1024 * 1024;
+            private readonly object _sendLock = new object();
+            private readonly Queue<Packet> _controls = new Queue<Packet>();
             private readonly byte[] _headerScratch = new byte[10];
+            private int _queuedBytes;
+            private Packet _picture;
+            private byte[] _spare;
+            private volatile bool _closing;
             private volatile bool _closed;
 
+            private struct Packet
+            {
+                public byte Opcode;
+                public byte[] Data;
+                public int Length;
+            }
+
+            public long Generation { get; set; }
+            public Action PictureSent { get; set; }
             public NetworkStream Stream { get; }
-            public bool IsOpen => !_closed && _tcp.Connected;
+            public bool IsOpen => !_closing && !_closed;
 
             public ClientSession(TcpClient tcp, NetworkStream stream)
             {
                 _tcp = tcp;
                 Stream = stream;
+                new Thread(WriteLoop) { IsBackground = true, Name = "YousaStage-WsWriter" }.Start();
             }
 
+            // Text and protocol payloads are immutable once enqueued. Never drop
+            // an acknowledgement silently: retire a peer that exhausts the budget.
             public bool SendFrame(byte opcode, byte[] data, int length)
             {
-                if (_closed) return false;
-                lock (_writeLock)
+                lock (_sendLock)
                 {
-                    if (_closed) return false;
-                    try
+                    if (!IsOpen) return false;
+                    if (_controls.Count >= MaxControls || length > MaxControlBytes - _queuedBytes)
                     {
-                        int hdrLen;
-                        _headerScratch[0] = (byte)(0x80 | (opcode & 0x0f));
-                        if (length <= 125)
-                        {
-                            _headerScratch[1] = (byte)length;
-                            hdrLen = 2;
-                        }
-                        else if (length <= 65535)
-                        {
-                            _headerScratch[1] = 126;
-                            _headerScratch[2] = (byte)(length >> 8);
-                            _headerScratch[3] = (byte)length;
-                            hdrLen = 4;
-                        }
-                        else
-                        {
-                            _headerScratch[1] = 127;
-                            ulong ulen = (ulong)length;
-                            for (int i = 0; i < 8; i++)
-                            {
-                                _headerScratch[2 + i] = (byte)(ulen >> (56 - (i * 8)));
-                            }
-                            hdrLen = 10;
-                        }
-
-                        Stream.Write(_headerScratch, 0, hdrLen);
-                        if (length > 0 && data != null)
-                        {
-                            Stream.Write(data, 0, length);
-                        }
-                        Stream.Flush();
-                        return true;
-                    }
-                    catch (Exception)
-                    {
-                        _closed = true;
+                        CloseWithCode(1013, "Control queue full");
                         return false;
                     }
+                    _controls.Enqueue(new Packet { Opcode = opcode, Data = data, Length = length });
+                    _queuedBytes += length;
+                    Monitor.Pulse(_sendLock);
+                    return true;
                 }
+            }
+
+            // Transfer ownership instead of copying multi-megabyte frames. Only a
+            // superseded or fully written buffer can return to the QOI encoder.
+            public bool QueuePicture(ref byte[] buffer, int length)
+            {
+                if (buffer == null || length <= 0 || length > buffer.Length) return false;
+                lock (_sendLock)
+                {
+                    if (!IsOpen) return false;
+                    byte[] reusable = _picture.Data ?? _spare;
+                    if (_picture.Data == null) _spare = null;
+                    _picture = new Packet { Opcode = 0x02, Data = buffer, Length = length };
+                    buffer = reusable;
+                    Monitor.Pulse(_sendLock);
+                    return true;
+                }
+            }
+
+            public void DiscardPicture()
+            {
+                lock (_sendLock)
+                {
+                    if (_picture.Data != null) _spare = _picture.Data;
+                    _picture = default;
+                }
+            }
+
+            private void WriteLoop()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        Packet packet;
+                        lock (_sendLock)
+                        {
+                            while (!_closed && _controls.Count == 0 && _picture.Data == null)
+                                Monitor.Wait(_sendLock);
+                            if (_closed) return;
+                            if (_controls.Count != 0)
+                            {
+                                packet = _controls.Dequeue();
+                                _queuedBytes -= packet.Length;
+                            }
+                            else
+                            {
+                                packet = _picture;
+                                _picture = default;
+                            }
+                        }
+                        WriteFrame(packet.Opcode, packet.Data, packet.Length);
+                        if (packet.Opcode == 0x08) return;
+                        if (packet.Opcode == 0x02)
+                        {
+                            lock (_sendLock) _spare = packet.Data;
+                            PictureSent?.Invoke();
+                        }
+                    }
+                }
+                catch (Exception) { /* Socket closed, timed out, or disconnected. */ }
+                finally
+                {
+                    _closed = true;
+                    try { _tcp.Close(); } catch (Exception) { }
+                }
+            }
+
+            private void WriteFrame(byte opcode, byte[] data, int length)
+            {
+                int hdrLen;
+                _headerScratch[0] = (byte)(0x80 | (opcode & 0x0f));
+                if (length <= 125)
+                {
+                    _headerScratch[1] = (byte)length;
+                    hdrLen = 2;
+                }
+                else if (length <= 65535)
+                {
+                    _headerScratch[1] = 126;
+                    _headerScratch[2] = (byte)(length >> 8);
+                    _headerScratch[3] = (byte)length;
+                    hdrLen = 4;
+                }
+                else
+                {
+                    _headerScratch[1] = 127;
+                    ulong ulen = (ulong)length;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        _headerScratch[2 + i] = (byte)(ulen >> (56 - (i * 8)));
+                    }
+                    hdrLen = 10;
+                }
+
+                Stream.Write(_headerScratch, 0, hdrLen);
+                if (length > 0 && data != null)
+                {
+                    Stream.Write(data, 0, length);
+                }
+                Stream.Flush();
             }
 
             public void CloseWithCode(ushort code, string reason)
             {
-                if (_closed) return;
-                lock (_writeLock)
+                lock (_sendLock)
                 {
-                    if (_closed) return;
-                    try
-                    {
-                        byte[] reasonBytes = string.IsNullOrEmpty(reason) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(reason);
-                        int payloadLen = Math.Min(125, 2 + reasonBytes.Length);
-                        byte[] closePayload = new byte[payloadLen];
-                        closePayload[0] = (byte)(code >> 8);
-                        closePayload[1] = (byte)code;
-                        if (payloadLen > 2)
-                        {
-                            Buffer.BlockCopy(reasonBytes, 0, closePayload, 2, payloadLen - 2);
-                        }
-                        _headerScratch[0] = 0x88;
-                        _headerScratch[1] = (byte)payloadLen;
-                        Stream.Write(_headerScratch, 0, 2);
-                        Stream.Write(closePayload, 0, payloadLen);
-                        Stream.Flush();
-                    }
-                    catch (Exception)
-                    {
-                    }
-                    finally
-                    {
-                        _closed = true;
-                        try { _tcp.Close(); } catch (Exception) { }
-                    }
+                    if (!IsOpen) return;
+                    _closing = true;
+                    byte[] reasonBytes = Encoding.UTF8.GetBytes(reason ?? string.Empty);
+                    byte[] payload = new byte[Math.Min(125, 2 + reasonBytes.Length)];
+                    payload[0] = (byte)(code >> 8);
+                    payload[1] = (byte)code;
+                    Buffer.BlockCopy(reasonBytes, 0, payload, 2, payload.Length - 2);
+                    _picture = default;
+                    _controls.Clear();
+                    _queuedBytes = payload.Length;
+                    _controls.Enqueue(new Packet { Opcode = 0x08, Data = payload, Length = payload.Length });
+                    Monitor.Pulse(_sendLock);
                 }
             }
 
-            public void CloseImmediate()
+            public void FinishReading()
             {
-                _closed = true;
+                lock (_sendLock)
+                {
+                    if (_closing) return; // Writer will send the close frame, then dispose the socket.
+                    _closed = true;
+                    Monitor.Pulse(_sendLock);
+                }
                 try { _tcp.Close(); } catch (Exception) { }
             }
         }

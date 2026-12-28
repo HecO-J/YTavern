@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import errno
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / ".runtime/songs"
@@ -21,7 +25,9 @@ DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
 DEREVERB_CONFIG = "dereverb_mel_band_roformer_anvuew.yaml"
 
 
-def worker_env(runtime: Path = RUNTIME) -> dict[str, str]:
+def worker_env(runtime: Path = RUNTIME, *, pinned: bool = False) -> dict[str, str]:
+    if not pinned:
+        runtime = active_runtime(runtime)
     env = os.environ.copy()
     for key in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"):
         env.pop(key, None)
@@ -91,8 +97,35 @@ def _ensure_ffmpeg_bin(runtime: Path, python: Path, env: dict[str, str]) -> None
         pass
 
 
-def python_exe(runtime: Path = RUNTIME) -> Path:
-    return runtime / ("venv/Scripts/python.exe" if os.name == "nt" else "venv/bin/python")
+def _manifest(runtime: Path) -> dict:
+    try:
+        data = json.loads((runtime / MANIFEST_NAME).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def active_runtime(runtime: Path, data: dict | None = None) -> Path:
+    """Resolve a published generation once. Legacy installations live directly under runtime."""
+    if data is None:
+        data = _manifest(runtime)
+    name = data.get("generation")
+    if name is None:
+        return runtime
+    if not isinstance(name, str) or not re.fullmatch("[0-9a-f]{32}", name):
+        raise ValueError("歌本组件版本目录无效")
+    directory = runtime / "versions" / name
+    if directory.resolve() != runtime.resolve() / "versions" / name:
+        raise ValueError("歌本组件版本目录不能使用链接")
+    return directory
+
+
+def _python(directory: Path) -> Path:
+    return directory / ("venv/Scripts/python.exe" if os.name == "nt" else "venv/bin/python")
+
+
+def python_exe(runtime: Path = RUNTIME, *, pinned: bool = False) -> Path:
+    return _python(runtime if pinned else active_runtime(runtime))
 
 
 def detect_nvidia_gpu() -> bool:
@@ -111,58 +144,41 @@ def detect_nvidia_gpu() -> bool:
         return False
 
 
+def _installed_metadata(runtime: Path) -> dict:
+    data = _manifest(runtime)
+    marker = runtime / "ready"
+    if ("engines" not in data or "device" not in data) and marker.is_file():
+        lines = marker.read_text(encoding="ascii", errors="ignore").split()
+        # A legacy reader can straddle both atomic replacements. If the marker
+        # is already new, the generation manifest must now be available too.
+        data = _manifest(runtime)
+        data.setdefault("device", "cuda" if "cuda" in lines else "cpu")
+        data.setdefault("engines", ["roformer", "demucs"] if "roformer" in lines else ["demucs"])
+        if "roformer" in data["engines"]:
+            data.setdefault("roformer_model", ROFORMER_MODEL)
+    return data
+
+
 def read_runtime_manifest(runtime: Path = RUNTIME) -> dict:
-    """Inspect .runtime/songs and report installed engines, device, and whether upgrade is available."""
-    exe_ok = python_exe(runtime).is_file()
-    manifest_path = runtime / MANIFEST_NAME
-    if exe_ok and manifest_path.is_file():
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            engines = [str(e) for e in (data.get("engines") or []) if str(e)]
-            device = "cuda" if data.get("device") == "cuda" else "cpu"
-            dereverb_file = runtime / "models" / DEREVERB_MODEL
-            dereverb_installed = bool(
-                data.get("dereverb_installed", False)
-                or (dereverb_file.is_file() and dereverb_file.stat().st_size > 1_000_000)
-            )
-            return {
-                "installed": bool(engines),
-                "device": device,
-                "engines": engines,
-                "roformer_model": str(data.get("roformer_model") or ""),
-                "dereverb_installed": dereverb_installed,
-                "dereverb_model": str(data.get("dereverb_model") or (DEREVERB_MODEL if dereverb_installed else "")),
-                "lyrics_installed": bool(data.get("lyrics_installed", False)),
-                "upgrade_available": "roformer" not in engines,
-            }
-        except (OSError, ValueError):
-            pass
-
-    ready_path = runtime / "ready"
-    if exe_ok and ready_path.is_file():
-        lines = [ln.strip() for ln in ready_path.read_text(encoding="ascii", errors="ignore").splitlines() if ln.strip()]
-        device = "cuda" if "cuda" in lines else "cpu"
-        engines = ["roformer", "demucs"] if "roformer" in lines else ["demucs"]
-        return {
-            "installed": True,
-            "device": device,
-            "engines": engines,
-            "roformer_model": ROFORMER_MODEL if "roformer" in engines else "",
-            "dereverb_installed": False,
-            "dereverb_model": "",
-            "lyrics_installed": False,
-            "upgrade_available": "roformer" not in engines,
-        }
-
+    """Use one snapshot for the interpreter, assets, and both sets of installed capabilities."""
+    data = _installed_metadata(runtime)
+    directory = active_runtime(runtime, data)
+    if not _python(directory).is_file():
+        data = {}
+    engines = [str(e) for e in (data.get("engines") or []) if str(e)]
+    dereverb = bool(engines) and dereverb_ready(directory / "models", data)
     return {
-        "installed": False,
-        "device": None,
-        "engines": [],
-        "roformer_model": "",
-        "dereverb_installed": False,
-        "dereverb_model": "",
-        "lyrics_installed": False,
-        "upgrade_available": False,
+        "installed": bool(engines),
+        "generation": data.get("generation"),
+        "device": ("cuda" if data.get("device") == "cuda" else "cpu") if data else None,
+        "engines": engines,
+        "roformer_model": str(data.get("roformer_model") or ""),
+        "dereverb_installed": dereverb,
+        "dereverb_model": DEREVERB_MODEL if dereverb else "",
+        "lyrics_installed": bool(data.get("lyrics_installed", False)),
+        "asr_model": str(data.get("asr_model") or ""),
+        "aligner_model": str(data.get("aligner_model") or ""),
+        "upgrade_available": bool(engines) and "roformer" not in engines,
     }
 
 
@@ -172,6 +188,39 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+@lru_cache(maxsize=32)
+def _cached_sha256(path: Path, identity: tuple[int, ...]) -> str:
+    # Status is polled frequently. Rehash on replacement or mutation.
+    return _sha256_file(path)
+
+
+def dereverb_ready(models: Path, data: dict | None = None) -> bool:
+    if data is None:
+        data = _manifest(models.parent)
+    try:
+        weight, config = models / DEREVERB_MODEL, models / DEREVERB_CONFIG
+        for asset, key, minimum in ((weight, "dereverb_sha256", 10_000_000),
+                                    (config, "dereverb_config_sha256", 200)):
+            st = asset.stat()
+            if not asset.is_file() or st.st_size < minimum:
+                return False
+            expected = data.get(key)
+            if expected:
+                identity = st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+                if _cached_sha256(asset, identity) != expected:
+                    return False
+            elif asset == weight:
+                # Pre-checksum files have no trusted baseline. Repair with an offline load check.
+                return False
+        if config.stat().st_size > 1_048_576:
+            return False
+        text = config.read_text(encoding="utf-8-sig")
+        return all(re.search(rf"^{section}:[ \t]*(?:#.*)?$", text, re.M)
+                   for section in ("audio", "model", "inference"))
+    except (OSError, UnicodeError):
+        return False
 
 
 def _lock_install(file, *, wait: bool) -> None:
@@ -252,8 +301,14 @@ def _download_dereverb_model(python: Path, env: dict[str, str], models_dir: Path
     models_dir.mkdir(parents=True, exist_ok=True)
     model_file = models_dir / DEREVERB_MODEL
     yaml_file = models_dir / DEREVERB_CONFIG
-    if model_file.is_file() and model_file.stat().st_size > 1_000_000 and yaml_file.is_file():
-        return True, _sha256_file(model_file)
+    def verified_sha():
+        if not model_file.is_file() or not yaml_file.is_file():
+            return ""
+        sha = _sha256_file(model_file)
+        return sha if dereverb_ready(models_dir, {"dereverb_sha256": sha}) else ""
+
+    if sha := verified_sha():
+        return True, sha
 
     # First try direct mirror download for ckpt + yaml (much faster than raw HF in mainland China).
     dl_script = f"""import urllib.request
@@ -303,55 +358,181 @@ if not (ok_cfg and ok_ckpt):
         dict(env),
     ]
     for candidate_env in mirror_envs:
+        # These are staged copies only. A partial/bad previous download must not
+        # cause the downloader's "already present" shortcut to suppress repair.
+        model_file.unlink(missing_ok=True)
+        yaml_file.unlink(missing_ok=True)
         proc = subprocess.run([python, "-I", "-B", "-c", dl_script], env=candidate_env, check=False)
-        if proc.returncode == 0 and model_file.is_file() and model_file.stat().st_size > 1_000_000 and yaml_file.is_file():
-            return True, _sha256_file(model_file)
+        if proc.returncode == 0 and (sha := verified_sha()):
+            return True, sha
     return False, ""
+
+
+def _atomic_write(path: Path, payload: bytes) -> None:
+    temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temp.write_bytes(payload)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _write_manifest(directory: Path, data: dict) -> None:
+    _atomic_write(directory / MANIFEST_NAME,
+                  (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def pin_worker_directory(runtime: Path, directory: Path) -> Path | None:
+    """Register before spawning, then check that publication did not race registration."""
+    if directory == runtime:
+        return None  # An installer never removes the original legacy directory.
+    marker = directory / f"worker-{uuid4().hex}.in-use"
+    marker.touch(exist_ok=False)
+    try:
+        if active_runtime(runtime) != directory:
+            raise RuntimeError("歌本组件已升级，请重试")
+    except BaseException:
+        marker.unlink(missing_ok=True)
+        raise
+    return marker
+
+
+def _collect_retired(runtime: Path, previous: Path) -> None:
+    """Only collect directories this installer retired after a successful switch."""
+    try:
+        if previous != runtime:
+            (previous / ".retired").touch()
+        for marker in (runtime / "versions").glob("*/.retired"):
+            old = marker.parent
+            if (not re.fullmatch("[0-9a-f]{32}", old.name)
+                    or old.resolve() != runtime.resolve() / "versions" / old.name
+                    or old == active_runtime(runtime) or any(old.glob("worker-*.in-use"))):
+                continue
+            # A running queue retains its old directory until the next upgrade.
+            shutil.rmtree(old)
+    except (OSError, ValueError):
+        # Locked files must not turn a completed, verified install into a reported failure.
+        print("旧版歌本组件仍在使用，稍后再清理")
+
+
+def _check_runtime(directory: Path, manifest: dict) -> None:
+    """Load the real workers offline, on CPU, with no input jobs. Verify preserved components too."""
+    python = _python(directory)
+    if not python.is_file():
+        raise RuntimeError("歌本组件缺少 Python 环境")
+    env = worker_env(directory)
+    env["CUDA_VISIBLE_DEVICES"] = "-1"
+    probes = [("separate_vocals.py", ["--engine", name]) for name in manifest["engines"]]
+    if manifest.get("dereverb_installed"):
+        if not dereverb_ready(directory / "models", manifest):
+            raise RuntimeError("去混响模型或配置校验失败")
+        probes.append(("separate_vocals.py", ["--engine", "dereverb"]))
+    if manifest.get("lyrics_installed"):
+        probes.extend(("lyrics_worker.py", ["--task", task, "--asr-model", manifest["asr_model"]])
+                      for task in ("transcribe", "align"))
+    for script, args in probes:
+        subprocess.run([python, "-I", "-B", "-X", "utf8", ROOT / "tools/songs" / script,
+                        "--batch-stdio", "--device", "cpu", "--models-dir", directory / "models", *args],
+                       stdin=subprocess.DEVNULL, env=env, cwd=directory, timeout=600, check=True)
+
+
+@contextmanager
+def staged_runtime(runtime: Path):
+    """The install lock serializes writers. One manifest replace switches all new readers.
+
+    Build at the final path because venv launchers may embed it. Never hardlink mutable pip
+    packages or downloads to the running generation. Existing workers keep their old paths.
+    """
+    data = _installed_metadata(runtime)
+    previous = active_runtime(runtime, data)
+    data.pop("generation", None)
+    name = uuid4().hex
+    directory = active_runtime(runtime, {"generation": name})
+    directory.mkdir(parents=True)
+    committed = False
+    try:
+        def ignore_caches(folder, names):
+            return {"hf", "modelscope"} if Path(folder) == previous / "models" else set()
+
+        for component in ("venv", "models", "bin"):
+            source = previous / component
+            if source.is_dir():
+                # Exclude download caches, but keep torch hub and all offline model files.
+                shutil.copytree(source, directory / component, symlinks=(component == "venv"), ignore=ignore_caches)
+        data.setdefault("schema", 2)
+        data.setdefault("engines", [])
+        if not dereverb_ready(directory / "models", data):
+            data.update(dereverb_installed=False, dereverb_model="", dereverb_sha256="", dereverb_config_sha256="")
+            for asset in (DEREVERB_MODEL, DEREVERB_CONFIG):
+                (directory / "models" / asset).unlink(missing_ok=True)
+        yield directory, data
+        _write_manifest(directory, data)
+        _check_runtime(directory, data)
+
+        # Commit the interpreter and its capabilities together. Legacy readers
+        # must not see a new ready marker while the old generation is active.
+        _write_manifest(runtime, {**data, "generation": name})
+        committed = True
+        if data["engines"]:
+            try:
+                _atomic_write(runtime / "ready", f"{data['engines'][0]}\n{data['device']}\n".encode("ascii"))
+            except OSError:
+                print("歌本组件已安装，旧版兼容标记更新失败")
+        _collect_retired(runtime, previous)
+    finally:
+        if not committed:
+            shutil.rmtree(directory)
+
+
+def _record_dereverb(models: Path, manifest: dict, sha: str) -> None:
+    manifest.update(dereverb_installed=True, dereverb_model=DEREVERB_MODEL, dereverb_sha256=sha,
+                    dereverb_config_sha256=_sha256_file(models / DEREVERB_CONFIG))
+    if not dereverb_ready(models, manifest):
+        raise RuntimeError("去混响模型或配置校验失败")
 
 
 def install_dereverb_only(*, runtime: Path = RUNTIME) -> None:
     """Install only the BS-RoFormer De-Reverb model into an existing separation runtime."""
-    env = worker_env(runtime)
-    python = python_exe(runtime)
-    if not python.is_file():
+    if not read_runtime_manifest(runtime)["installed"]:
         raise RuntimeError("请先安装人声分离组件")
-    models_dir = runtime / "models"
-    _ensure_ffmpeg_bin(runtime, python, env)
-    ok, sha = _download_dereverb_model(python, env, models_dir)
-    if not ok:
-        raise RuntimeError("去混响模型下载失败，请检查网络后重试")
-    manifest_path = runtime / MANIFEST_NAME
-    manifest = {}
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = {}
-    manifest["dereverb_installed"] = True
-    manifest["dereverb_model"] = DEREVERB_MODEL
-    manifest["dereverb_sha256"] = sha
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with staged_runtime(runtime) as (candidate, manifest):
+        env = worker_env(candidate)
+        python = _python(candidate)
+        models_dir = candidate / "models"
+        # An original HTDemucs-only venv predates audio-separator.
+        probe = subprocess.run([python, "-I", "-B", "-c", "from audio_separator.separator import Separator"],
+                               env=env, check=False)
+        if probe.returncode:
+            _install_audio_separator(python, env, manifest["device"])
+        _ensure_ffmpeg_bin(candidate, python, env)
+        ok, sha = _download_dereverb_model(python, env, models_dir)
+        if not ok:
+            raise RuntimeError("去混响模型下载失败，请检查网络后重试")
+        _record_dereverb(models_dir, manifest, sha)
     print(f"清唱去混响模型已就绪（{DEREVERB_MODEL}）")
 
 
 def main(device: str = "auto", *, runtime: Path = RUNTIME) -> None:
     resolved_device = ("cuda" if detect_nvidia_gpu() else "cpu") if device == "auto" else device
+    with staged_runtime(runtime) as (candidate, manifest):
+        _prepare(candidate, manifest, resolved_device)
+    print(f"人声分离环境已就绪（引擎: {', '.join(manifest['engines'])}，设备: {manifest['device']}）")
+
+
+def _install_audio_separator(python: Path, env: dict, device: str) -> None:
+    sep_pkg = "audio-separator[gpu]" if device == "cuda" else "audio-separator[cpu]"
+    _pip_install_with_mirrors(
+        python, env, ["numpy<2", "soundfile", "demucs==4.0.1", sep_pkg],
+        index_urls=["https://mirrors.aliyun.com/pypi/simple/", "https://pypi.org/simple/"],
+    )
+
+
+def _prepare(runtime: Path, manifest: dict, resolved_device: str) -> None:
     env = worker_env(runtime)
     python = python_exe(runtime)
     if not python.is_file():
         subprocess.run([sys.executable, "-I", "-B", "-m", "venv", runtime / "venv"], env=env, check=True)
-    pip = [python, "-I", "-B", "-m", "pip", "install", "--no-input", "--no-compile"]
     build = "cu121" if resolved_device == "cuda" else "cpu"
-    marker = runtime / "ready"
-    manifest_path = runtime / MANIFEST_NAME
-    prev_manifest = {}
-    if manifest_path.is_file():
-        try:
-            prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            prev_manifest = {}
-    marker.unlink(missing_ok=True)
-    manifest_path.unlink(missing_ok=True)
 
     _pip_install_with_mirrors(
         python,
@@ -362,16 +543,7 @@ def main(device: str = "auto", *, runtime: Path = RUNTIME) -> None:
             f"https://download.pytorch.org/whl/{build}",
         ],
     )
-    sep_pkg = "audio-separator[gpu]" if resolved_device == "cuda" else "audio-separator[cpu]"
-    _pip_install_with_mirrors(
-        python,
-        env,
-        ["numpy<2", "soundfile", "demucs==4.0.1", sep_pkg],
-        index_urls=[
-            "https://mirrors.aliyun.com/pypi/simple/",
-            "https://pypi.org/simple/",
-        ],
-    )
+    _install_audio_separator(python, env, resolved_device)
 
     if resolved_device == "cuda":
         cuda_check = subprocess.run(
@@ -391,25 +563,21 @@ def main(device: str = "auto", *, runtime: Path = RUNTIME) -> None:
     models_dir = runtime / "models"
     _ensure_ffmpeg_bin(runtime, python, env)
     roformer_ok, roformer_sha = _download_roformer_model(python, env, models_dir)
+    if not roformer_ok and manifest["engines"]:
+        raise RuntimeError("RoFormer 升级失败，已保留现有分离组件")
     dereverb_ok, dereverb_sha = _download_dereverb_model(python, env, models_dir)
+    if dereverb_ok:
+        _record_dereverb(models_dir, manifest, dereverb_sha)
+    elif manifest.get("dereverb_installed"):
+        raise RuntimeError("去混响模型升级失败，已保留现有分离组件")
     engines = ["roformer", "demucs"] if roformer_ok else ["demucs"]
-    manifest = {
+    manifest.update({
         "schema": 2,
         "device": resolved_device,
         "engines": engines,
         "roformer_model": ROFORMER_MODEL if roformer_ok else "",
         "roformer_sha256": roformer_sha,
-        "dereverb_installed": dereverb_ok,
-        "dereverb_model": DEREVERB_MODEL if dereverb_ok else "",
-        "dereverb_sha256": dereverb_sha,
-        "lyrics_installed": bool(prev_manifest.get("lyrics_installed", False)),
-    }
-    for key in ("asr_model", "aligner_model"):
-        if prev_manifest.get(key):
-            manifest[key] = prev_manifest[key]
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    marker.write_text(f"{engines[0]}\n{resolved_device}\n", encoding="ascii")
-    print(f"人声分离环境已就绪（引擎: {', '.join(engines)}，设备: {resolved_device}）")
+    })
 
 
 if __name__ == "__main__":

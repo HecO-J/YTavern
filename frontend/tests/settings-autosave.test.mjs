@@ -40,7 +40,10 @@ for (const edit of [
     const dialog = page.getByRole("dialog", {name: "设置"});
     for (const close of [false, true]) {
       await selectSettingsTab(page, edit.tab);
-      if (edit.tab === "memory") await dialog.locator("summary").filter({hasText: "高级记忆设置"}).click();
+      if (edit.tab === "memory") {
+        const summary = dialog.locator("summary").filter({hasText: "高级记忆设置"});
+        if (!await summary.evaluate(el => el.closest("details").open)) await summary.click();
+      }
       const field = dialog.getByLabel(edit.label);
       const value = close ? edit.beforeClose : edit.beforeLeave;
       await field.fill(String(value));

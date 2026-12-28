@@ -10,9 +10,16 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from backend.storage.repositories.playback import has_pending_playback, settle_disconnected, update_playback
 from backend.storage.db import TavernDB, utc_now_iso
+from backend.storage.history import VISIBLE_SWIPE_ID, visible_swipe
 from backend.storage.repositories.primary_timeline import require_latest_round
-from backend.storage.repositories.promise_delivery import resolve_on_reply
-from backend.storage.repositories.session_repo import require_writable_branch
+from backend.storage.repositories.promise_delivery import invalidate_fast_reminder, resolve_on_reply
+from backend.storage.repositories.session_repo import LibraryConflict, require_writable_branch
+
+
+def _select_swipe(conn: sqlite3.Connection, msg: sqlite3.Row, target: int, now: str) -> None:
+    conn.execute("UPDATE messages SET active_swipe_index = ?, updated_at = ? WHERE id = ?", (target, now, msg["id"]))
+    if int(msg["seq"]) == 0:
+        conn.execute("UPDATE sessions SET greeting_index = ?, updated_at = ? WHERE id = ?", (target, now, msg["session_id"]))
 
 
 def _invalidate_archives(conn: sqlite3.Connection, msg: sqlite3.Row, *, truncate: bool = False) -> None:
@@ -27,7 +34,7 @@ def _invalidate_archives(conn: sqlite3.Connection, msg: sqlite3.Row, *, truncate
 
 
 class MessageRepository:
-    def __init__(self, db: TavernDB, *, on_change: Optional[Callable[[str], Any]] = None) -> None:
+    def __init__(self, db: TavernDB, *, on_change: Optional[Callable[[str, str], Any]] = None) -> None:
         self.db = db
         # Revoke the old producer under the same writer lock as the user's edit.
         self._on_change = on_change
@@ -44,8 +51,8 @@ class MessageRepository:
     def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
         with self.db.connect() as conn:
             row = conn.execute(
-                """SELECT m.*, s.display_text AS active_text FROM messages m
-                   LEFT JOIN swipes s ON s.message_id = m.id AND s.swipe_index = m.active_swipe_index
+                f"""SELECT m.*, s.display_text AS active_text FROM messages m
+                   LEFT JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
                    WHERE m.id = ?""", (message_id,),
             ).fetchone()
             return dict(row) if row else None
@@ -79,7 +86,7 @@ class MessageRepository:
         with self.write_transaction(connection) as conn:
             require_writable_branch(conn, session_id, branch_id)
             if user_text.strip() or attachments:
-                resolve_on_reply(conn, session_id, branch_id, now)
+                resolve_on_reply(conn, session_id, branch_id, now, user_text)
             conn.execute("UPDATE sessions SET last_user_interaction_at = ? WHERE id = ?", (now, session_id))
             mx_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), -1) AS mx FROM messages WHERE session_id = ? AND branch_id = ?",
@@ -115,6 +122,9 @@ class MessageRepository:
                 """,
                 (assist_sw_id, assist_msg_id, model_id, now),
             )
+            if user_text.strip():
+                conn.execute("INSERT INTO pending_reminder_capture(assistant_id,source_id) VALUES(?,?)",
+                             (assist_msg_id, user_msg_id))
         return user_msg_id, assist_msg_id, assist_sw_id
 
     def unanswered_count(self, session_id: str, branch_id: str, *, connection: Optional[sqlite3.Connection] = None) -> int:
@@ -169,12 +179,16 @@ class MessageRepository:
                     AND display_text='' AND raw_content='' AND playback_pending_json=''""", (message_id,))
                 # A retry after an empty failure fills that same position. Give
                 # it a fresh identity so late packets cannot modify this turn.
-                replaced = conn.execute("""UPDATE swipes SET id=?,created_at=?,reply_status='',model_id=?
+                replaced = conn.execute("""DELETE FROM swipes
                     WHERE message_id=? AND swipe_index=? AND raw_content='' AND display_text=''
                       AND thought_text='' AND playback_pending_json='' AND attachments_json IN ('[]','')
                       AND NOT EXISTS (SELECT 1 FROM speech_segments WHERE swipe_id=swipes.id)""",
-                    (swipe_id, now, model_id, message_id, msg["active_swipe_index"]))
+                    (message_id, msg["active_swipe_index"]))
                 if replaced.rowcount:
+                    # Receipts cascade on DELETE only. A retry starts with clean usage and status.
+                    conn.execute("""INSERT INTO swipes(id,message_id,swipe_index,model_id,created_at)
+                                    VALUES(?,?,?,?,?)""",
+                                 (swipe_id, message_id, msg["active_swipe_index"], model_id, now))
                     return swipe_id, msg["active_swipe_index"]
             else:
                 _invalidate_archives(conn, msg)
@@ -268,6 +282,8 @@ class MessageRepository:
                 pending = json.loads(msg["playback_pending_json"])
                 pending["final"] = last_voice_segment
                 update_playback(conn, swipe_id, pending)
+            if display_text.strip() or raw_content.strip():
+                conn.execute("DELETE FROM pending_reminder_capture WHERE assistant_id=?", (msg["id"],))
             return True
 
     @contextmanager
@@ -377,26 +393,26 @@ class MessageRepository:
                 return None
             require_writable_branch(conn, msg["session_id"], msg["branch_id"])
             require_latest_round(conn, msg)
-            swipes = conn.execute("""SELECT swipe_index FROM swipes WHERE message_id = ?
-                                    AND reply_status!='regenerating' ORDER BY swipe_index ASC""", (message_id,)).fetchall()
-            if not swipes:
+            indices = [row[0] for row in conn.execute(
+                "SELECT swipe_index FROM swipes WHERE message_id = ? AND reply_status!='regenerating' "
+                "ORDER BY swipe_index", (message_id,))]
+            if not indices:
                 raise ValueError("无可用版本")
-            total = len(swipes)
+            total = len(indices)
             cur_idx = int(msg["active_swipe_index"])
+            # Stored keys can have gaps. Step by visible position, but persist the real key.
             if swipe_index is not None:
-                target = swipe_index % total
-            elif delta is not None:
-                target = (cur_idx + delta) % total
+                target = swipe_index if swipe_index in indices else indices[swipe_index % total]
             else:
-                target = cur_idx
+                position = indices.index(cur_idx) if cur_idx in indices else 0
+                target = indices[(position + (delta or 0)) % total]
             if target != cur_idx:
+                if msg["role"] == "user":
+                    invalidate_fast_reminder(conn, message_id)
                 _invalidate_archives(conn, msg)
-            now = utc_now_iso()
-            conn.execute("UPDATE messages SET active_swipe_index = ?, updated_at = ? WHERE id = ?", (target, now, message_id))
-            if int(msg["seq"]) == 0:
-                conn.execute("UPDATE sessions SET greeting_index = ?, updated_at = ? WHERE id = ?", (target, now, msg["session_id"]))
+            _select_swipe(conn, msg, target, utc_now_iso())
             if self._on_change:
-                self._on_change(msg["session_id"])
+                self._on_change(msg["session_id"], msg["branch_id"])
             return {"session_id": str(msg["session_id"]), "branch_id": str(msg["branch_id"]),
                     "active_swipe_index": target, "total_swipes": total}
 
@@ -407,6 +423,9 @@ class MessageRepository:
         raw_content: Optional[str] = None,
         thought_text: Optional[str] = None,
         is_hidden: Optional[bool] = None,
+        expected_swipe_id: Optional[str] = None,
+        expected_text: Optional[str] = None,
+        expected_thought: Optional[str] = None,
         strip_fn: Optional[Callable[[str], str]] = None,
     ) -> Optional[str]:
         """更新消息可见性或文本，返回 session_id（不存在返回 None）。"""
@@ -422,27 +441,39 @@ class MessageRepository:
             if is_hidden is not None:
                 conn.execute("UPDATE messages SET is_hidden = ?, updated_at = ? WHERE id = ?", (1 if is_hidden else 0, now, message_id))
             if raw_content is not None or thought_text is not None:
-                sw = conn.execute(
-                    "SELECT * FROM swipes WHERE message_id = ? AND swipe_index = ?",
-                    (message_id, int(msg["active_swipe_index"])),
-                ).fetchone()
-                if sw:
-                    new_raw = raw_content if raw_content is not None else str(sw["raw_content"])
-                    raw_changed = raw_content is not None and new_raw != str(sw["raw_content"])
-                    disp = (strip_fn(new_raw) if strip_fn else new_raw) if raw_changed else str(sw["display_text"])
-                    new_thought = thought_text if thought_text is not None else str(sw["thought_text"])
-                    conn.execute(
-                        "UPDATE swipes SET raw_content = ?, display_text = ?, thought_text = ? WHERE id = ?",
-                        (new_raw, disp, new_thought, sw["id"]),
-                    )
-                    if raw_changed:
-                        changed = True
-                        conn.execute("UPDATE swipes SET playback_pending_json='',reply_status='' WHERE id=?", (sw["id"],))
-                        conn.execute("DELETE FROM speech_segments WHERE swipe_id = ?", (sw["id"],))
+                # Older clients could store a missing key. Edit the first visible version
+                # in that case, matching the one displayed in the conversation.
+                sw = visible_swipe(conn, message_id)
+                if not sw:
+                    raise LibraryConflict("没有可编辑的版本，请刷新后重试")
+                # Match exactly what the editor opened, including legacy display-only replies.
+                if ((expected_swipe_id is not None and expected_swipe_id != sw["id"]) or
+                        (expected_text is not None and expected_text != (sw["raw_content"] or sw["display_text"] or "")) or
+                        (expected_thought is not None and expected_thought != (sw["thought_text"] or ""))):
+                    raise LibraryConflict("消息版本或内容已变化，请先复制草稿，再重新打开编辑。")
+                if sw["swipe_index"] != msg["active_swipe_index"]:
+                    _select_swipe(conn, msg, sw["swipe_index"], now)
+                    changed = True
+                new_raw = raw_content if raw_content is not None else str(sw["raw_content"])
+                raw_changed = raw_content is not None and new_raw != str(sw["raw_content"])
+                disp = (strip_fn(new_raw) if strip_fn else new_raw) if raw_changed else str(sw["display_text"])
+                new_thought = thought_text if thought_text is not None else str(sw["thought_text"])
+                conn.execute(
+                    "UPDATE swipes SET raw_content = ?, display_text = ?, thought_text = ? WHERE id = ?",
+                    (new_raw, disp, new_thought, sw["id"]),
+                )
+                if raw_changed:
+                    changed = True
+                    if msg["role"] == "assistant":
+                        conn.execute("DELETE FROM pending_reminder_capture WHERE assistant_id=?", (message_id,))
+                    conn.execute("UPDATE swipes SET playback_pending_json='',reply_status='' WHERE id=?", (sw["id"],))
+                    conn.execute("DELETE FROM speech_segments WHERE swipe_id = ?", (sw["id"],))
             if changed:
+                if msg["role"] == "user":
+                    invalidate_fast_reminder(conn, message_id)
                 _invalidate_archives(conn, msg)
             if self._on_change and any(value is not None for value in (raw_content, thought_text, is_hidden)):
-                self._on_change(msg["session_id"])
+                self._on_change(msg["session_id"], msg["branch_id"])
             return str(msg["session_id"])
 
     def delete_message(self, message_id: str, truncate_after: bool = False) -> Optional[Tuple[str, str]]:
@@ -467,9 +498,11 @@ class MessageRepository:
             conn.execute(f"UPDATE memory_capsules SET leaf_msg_id = 'manual' WHERE origin = 'manual' "
                          f"AND branch_id = ? AND leaf_msg_id IN ({removed})", (bid, *params))
             _invalidate_archives(conn, msg, truncate=truncate_after)
+            for source in conn.execute(f"{removed} AND role='user'", params):
+                invalidate_fast_reminder(conn, source["id"])
             conn.execute(f"DELETE FROM messages WHERE {where}", params)
             if self._on_change:
-                self._on_change(sid)
+                self._on_change(sid, bid)
             return sid, bid
 
     def list_greeting_swipes(self, session_id: str, branch_id: str) -> List[Dict[str, Any]]:

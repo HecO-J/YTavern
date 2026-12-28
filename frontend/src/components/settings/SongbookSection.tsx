@@ -1,7 +1,11 @@
+import {Component, type ComponentChildren} from "preact";
 import {useLayoutEffect, useMemo, useRef, useState} from "preact/hooks";
-import {apiSongs, type SeparationStatus, type SongEntry} from "../../services/apiSongs";
-import {importSongFiles, songFileTypes} from "../../services/songImport";
-import {refreshBgmTracks} from "../../services/bgmControls";
+import {apiSongs, type SongEntry} from "../../services/apiSongs";
+import {SongImportStatus} from "../SongRequestPanel";
+import {forgetSongDrafts, getSongDraft, releaseCleanDraft, songDraftKey} from "./songDraftStore";
+import {useSongImport, songFileTypes} from "../../services/songImport";
+import {useSongJobs} from "./useSongJobs";
+import {requestedSongId, songWindow, useSongSelection} from "./useSongSelection";
 import {
   currentSong,
   previewTrack,
@@ -9,16 +13,12 @@ import {
   setSingingVolumes,
   songbook,
   songbookError,
-  songBuffering,
+  pendingSong,
+  singingStatus,
+  stopDeletedSongs,
   stopSinging,
 } from "../../services/singingControls";
-import {
-  activeCharacterSignal,
-  bgmTracksSignal,
-  captureCharacterContext,
-  patchCurrentConfig,
-  switchingCharacterSignal,
-} from "../../state/appStore";
+import {bgmTracksSignal, patchCurrentConfig} from "../../state/appStore";
 import type {SingingSettings} from "../../types";
 import {BgmLevelSlider} from "../BgmPopover";
 import {TermTip} from "../TermTip";
@@ -27,7 +27,6 @@ import {ConfirmDeleteButton} from "./SettingsShared";
 import {SongTrackCard} from "./SongTrackCard";
 
 const installCommand = ".\\.venv\\Scripts\\python.exe -B tools/songs/prepare_demucs.py";
-type FilterMode = "all" | "unseparated" | "no_lrc" | "in_bgm" | "error";
 
 function formatShortDuration(seconds?: number) {
   if (!seconds || !Number.isFinite(seconds)) return "0:00";
@@ -37,200 +36,120 @@ function formatShortDuration(seconds?: number) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+// Use a native Preact boundary so range inputs keep separate input and change events.
+type SongRowProps = Parameters<typeof SongRowView>[0];
+class SongRow extends Component<SongRowProps> {
+  shouldComponentUpdate(next: SongRowProps) {
+    return (Object.keys(next) as (keyof SongRowProps)[]).some(key => next[key] !== this.props[key]);
+  }
+  render() { return <SongRowView {...this.props} />; }
+}
+
+function SongRowView({row, expanded, checked, inBgm, running, isQueued, isPlayingRow, busy,
+    toggleChecked, toggleExpanded, children}: {
+  row: SongEntry; expanded: boolean; checked: boolean; inBgm: boolean; running: string;
+  isQueued: boolean; isPlayingRow: boolean; busy: boolean; children?: ComponentChildren;
+  toggleChecked: (id: string) => void; toggleExpanded: (id: string) => void;
+}) {
+  const draft = getSongDraft(row);
+  const writing = useRef(busy);
+  writing.current = busy;
+  useLayoutEffect(() => draft.reconcile(row), [draft, row]);
+  useLayoutEffect(() => () => {
+    if (!writing.current) releaseCleanDraft(row, draft);
+  }, [draft]);
+  return (
+    <li class={`song-row${expanded ? " expanded" : ""}`} data-song-id={row.id}>
+      <div class="song-row-head">
+        <input
+          type="checkbox"
+          aria-label={`选择 ${row.title}`}
+          checked={checked}
+          onChange={() => toggleChecked(row.id)}
+        />
+        <button
+          type="button"
+          class="song-row-toggle"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "收起" : "展开"} ${row.title}`}
+          onClick={() => toggleExpanded(row.id)}
+        >
+          <span class="song-row-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+          <span class="song-row-title">{row.title}</span>
+          <span class="song-row-dur">{formatShortDuration(row.duration_s)}</span>
+          <span class="song-badges">
+            {row.vocal_audio && (
+              <small class={`song-badge${row.vocal_dereverbed ? " accent" : ""}`}>
+                {row.vocal_dereverbed ? "干声" : "人声"}
+              </small>
+            )}
+            {row.instrumental_audio && <small class="song-badge">伴奏</small>}
+            {(row.lrc_file || row.plain_draft) && (
+              <small class="song-badge">{row.plain_draft ? "歌词草稿" : row.lyrics_mode === "word" ? "逐字词" : "歌词"}</small>
+            )}
+            {inBgm && <small class="song-badge accent">BGM</small>}
+            {running && (
+              <small class="song-badge accent">
+                {running}
+              </small>
+            )}
+            {isQueued && !running && <small class="song-badge">排队中</small>}
+            {draft.unsaved.value && <small class="song-badge accent">未保存</small>}
+            {busy && <small class="song-badge">处理中…</small>}
+            {row.vocal_status === "error" && <small class="song-badge error">失败</small>}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="ghost-btn song-row-quick-play"
+          aria-label={isPlayingRow ? `停止试听 ${row.title}` : `试听 ${row.title}`}
+          disabled={busy && !isPlayingRow}
+          onClick={() => (isPlayingRow ? stopSinging() : previewTrack(row, "full"))}
+        >
+          {isPlayingRow ? (singingStatus.value === "缓冲中" ? "缓冲…" : "停止") : "试听"}
+        </button>
+      </div>
+      {children}
+    </li>
+  );
+}
+
 export function SongbookSection({character, settings}: {character: string; settings?: SingingSettings}) {
   const rows = songbook.value;
-  const bgmList = bgmTracksSignal.value;
-  const [expandedIds, setExpandedIds] = useState<string[]>([]);
-  const [checkedIds, setCheckedIds] = useState<string[]>([]);
-  const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<FilterMode>("all");
-  const [overwriteBatch, setOverwriteBatch] = useState(false);
+  const pauseTtsForGpu = settings?.pause_tts_for_gpu !== false;
+  const {
+    filteredRows, index, page, pageCount, setPage, bgmSongIds, search, setSearch, filter, setFilter, overwriteBatch, setOverwriteBatch,
+    validChecked, checked, expanded: expandedIds, allSelected, toggleExpanded, toggleChecked, collapseAll, selectAll,
+  } = useSongSelection(rows, bgmTracksSignal.value);
+  const {
+    songBusy, jobBusy, notice, setNotice, error, setError, status, statusRead, reloadStatus, useCpu, setUseCpu, asrSize, setAsrSize,
+    installing, installingLyrics, change, startLyricsJob, onJobQueued, startSeparate, startDereverb, startBatch, cancelQueue,
+    install, installLyrics, initial,
+  } = useSongJobs(character, pauseTtsForGpu);
 
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState<SeparationStatus | null>(null);
-  const [statusRead, setStatusRead] = useState<"pending" | "slow" | "ready" | "error">("pending");
-  const [statusRevision, setStatusRevision] = useState(0);
-  const wasPending = useRef(false);
-  const mounted = useRef(false);
-  useLayoutEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-
-  const [useCpu, setUseCpu] = useState(false);
-  const [asrSize, setAsrSize] = useState<"1.7b" | "0.6b">("1.7b");
+  const batchBusy = jobBusy("batch") || validChecked.some(songBusy);
+  const queued = useMemo(() => new Set(status?.queue), [status?.queue]);
+  const playing = currentSong.value?.song_id;
+  const pending = pendingSong.value?.song_id;
+  const visible = songWindow(filteredRows, page, [requestedSongId.value, playing, pending, status?.active_song_id]
+    .filter((id): id is string => !!id), expandedIds, validChecked);
+  const importer = useSongImport(character);
   const [kind, setKind] = useState<SongEntry["kind"]>("song");
   const batchUploadRef = useRef<HTMLInputElement>(null);
   const folderUploadRef = useRef<HTMLInputElement>(null);
   const attachRef = useRef<HTMLInputElement>(null);
   const attachment = useRef<{type: "lrc" | "vocal"; id: string} | null>(null);
-  const initial = captureCharacterContext();
-  const switching = switchingCharacterSignal.value;
-  const here = () => mounted.current && initial();
-  const installing = status?.installation?.state === "running";
-  const installingLyrics = status?.lyrics_installation?.state === "running";
   const runtimeHint = installing || installingLyrics ? "正在安装…"
     : status?.installation?.state === "failed" || status?.lyrics_installation?.state === "failed" ? "安装失败，展开重试"
     : status?.runtime_installed ? "人声分离已就绪" + (status.lyrics_installed ? " · 歌词处理已就绪" : "")
     : "可选 · 人声分离与歌词处理";
-  const pauseTtsForGpu = settings?.pause_tts_for_gpu !== false;
 
-  useLayoutEffect(() => {
-    if (switching) return;
-    const controller = new AbortController();
-    let pollTimer: number;
-    let slowTimer: number;
-    async function poll() {
-      slowTimer = window.setTimeout(() => { if (here()) setStatusRead("slow"); }, 200);
-      try {
-        const next = await apiSongs.separation(character, controller.signal);
-        if (controller.signal.aborted || !here()) return;
-        setStatus(next);
-        setStatusRead("ready");
-        const pending =
-          !!next.active_song_id ||
-          !!next.queue?.length ||
-          next.installation?.state === "running" ||
-          next.lyrics_installation?.state === "running";
-        if (pending) pollTimer = window.setTimeout(poll, 1300);
-        else if (wasPending.current) void refreshSongbook();
-        wasPending.current = pending;
-      } catch {
-        if (controller.signal.aborted || !here()) return;
-        setStatus(null);
-        setStatusRead("error");
-      } finally { window.clearTimeout(slowTimer); }
-    }
-    setStatusRead("pending");
-    void poll();
-    return () => {
-      controller.abort();
-      window.clearTimeout(slowTimer);
-      window.clearTimeout(pollTimer);
-    };
-  }, [character, switching, statusRevision]);
-
-  const bgmSongIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of bgmList) {
-      if (t.source === "song" && t.song_id) set.add(t.song_id);
-    }
-    return set;
-  }, [bgmList]);
-
-  const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return rows.filter(s => {
-      if (q && !s.title.toLowerCase().includes(q) && !s.aliases.some(a => a.toLowerCase().includes(q))) {
-        return false;
-      }
-      if (filter === "unseparated") return s.kind === "song" && !s.vocal_audio;
-      if (filter === "no_lrc") return !s.lrc_file;
-      if (filter === "in_bgm") return bgmSongIds.has(s.id);
-      if (filter === "error") return s.vocal_status === "error";
-      return true;
-    });
-  }, [rows, search, filter, bgmSongIds]);
-
-  const validExpanded = useMemo(() => {
-    const visible = new Set(filteredRows.map(r => r.id));
-    return expandedIds.filter(id => visible.has(id));
-  }, [expandedIds, filteredRows]);
-
-  const validChecked = useMemo(() => {
-    const visible = new Set(filteredRows.map(r => r.id));
-    return checkedIds.filter(id => visible.has(id));
-  }, [checkedIds, filteredRows]);
-
-  function toggleExpanded(id: string) {
-    setExpandedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
-  }
-
-  async function change(op: () => Promise<unknown>, okText = "已保存") {
-    if (busy || !initial() || activeCharacterSignal.peek()?.id !== character) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const result = await op();
-      if (initial()) {
-        await refreshSongbook();
-        await refreshBgmTracks().catch(() => {});
-        if (here()) setNotice(typeof result === "string" && result ? result : okText);
-      }
-    } catch (e) {
-      if (here()) setError(e instanceof Error ? e.message : "操作未能完成，请重试。");
-    } finally {
-      if (here()) setBusy(false);
-    }
-  }
-
-  async function install(options?: {upgrade?: boolean; dereverb_only?: boolean}) {
-    if (busy || installing) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const installation = await apiSongs.install(options);
-      if (here()) {
-        setStatus(previous => (previous ? {...previous, installation} : previous));
-        setStatusRevision(value => value + 1);
-      }
-    } catch (e) {
-      if (here()) setError(e instanceof Error ? e.message : "未能启动安装，请重试。");
-    } finally {
-      if (here()) setBusy(false);
-    }
-  }
-
-  async function installLyrics() {
-    if (busy || installingLyrics) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const lyrics_installation = await apiSongs.installLyrics(asrSize);
-      if (here()) {
-        setStatus(previous => (previous ? {...previous, lyrics_installation} : previous));
-        setStatusRevision(value => value + 1);
-      }
-    } catch (e) {
-      if (here()) setError(e instanceof Error ? e.message : "未能启动歌词组件安装，请重试。");
-    } finally {
-      if (here()) setBusy(false);
-    }
-  }
-
-  function startLyricsJob(song: SongEntry, stage: "transcribe" | "align", audioSource: "auto" | "vocal" | "full" = "auto") {
-    void change(async () => {
-      const opts = {prefer_cpu: useCpu, pause_tts_for_gpu: pauseTtsForGpu, audio_source: audioSource};
-      if (stage === "transcribe") await apiSongs.transcribe(character, song.id, opts);
-      else await apiSongs.alignLyrics(character, song.id, opts);
-      if (here()) {
-        wasPending.current = true;
-        setStatusRevision(v => v + 1);
-      }
-      return stage === "transcribe" ? "已加入 AI 歌词生成队列" : "已加入字字对轴队列";
-    }, stage === "transcribe" ? "已加入 AI 歌词生成队列" : "已加入字字对轴队列");
-  }
-
-  function onLyricsQueued() {
-    if (here()) {
-      wasPending.current = true;
-      setStatusRevision(v => v + 1);
-    }
-  }
-
-  async function handleBatchFiles(fileList: FileList | null) {
-    const files = Array.from(fileList || []);
-    if (!files.length) return;
-    await change(async () => {
-      const result = await importSongFiles(character, files, kind, initial);
-      if (here()) setError(result.error);
-      return result.notice;
-    }, "");
+  function deleted(ids: string[]) {
+    const removed = new Set(ids);
+    forgetSongDrafts(character, removed);
+    if (!initial()) return;
+    stopDeletedSongs(character, removed);
+    songbook.value = songbook.peek().filter(row => !removed.has(row.id));
   }
 
   function pickAttachment(type: "vocal" | "lrc", songId: string) {
@@ -238,39 +157,6 @@ export function SongbookSection({character, settings}: {character: string; setti
     attachment.current = {type, id: songId};
     attachRef.current.accept = type === "lrc" ? ".lrc,.txt" : ".wav,.mp3,.flac,.ogg";
     attachRef.current.click();
-  }
-
-  function startSeparate(song: SongEntry, overwrite: boolean) {
-    void change(async () => {
-      await apiSongs.separate(character, song.id, {
-        prefer_cpu: useCpu,
-        overwrite,
-        protect_manual: false,
-        pause_tts_for_gpu: pauseTtsForGpu,
-      });
-      if (here()) {
-        wasPending.current = true;
-        setStatusRevision(v => v + 1);
-      }
-    }, "已加入分离队列");
-  }
-
-  function startDereverb(song: SongEntry, overwrite: boolean) {
-    void change(async () => {
-      await apiSongs.dereverb(character, song.id, {
-        prefer_cpu: useCpu,
-        overwrite,
-        pause_tts_for_gpu: pauseTtsForGpu,
-      });
-      if (here()) {
-        wasPending.current = true;
-        setStatusRevision(v => v + 1);
-      }
-    }, "已加入清唱去混响队列");
-  }
-
-  function toggleChecked(id: string) {
-    setCheckedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   }
 
   async function saveSingingSetting(patch: Partial<SingingSettings>) {
@@ -282,8 +168,7 @@ export function SongbookSection({character, settings}: {character: string; setti
     }
   }
 
-  const allSelected = filteredRows.length > 0 && validChecked.length === filteredRows.length;
-  const activeSong = rows.find(r => r.id === status?.active_song_id);
+  const activeSong = index.byId.get(status?.active_song_id ?? "");
   const queueActive = !!status && (!!status.active_song_id || !!status.queue?.length);
   const batchTotal = status?.batch_total || ((status?.queue?.length || 0) + (status?.active_song_id ? 1 : 0));
   const batchIndex = Math.min(batchTotal, (status?.batch_completed || 0) + (status?.active_song_id ? 1 : 0));
@@ -298,30 +183,23 @@ export function SongbookSection({character, settings}: {character: string; setti
           : "正在分离";
   const activeProgressText =
     progressPct === 0 && status?.active_detail ? status.active_detail : `${progressPct}%`;
-  const formatBatchQueueNotice = (prefix: string, res: Record<string, unknown>, unit = "首") => {
-    const queued = Number(res.queued || 0);
-    const skipped = Number(res.skipped || 0);
-    if (queued > 0) return skipped > 0 ? `${prefix} ${queued} ${unit}（跳过 ${skipped} 项）` : `${prefix} ${queued} ${unit}`;
-    if (skipped > 0) return `已跳过 ${skipped} 项（已有结果或条件不满足，如需重跑请勾选“覆盖已有”）`;
-    return "没有可处理的曲目";
-  };
 
   return (
     <section class="settings-group songbook-section" aria-label="演唱曲库">
       <header class="panel-heading">
         <h3 class="section-heading">演唱曲库</h3>
         <div class="bgm-row-actions">
-          <button type="button" class="primary-btn" disabled={busy} onClick={() => batchUploadRef.current?.click()}>
+          <button type="button" class="primary-btn" disabled={importer.importing} onClick={() => batchUploadRef.current?.click()}>
             <UiIcon name="upload" />导入音频 / 歌词
           </button>
-          <button type="button" disabled={busy} onClick={() => folderUploadRef.current?.click()}>
+          <button type="button" disabled={importer.importing} onClick={() => folderUploadRef.current?.click()}>
             导入文件夹
           </button>
         </div>
       </header>
 
       <div class="song-import-note">
-        <span class="bgm-caption">支持 MP3、WAV、FLAC、OGG，可同时导入同名 .lrc 歌词。</span>
+        <span class="bgm-caption">支持 MP3、WAV、FLAC、OGG，可同时导入同名 .lrc 或 .txt 歌词。</span>
         <label class="song-kind-inline">
           <span>导入为</span>
           <select aria-label="素材类型" value={kind} onChange={e => setKind(e.currentTarget.value as SongEntry["kind"])}>
@@ -338,7 +216,7 @@ export function SongbookSection({character, settings}: {character: string; setti
           aria-label="批量导入音频与歌词"
           onChange={e => {
             const files = e.currentTarget.files;
-            void handleBatchFiles(files).finally(() => {
+            void importer.upload(Array.from(files ?? []), kind).finally(() => {
               if (batchUploadRef.current) batchUploadRef.current.value = "";
             });
           }}
@@ -352,7 +230,7 @@ export function SongbookSection({character, settings}: {character: string; setti
           aria-label="选择歌单文件夹"
           onChange={e => {
             const files = e.currentTarget.files;
-            void handleBatchFiles(files).finally(() => {
+            void importer.upload(Array.from(files ?? []), kind).finally(() => {
               if (folderUploadRef.current) folderUploadRef.current.value = "";
             });
           }}
@@ -368,19 +246,26 @@ export function SongbookSection({character, settings}: {character: string; setti
             e.currentTarget.value = "";
             if (file && dest) {
               void change(async () => {
-                const res = await apiSongs.attach(character, dest.id, dest.type, file) as SongEntry & {plain_draft?: boolean};
+                const res = await apiSongs.attach(character, dest.id, dest.type, file);
                 if (dest.type === "lrc") {
+                  const row = index.byId.get(dest.id);
+                  if (row) {
+                    const draft = getSongDraft(row);
+                    draft.alignment.value = null;
+                    draft.refreshLyrics.value++;
+                  }
                   return res?.plain_draft
                     ? "已导入纯文本歌词（可点“编辑 / 选段”查看，或直接点“字字对轴”）"
                     : "歌词已导入并替换（已保留旧歌词备份）";
                 }
                 return "纯人声已导入";
-              }, "已保存");
+              }, "已保存", {songs: [dest.id]});
             }
           }}
         />
       </div>
 
+      <SongImportStatus {...importer} />
       {queueActive && (
         <div class="song-queue-banner" role="status">
           <div class="song-queue-head">
@@ -392,13 +277,8 @@ export function SongbookSection({character, settings}: {character: string; setti
                 <button
                   type="button"
                   class="ghost-btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void change(async () => {
-                      await apiSongs.cancelQueue(character, status.active_song_id);
-                      setStatusRevision(v => v + 1);
-                    }, "已取消当前曲目")
-                  }
+                  disabled={jobBusy("cancel")}
+                  onClick={() => cancelQueue(status.active_song_id)}
                 >
                   取消当前
                 </button>
@@ -406,13 +286,8 @@ export function SongbookSection({character, settings}: {character: string; setti
               <button
                 type="button"
                 class="ghost-btn"
-                disabled={busy}
-                onClick={() =>
-                  void change(async () => {
-                    await apiSongs.cancelQueue(character);
-                    setStatusRevision(v => v + 1);
-                  }, "已清空队列")
-                }
+                disabled={jobBusy("cancel")}
+                onClick={() => cancelQueue()}
               >
                 清空队列
               </button>
@@ -468,8 +343,8 @@ export function SongbookSection({character, settings}: {character: string; setti
                   </button>
                 ))}
               </div>
-              {validExpanded.length > 0 && (
-                <button type="button" class="ghost-btn song-collapse-all" onClick={() => setExpandedIds([])}>
+              {expandedIds.size > 0 && (
+                <button type="button" class="ghost-btn song-collapse-all" onClick={collapseAll}>
                   全部收起
                 </button>
               )}
@@ -482,9 +357,7 @@ export function SongbookSection({character, settings}: {character: string; setti
                 type="checkbox"
                 aria-label="全选曲目"
                 checked={allSelected}
-                onChange={e =>
-                  setCheckedIds(e.currentTarget.checked ? filteredRows.map(r => r.id) : [])
-                }
+                onChange={e => selectAll(e.currentTarget.checked)}
               />{" "}
               全选{validChecked.length > 0 ? `（已选 ${validChecked.length} 首）` : ""}
             </label>
@@ -495,26 +368,8 @@ export function SongbookSection({character, settings}: {character: string; setti
                     <button
                       type="button"
                       class="primary-btn"
-                      disabled={busy}
-                      onClick={() =>
-                        void change(async () => {
-                          const res = await apiSongs.batchAction(character, {
-                            action: "pipeline",
-                            song_ids: validChecked,
-                            prefer_cpu: useCpu,
-                            overwrite: overwriteBatch,
-                            protect_manual: true,
-                            pause_tts_for_gpu: pauseTtsForGpu,
-                          });
-                          if (here()) {
-                            wasPending.current = true;
-                            setStatusRevision(v => v + 1);
-                          }
-                          return Number(res.queued || 0) > 0
-                            ? `已启动一键全流程（入队 ${Number(res.queued || 0)} 项）`
-                            : formatBatchQueueNotice("已启动一键全流程", res, "项");
-                        }, "已启动一键全流程")
-                      }
+                      disabled={batchBusy}
+                      onClick={() => startBatch("pipeline", validChecked, overwriteBatch)}
                     >
                       一键全流程
                     </button>
@@ -522,24 +377,8 @@ export function SongbookSection({character, settings}: {character: string; setti
                   {status?.runtime_installed && (
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void change(async () => {
-                          const res = await apiSongs.batchAction(character, {
-                            action: "separate",
-                            song_ids: validChecked,
-                            prefer_cpu: useCpu,
-                            overwrite: overwriteBatch,
-                            protect_manual: true,
-                            pause_tts_for_gpu: pauseTtsForGpu,
-                          });
-                          if (here()) {
-                            wasPending.current = true;
-                            setStatusRevision(v => v + 1);
-                          }
-                          return formatBatchQueueNotice("已加入分离队列", res);
-                        }, "已加入分离队列")
-                      }
+                      disabled={batchBusy}
+                      onClick={() => startBatch("separate", validChecked, overwriteBatch)}
                     >
                       批量分离
                     </button>
@@ -547,23 +386,8 @@ export function SongbookSection({character, settings}: {character: string; setti
                   {status?.dereverb_installed && (
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void change(async () => {
-                          const res = await apiSongs.batchAction(character, {
-                            action: "dereverb",
-                            song_ids: validChecked,
-                            prefer_cpu: useCpu,
-                            overwrite: overwriteBatch,
-                            pause_tts_for_gpu: pauseTtsForGpu,
-                          });
-                          if (here()) {
-                            wasPending.current = true;
-                            setStatusRevision(v => v + 1);
-                          }
-                          return formatBatchQueueNotice("已加入清唱去混响队列", res);
-                        }, "已加入清唱去混响队列")
-                      }
+                      disabled={batchBusy}
+                      onClick={() => startBatch("dereverb", validChecked, overwriteBatch)}
                     >
                       批量去混响
                     </button>
@@ -572,47 +396,15 @@ export function SongbookSection({character, settings}: {character: string; setti
                     <>
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void change(async () => {
-                            const res = await apiSongs.batchAction(character, {
-                              action: "transcribe",
-                              song_ids: validChecked,
-                              prefer_cpu: useCpu,
-                              overwrite: overwriteBatch,
-                              protect_manual: true,
-                              pause_tts_for_gpu: pauseTtsForGpu,
-                            });
-                            if (here()) {
-                              wasPending.current = true;
-                              setStatusRevision(v => v + 1);
-                            }
-                            return formatBatchQueueNotice("已加入歌词生成队列", res);
-                          }, "已加入歌词生成队列")
-                        }
+                        disabled={batchBusy}
+                        onClick={() => startBatch("transcribe", validChecked, overwriteBatch)}
                       >
                         批量生成歌词
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void change(async () => {
-                            const res = await apiSongs.batchAction(character, {
-                              action: "align",
-                              song_ids: validChecked,
-                              prefer_cpu: useCpu,
-                              overwrite: overwriteBatch,
-                              protect_manual: true,
-                              pause_tts_for_gpu: pauseTtsForGpu,
-                            });
-                            if (here()) {
-                              wasPending.current = true;
-                              setStatusRevision(v => v + 1);
-                            }
-                            return formatBatchQueueNotice("已加入字字对轴队列", res);
-                          }, "已加入字字对轴队列")
-                        }
+                        disabled={batchBusy}
+                        onClick={() => startBatch("align", validChecked, overwriteBatch)}
                       >
                         批量字字对轴
                       </button>
@@ -633,11 +425,11 @@ export function SongbookSection({character, settings}: {character: string; setti
                   <button
                     type="button"
                     class="ghost-btn"
-                    disabled={busy}
+                    disabled={batchBusy}
                     onClick={() =>
                       void change(
                         () => apiSongs.batchAction(character, {action: "add_to_bgm", song_ids: validChecked, track: "instrumental"}),
-                        "已将可用纯伴奏加入背景音乐",
+                        "已将可用纯伴奏加入背景音乐", {job: "batch", songs: validChecked, bgm: true, refresh: false},
                       )
                     }
                   >
@@ -646,11 +438,11 @@ export function SongbookSection({character, settings}: {character: string; setti
                   <button
                     type="button"
                     class="ghost-btn"
-                    disabled={busy}
+                    disabled={batchBusy}
                     onClick={() =>
                       void change(
                         () => apiSongs.batchAction(character, {action: "add_to_bgm", song_ids: validChecked, track: "full"}),
-                        "已将原曲加入背景音乐",
+                        "已将原曲加入背景音乐", {job: "batch", songs: validChecked, bgm: true, refresh: false},
                       )
                     }
                   >
@@ -659,11 +451,11 @@ export function SongbookSection({character, settings}: {character: string; setti
                   <button
                     type="button"
                     class="ghost-btn"
-                    disabled={busy}
+                    disabled={batchBusy}
                     onClick={() =>
                       void change(
                         () => apiSongs.batchAction(character, {action: "set_spontaneous", song_ids: validChecked, allow_spontaneous: true}),
-                        "已允许自发唱",
+                        "已允许自发唱", {job: "batch", songs: validChecked},
                       )
                     }
                   >
@@ -672,11 +464,11 @@ export function SongbookSection({character, settings}: {character: string; setti
                   <button
                     type="button"
                     class="ghost-btn"
-                    disabled={busy}
+                    disabled={batchBusy}
                     onClick={() =>
                       void change(
                         () => apiSongs.batchAction(character, {action: "set_spontaneous", song_ids: validChecked, allow_spontaneous: false}),
-                        "已禁止自发唱",
+                        "已禁止自发唱", {job: "batch", songs: validChecked},
                       )
                     }
                   >
@@ -684,15 +476,13 @@ export function SongbookSection({character, settings}: {character: string; setti
                   </button>
                   <ConfirmDeleteButton
                     label="批量删除"
-                    disabled={busy}
+                    disabled={batchBusy}
                     onConfirm={() =>
                       change(async () => {
                         await apiSongs.batchAction(character, {action: "delete", song_ids: validChecked});
-                        if (initial()) {
-                          if (currentSong.peek() && validChecked.includes(currentSong.peek()!.song_id)) stopSinging();
-                          setCheckedIds([]);
-                        }
-                      }, "已批量删除")
+                        deleted(validChecked);
+                        if (initial()) selectAll(false);
+                      }, "已批量删除", {job: "batch", songs: validChecked, bgm: true})
                     }
                   />
                 </div>
@@ -700,68 +490,30 @@ export function SongbookSection({character, settings}: {character: string; setti
             )}
           </div>
 
+          {pageCount > 1 && <nav class="bgm-row-actions" aria-label="曲目分页">
+            <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>上一页</button>
+            <label>第 <select aria-label="跳到曲目页" value={page} onChange={e => setPage(Number(e.currentTarget.value))}>
+              {Array.from({length: pageCount}, (_, i) => <option key={i} value={i}>{i + 1}</option>)}
+            </select> / {pageCount} 页</label>
+            <button type="button" disabled={page + 1 >= pageCount} onClick={() => setPage(page + 1)}>下一页</button>
+            <small>共 {filteredRows.length} 首 · 全选包含所有匹配页</small>
+          </nav>}
           <ul class="songbook-list" aria-label="曲目列表">
-            {filteredRows.map(row => {
-              const expanded = validExpanded.includes(row.id);
-              const isQueued = !!status?.queue?.includes(row.id);
-              const isRunning = status?.active_song_id === row.id;
-              const isPlayingRow = currentSong.value?.song_id === row.id;
+            {visible.map(row => {
+              const expanded = expandedIds.has(row.id);
               return (
-                <li key={row.id} class={`song-row${expanded ? " expanded" : ""}`} data-song-id={row.id}>
-                  <div class="song-row-head">
-                    <input
-                      type="checkbox"
-                      aria-label={`选择 ${row.title}`}
-                      checked={validChecked.includes(row.id)}
-                      onChange={() => toggleChecked(row.id)}
-                    />
-                    <button
-                      type="button"
-                      class="song-row-toggle"
-                      aria-expanded={expanded}
-                      aria-label={`${expanded ? "收起" : "展开"} ${row.title}`}
-                      onClick={() => toggleExpanded(row.id)}
-                    >
-                      <span class="song-row-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-                      <span class="song-row-title">{row.title}</span>
-                      <span class="song-row-dur">{formatShortDuration(row.duration_s)}</span>
-                      <span class="song-badges">
-                        {row.vocal_audio && (
-                          <small class={`song-badge${row.vocal_dereverbed ? " accent" : ""}`}>
-                            {row.vocal_dereverbed ? "干声" : "人声"}
-                          </small>
-                        )}
-                        {row.instrumental_audio && <small class="song-badge">伴奏</small>}
-                        {row.lrc_file && (
-                          <small class="song-badge">{row.lyrics_mode === "word" ? "逐字词" : "歌词"}</small>
-                        )}
-                        {bgmSongIds.has(row.id) && <small class="song-badge accent">BGM</small>}
-                        {isRunning && (
-                          <small class="song-badge accent">
-                            {progressPct === 0 && status?.active_detail ? "准备中" : `${status?.progress ?? 0}%`}
-                          </small>
-                        )}
-                        {isQueued && !isRunning && <small class="song-badge">排队中</small>}
-                        {row.vocal_status === "error" && <small class="song-badge error">失败</small>}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      class="ghost-btn song-row-quick-play"
-                      aria-label={isPlayingRow ? `停止试听 ${row.title}` : `试听 ${row.title}`}
-                      disabled={busy}
-                      onClick={() => (isPlayingRow ? stopSinging() : previewTrack(row, "full"))}
-                    >
-                      {isPlayingRow ? (songBuffering.value ? "缓冲…" : "停止") : "试听"}
-                    </button>
-                  </div>
+                <SongRow key={songDraftKey(row)} row={row} checked={checked.has(row.id)} expanded={expanded}
+                  toggleChecked={toggleChecked} toggleExpanded={toggleExpanded} inBgm={bgmSongIds.has(row.id)}
+                  isQueued={queued.has(row.id)} busy={songBusy(row.id)} isPlayingRow={playing === row.id || pending === row.id}
+                  running={status?.active_song_id === row.id ? (!progressPct && status.active_detail ? "准备中" : `${progressPct}%`) : ""}>
                   {expanded && (
                     <SongTrackCard
-                      key={row.id}
+                      key={songDraftKey(row)}
                       song={row}
-                      index={rows.indexOf(row)}
+                      index={index.positions.get(row.id)!}
                       total={rows.length}
-                      busy={busy}
+                      busy={songBusy(row.id)}
+                      isQueuedJob={queued.has(row.id)}
                       status={status}
                       useCpu={useCpu}
                       pauseTtsForGpu={pauseTtsForGpu}
@@ -770,23 +522,20 @@ export function SongbookSection({character, settings}: {character: string; setti
                       onDereverb={startDereverb}
                       onInstallDereverb={() => void install({dereverb_only: true})}
                       onStartLyricsJob={startLyricsJob}
-                      onLyricsQueued={onLyricsQueued}
+                      onLyricsQueued={onJobQueued}
                       onMove={(item, nextPos) =>
-                        void change(() => apiSongs.edit(character, item.id, {position: nextPos}))
+                        void change(() => apiSongs.edit(character, item.id, {position: nextPos}), "已更新顺序", {songs: [item.id]})
                       }
                       onDeleteSong={item =>
                         change(async () => {
                           await apiSongs.remove(character, item.id);
-                          if (initial()) {
-                            if (currentSong.peek()?.song_id === item.id) stopSinging();
-                            songbook.value = songbook.peek().filter(r => r.id !== item.id);
-                          }
-                        }, "已删除曲目")
+                          deleted([item.id]);
+                        }, "已删除曲目", {songs: [item.id], bgm: true})
                       }
-                      change={change}
+                      change={(op, message, bgm) => change(op, message, {songs: [row.id], bgm})}
                     />
                   )}
-                </li>
+                </SongRow>
               );
             })}
           </ul>
@@ -804,7 +553,7 @@ export function SongbookSection({character, settings}: {character: string; setti
       {statusRead === "error" && (
         <div class="bgm-error" role="alert">
           未能读取人声提取状态。
-          <button type="button" onClick={() => setStatusRevision(value => value + 1)}>重新读取提取状态</button>
+          <button type="button" onClick={reloadStatus}>重新读取提取状态</button>
         </div>
       )}
 
@@ -826,12 +575,12 @@ export function SongbookSection({character, settings}: {character: string; setti
                 </p>
                 <div class="bgm-row-actions">
                   {status.upgrade_available && status.installation?.state !== "local_required" && (
-                    <button type="button" disabled={busy} onClick={() => void install({upgrade: true})}>
+                    <button type="button" disabled={jobBusy("installation")} onClick={() => void install({upgrade: true})}>
                       升级到高质量 RoFormer / GPU 版
                     </button>
                   )}
                   {status.dereverb_installed === false && status.installation?.state !== "local_required" && (
-                    <button type="button" disabled={busy} onClick={() => void install({dereverb_only: true})}>
+                    <button type="button" disabled={jobBusy("installation")} onClick={() => void install({dereverb_only: true})}>
                       安装清唱去混响模型
                     </button>
                   )}
@@ -858,7 +607,7 @@ export function SongbookSection({character, settings}: {character: string; setti
                           <option value="0.6b">轻量快速（Qwen3-ASR 0.6B）</option>
                         </select>
                       </label>
-                      <button type="button" disabled={busy} onClick={() => void installLyrics()}>
+                      <button type="button" disabled={jobBusy("lyrics_installation")} onClick={() => void installLyrics()}>
                         {status.lyrics_installation?.state === "failed" ? "重试安装歌词组件" : "安装歌词与字字对轴组件"}
                       </button>
                     </div>
@@ -877,7 +626,7 @@ export function SongbookSection({character, settings}: {character: string; setti
                     {status.installation?.state === "failed" && (
                       <p class="bgm-error" role="alert">安装失败。请检查网络和磁盘空间，详情见 .runtime/songs/install.log。</p>
                     )}
-                    <button type="button" disabled={busy} onClick={() => void install()}>
+                    <button type="button" disabled={jobBusy("installation")} onClick={() => void install()}>
                       {status.installation?.state === "failed" ? "重试安装" : "安装人声提取工具"}
                     </button>
                   </>
@@ -1014,7 +763,7 @@ export function SongbookSection({character, settings}: {character: string; setti
           </div>
         </details>
       )}
-      {busy && <p class="bgm-caption" role="status">正在处理…</p>}
+      {jobBusy("batch") && <p class="bgm-caption" role="status">正在批量处理…</p>}
       {notice && <p class="bgm-caption" role="status">{notice}</p>}
       {error && <p class="bgm-error" role="alert">{error}</p>}
     </section>

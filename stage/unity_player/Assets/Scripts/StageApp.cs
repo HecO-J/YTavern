@@ -26,24 +26,44 @@ namespace YousaStage
         private StageRigLighting _rigLighting;
         private StageWsServer _wsServer;
         private FrameStreamer _frameStreamer;
-        private VrmRuntimeLoader _vrmLoader;
-        private YousaPackLoader _packLoader;
-        private SeatedPoseController _poseController;
-        private readonly StageMotionLayer _motionLayer = new StageMotionLayer();
-        private readonly PmxArmRig _pmxArmRig = new PmxArmRig();
-        private SemanticExpressionDriver _expressionDriver;
-        private StagePhysicsController _physicsController;
-        private StageMaterialHotTuner _materialHotTuner;
 
+        // All bindings belong to one model. A candidate cannot mutate the
+        // current pose, spring simulation, materials or expression state.
+        private sealed class OutfitRig : IDisposable
+        {
+            public readonly VrmRuntimeLoader Vrm = new VrmRuntimeLoader();
+            public readonly YousaPackLoader Pack = new YousaPackLoader();
+            public readonly SeatedPoseController Pose = new SeatedPoseController();
+            public readonly StageMotionLayer Motion = new StageMotionLayer();
+            public readonly PmxArmRig Arms = new PmxArmRig();
+            public readonly SemanticExpressionDriver Expression = new SemanticExpressionDriver();
+            public readonly StagePhysicsController Physics = new StagePhysicsController();
+            public readonly StageMaterialHotTuner Materials = new StageMaterialHotTuner();
+            public GameObject Root;
+            public Animator Animator;
+            public string Stance = "seated";
+            public JObject Tuning = new JObject();
+            public readonly JObject LightingOverrides = new JObject();
+
+            public void Dispose()
+            {
+                if (Root != null) Root.SetActive(false);
+                Physics.Unbind();
+                Materials.Unbind();
+                Pack.UnloadCurrent();
+                Vrm.UnloadCurrent();
+            }
+        }
+
+        private OutfitRig _rig = new OutfitRig();
+        private string _loadingOutfitId;
         private CancellationTokenSource _loadCts;
         private int _loadGeneration;
+        private long _session;
+        private Action<JObject, float> _dispatch;
         private bool _isLoadingOutfit;
         private JObject _pendingUserTuning;
         private string _activeOutfitId = string.Empty;
-        private GameObject _activeRootGo;
-        private Animator _activeAnimator;
-        private string _loadedStance = "seated";
-        private JObject _loadedOutfitTuning = new JObject();
         private float _lastStatsSentTime;
 
         private void Awake()
@@ -61,19 +81,9 @@ namespace YousaStage
             _rigLighting = new StageRigLighting();
             _rigLighting.Initialize();
 
-            _vrmLoader = new VrmRuntimeLoader();
-            _packLoader = new YousaPackLoader();
-            _poseController = new SeatedPoseController();
-            _expressionDriver = new SemanticExpressionDriver();
-            _physicsController = new StagePhysicsController();
-            _materialHotTuner = new StageMaterialHotTuner();
-
             _wsServer = new StageWsServer(_args.Port, _args.Token);
+            _dispatch = HandleInboundCommand;
             _wsServer.Start();
-            _motionLayer.TouchSettled += elapsed => SendJson(new JObject {
-                ["type"] = "motion_settled", ["outfit_id"] = _activeOutfitId, ["elapsed_ms"] = elapsed,
-            });
-
             _frameStreamer = new FrameStreamer(
                 _rigLighting.MainCamera,
                 _wsServer,
@@ -91,9 +101,26 @@ namespace YousaStage
         {
             if (_wsServer == null) return;
 
-            while (_wsServer.InboundCommands.TryDequeue(out string rawJson))
+            long session = _wsServer.ActiveGeneration;
+            if (_session != session)
             {
-                HandleInboundCommand(rawJson);
+                _session = session;
+                _frameStreamer.SetHoldOutput(true);
+                _loadingOutfitId = null;
+                ++_loadGeneration;
+                _loadCts?.Cancel();
+                _isLoadingOutfit = false;
+                _pendingUserTuning = null;
+                _rig.Motion.Reset();
+                _rig.Expression.ResetAttention();
+                _rig.Expression.SetPoseFrame(new JObject());
+            }
+            float deadline = Time.realtimeSinceStartup + .002f;
+            for (int i = 0; i < StageCommandQueue<JObject>.FrameBudget; i++)
+            {
+                try { if (!_wsServer.DispatchNext(session, _dispatch)) break; }
+                catch (Exception ex) { Debug.LogWarning($"[StageApp] Invalid command: {ex.GetType().Name}"); }
+                if (Time.realtimeSinceStartup >= deadline) break;
             }
 
             if (_wsServer.IsAuthenticated && Time.unscaledTime - _lastStatsSentTime >= 1.0f)
@@ -105,13 +132,13 @@ namespace YousaStage
 
         private void LateUpdate()
         {
-            bool hasPose = _expressionDriver != null && _expressionDriver.HasActivePoseFrame;
-            bool skipHair = _physicsController != null && _physicsController.IsHairPhysicsActive;
-            _poseController?.ApplyBasePose(Time.time, suppressBreath: hasPose, skipStyledHair: skipHair);
-            _expressionDriver?.ApplyCurrentFrame(Time.unscaledDeltaTime);
-            _motionLayer.Apply(Time.unscaledDeltaTime, hasPose);
-            _pmxArmRig.Apply();
-            _physicsController?.Step(Mathf.Min(Time.unscaledDeltaTime, 1f / 30f));
+            bool hasPose = _rig.Expression != null && _rig.Expression.HasActivePoseFrame;
+            bool skipHair = _rig.Physics != null && _rig.Physics.IsHairPhysicsActive;
+            _rig.Pose?.ApplyBasePose(Time.time, suppressBreath: hasPose, skipStyledHair: skipHair);
+            _rig.Expression?.ApplyCurrentFrame(Time.unscaledDeltaTime);
+            _rig.Motion.Apply(Time.unscaledDeltaTime, hasPose);
+            _rig.Arms.Apply();
+            _rig.Physics?.Step(Mathf.Min(Time.unscaledDeltaTime, 1f / 30f));
         }
 
         private void OnApplicationQuit()
@@ -141,27 +168,12 @@ namespace YousaStage
             _wsServer?.Dispose();
             _wsServer = null;
 
-            _materialHotTuner?.Unbind();
-            _activeRootGo = null;
-            _activeAnimator = null;
-            _physicsController?.Unbind();
-            _vrmLoader?.UnloadCurrent();
-            _packLoader?.UnloadCurrent();
+            _rig?.Dispose();
+            _rig = null;
         }
 
-        private void HandleInboundCommand(string rawJson)
+        private void HandleInboundCommand(JObject cmd, float coalescedBlinkPeak)
         {
-            JObject cmd;
-            try
-            {
-                cmd = JObject.Parse(rawJson);
-            }
-            catch (Exception ex)
-            {
-                SendError($"Invalid JSON command: {ex.Message}");
-                return;
-            }
-
             string type = cmd.Value<string>("type");
             if (string.IsNullOrEmpty(type)) return;
 
@@ -170,6 +182,10 @@ namespace YousaStage
                 case "load_outfit":
                     StartLoadOutfit(cmd);
                     break;
+                case "unload_outfit":
+                    UnloadOutfit();
+                    break;
+                case "viewport":
                 case "set_viewport":
                     ApplyViewport(cmd);
                     break;
@@ -181,15 +197,20 @@ namespace YousaStage
                     bool spoutEnabled = cmd.Value<bool?>("spout_enabled") ?? false;
                     SetWindowMode(mode, spoutEnabled);
                     break;
+                case "pose":
                 case "set_pose":
                 case "pose_frame":
-                    _expressionDriver.SetPoseFrame(cmd);
-                    _motionLayer.SetPoseMeta(cmd.Value<bool?>("touch_active") ?? false, cmd["gesture_cue"] as JObject);
+                    _rig.Expression.SetPoseFrame(cmd, coalescedBlinkPeak);
+                    _rig.Motion.SetPoseMeta(cmd.Value<bool?>("touch_active") ?? false, cmd["gesture_cue"] as JObject,
+                        cmd["singing_cue"] as JObject, cmd.Value<bool?>("reduced_motion") ?? false);
                     break;
                 case "stage_action":
-                    _motionLayer.TriggerAction(cmd.Value<string>("action"));
+                    _rig.Motion.TriggerAction(cmd.Value<string>("action"));
                     break;
                 case "set_tuning":
+                    string target = _isLoadingOutfit ? _loadingOutfitId : _activeOutfitId;
+                    if (cmd["outfit_id"] != null && (cmd["outfit_id"].Type != JTokenType.String ||
+                        string.IsNullOrEmpty(target) || cmd.Value<string>("outfit_id") != target)) break;
                     JObject tuning = cmd["tuning"] as JObject ?? cmd;
                     if (_isLoadingOutfit)
                     {
@@ -204,17 +225,18 @@ namespace YousaStage
                     }
                     else
                     {
-                        _rigLighting.ApplyTuning(tuning, _frameStreamer, _windowController, isUserOverride: true);
+                        ApplyLiveLighting(_rig, tuning, false);
                         ApplyExpressionTuning(tuning);
-                        _physicsController?.ApplyTuning(tuning);
+                        _rig.Physics?.ApplyTuning(tuning);
                     }
                     break;
                 case "pointer_3d":
-                    // Accepted cleanly in M1; M2 desktop pet / gaze hooks will consume nx/ny/phase/active.
+                    _rig.Expression.SetPointer(cmd);
                     break;
                 case "sleep":
                 case "hide":
-                    _motionLayer.Reset();
+                    _rig.Expression.ResetAttention();
+                    _rig.Motion.Reset();
                     _windowController.SetMode("sleep", false, _rigLighting.MainCamera, _frameStreamer);
                     break;
                 case "inspect_lookdev":
@@ -231,7 +253,7 @@ namespace YousaStage
 
         private void SetWindowMode(string mode, bool spoutEnabled)
         {
-            if (mode == "sleep") _motionLayer.Reset();
+            if (mode == "sleep") { _rig.Expression.ResetAttention(); _rig.Motion.Reset(); }
             _windowController.SetMode(mode, spoutEnabled, _rigLighting.MainCamera, _frameStreamer);
             if (!_windowController.IsSleeping)
             {
@@ -272,150 +294,175 @@ namespace YousaStage
                 SendJson(new JObject
                 {
                     ["type"] = "ready", ["version"] = "0.1.0",
-                    ["capabilities"] = new JArray("vrm0", "vrm1", "liltoon", "ulipsync", "spout", "lookdev", "set_viewport"),
+                    ["capabilities"] = new JArray("vrm0", "vrm1", "liltoon", "ulipsync", "spout", "lookdev", "outfit_ack", "set_viewport"),
                 });
             }
             catch (Exception ex)
             {
-                SendError("Invalid viewport: " + ex.Message);
+                Debug.LogWarning($"[StageApp] Viewport failed: {ex.GetType().Name}");
+                SendJson(new JObject
+                {
+                    ["type"] = "viewport_error",
+                    ["code"] = "viewport_error",
+                    ["message"] = "Unable to apply viewport.",
+                    ["width"] = cmd["width"], ["height"] = cmd["height"], ["fps"] = cmd["fps"],
+                    ["msaa"] = cmd["msaa"] ?? cmd["msaa_samples"],
+                    ["retained"] = new JObject
+                    {
+                        ["width"] = _frameStreamer.Width, ["height"] = _frameStreamer.Height,
+                        ["msaa"] = _frameStreamer.RequestedMsaa,
+                    },
+                });
             }
+        }
+
+        private void UnloadOutfit()
+        {
+            ++_loadGeneration;
+            _loadCts?.Cancel();
+            _loadCts?.Dispose();
+            _loadCts = null;
+            _frameStreamer.SetHoldOutput(true);
+            _isLoadingOutfit = false;
+            _loadingOutfitId = null;
+            _pendingUserTuning = null;
+            _activeOutfitId = string.Empty;
+            var previous = _rig;
+            _rig = new OutfitRig();
+            previous.Dispose();
+            _rigLighting.ResetFrameDefaults(_frameStreamer, _windowController, _viewportFps);
+            SendJson(new JObject { ["type"] = "outfit_unloaded" });
+            _ = Resources.UnloadUnusedAssets();
         }
 
         private async void StartLoadOutfit(JObject cmd)
         {
+            long session = _session;
             int gen = ++_loadGeneration;
+            string outfitId = cmd["outfit_id"]?.ToString() ?? string.Empty;
+            string format = cmd["format"]?.ToString() ?? "vrm";
+            string path = cmd["path"]?.ToString() ?? string.Empty;
+            bool isPack = string.Equals(format, "yousapack", StringComparison.OrdinalIgnoreCase);
+
+            _frameStreamer.SetHoldOutput(true);
             _isLoadingOutfit = true;
+            _loadingOutfitId = outfitId;
             _pendingUserTuning = null;
             _loadCts?.Cancel();
             _loadCts?.Dispose();
             _loadCts = new CancellationTokenSource();
             CancellationToken ct = _loadCts.Token;
 
-            string outfitId = cmd.Value<string>("outfit_id") ?? string.Empty;
-            string format = cmd.Value<string>("format") ?? "vrm";
-            string path = cmd.Value<string>("path") ?? string.Empty;
-            string bodyType = cmd.Value<string>("body_type") ?? "standard";
-            string stance = cmd.Value<string>("default_stance") ?? "seated";
-            float armScale = cmd.Value<float?>("arm_scale") ?? 1.0f;
-            JObject morphMap = cmd["morph_map"] as JObject;
-            JObject outfitTuning = cmd["outfit_tuning"] as JObject;
-
-            bool isPack = string.Equals(format, "yousapack", StringComparison.OrdinalIgnoreCase);
-            bool isVrm = string.Equals(format, "vrm", StringComparison.OrdinalIgnoreCase);
-            if (!isPack && !isVrm)
-            {
-                _isLoadingOutfit = false;
-                SendError($"Unsupported outfit format '{format}' for outfit '{outfitId}'.", outfitId);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-            {
-                _isLoadingOutfit = false;
-                SendError($"Outfit asset not found: {path}", outfitId);
-                return;
-            }
-
+            var candidate = new OutfitRig();
             try
             {
-                GameObject rootGo = isPack
-                    ? await _packLoader.LoadPackAsync(path, ct)
-                    : await _vrmLoader.LoadVrmAsync(path, ct);
+                if (string.IsNullOrWhiteSpace(outfitId) || string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                    throw new ArgumentException("Missing outfit or asset");
+                if (!isPack && !string.Equals(format, "vrm", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Unsupported outfit format");
 
-                if (rootGo == null || ct.IsCancellationRequested || gen != _loadGeneration)
+                candidate.Root = isPack ? await candidate.Pack.LoadPackAsync(path, ct) :
+                                          await candidate.Vrm.LoadVrmAsync(path, ct);
+                if (ct.IsCancellationRequested || gen != _loadGeneration || _wsServer == null) return;
+                if (candidate.Root == null) throw new InvalidOperationException("Outfit loader returned no model");
+
+                _wsServer.IfCurrent(session, () =>
                 {
-                    if (rootGo != null && gen != _loadGeneration)
-                    {
-                        Destroy(rootGo);
-                    }
-                    if (gen == _loadGeneration)
-                    {
-                        _isLoadingOutfit = false;
-                        _pendingUserTuning = null;
-                    }
-                    return;
-                }
-
-                _frameStreamer?.SetHoldOutput(true);
-                try
-                {
-                    if (isPack)
-                    {
-                        _vrmLoader.UnloadCurrent();
-                    }
-                    else
-                    {
-                        _packLoader.UnloadCurrent();
-                    }
-
-                    _physicsController.Unbind();
-                    _materialHotTuner?.Unbind();
+                    BindCandidate(candidate, cmd, isPack);
+                    var previous = _rig;
+                    _rig = candidate;
                     _activeOutfitId = outfitId;
-                    _activeRootGo = rootGo;
-                    _loadedStance = stance;
-                    _loadedOutfitTuning = outfitTuning != null ? (JObject)outfitTuning.DeepClone() : new JObject();
-                    _materialHotTuner?.Bind(rootGo);
-                    _rigLighting.ResetToBaseline();
-                    _rigLighting.ResetFrameDefaults(_frameStreamer, _windowController, _viewportFps);
-                    _rigLighting.ApplyTuning(outfitTuning, _frameStreamer, _windowController, isUserOverride: false);
-
-                    Animator animator = rootGo.GetComponentInChildren<Animator>();
-                    _activeAnimator = animator;
-                    float armOutward = ReadTuningFloat(outfitTuning, "arm_outward", SeatedPoseController.DefaultArmOutward);
-                    float hairFluff = ReadTuningFloat(outfitTuning, "hair_fluff", SeatedPoseController.DefaultHairFluff);
-
-                    _pmxArmRig.Bind(animator, isPack ? outfitTuning?["pmx_arm_rig"] as JObject : null);
-                    _poseController.Bind(animator, stance, armScale, armOutward, hairFluff, bodyType,
-                        _pmxArmRig, outfitTuning?["arm_pose"] as JObject);
-                    _motionLayer.Bind(animator, stance);
-                    _expressionDriver.Bind(rootGo, morphMap);
-                    ApplyExpressionTuning(outfitTuning);
-
-                    _poseController.ApplyBasePose(Time.time, suppressBreath: false, skipStyledHair: false);
-                    _expressionDriver.ApplyCurrentFrame(0f);
-                    _pmxArmRig.Apply();
-
-                    _physicsController.Bind(rootGo, animator, stance, outfitTuning);
-                    for (int i = 0; i < 3; i++)
+                    candidate = null; // Ownership has transferred to StageApp.
+                    SendJson(new JObject
                     {
-                        _physicsController.PrewarmStep(1f / 60f);
-                    }
-
-                    _rigLighting.ApplyAutoFraming(animator, rootGo, outfitTuning);
-
-                    _isLoadingOutfit = false;
-                    if (_pendingUserTuning != null)
-                    {
-                        _rigLighting.ApplyTuning(_pendingUserTuning, _frameStreamer, _windowController, isUserOverride: true);
-                        ApplyExpressionTuning(_pendingUserTuning);
-                        _physicsController.ApplyTuning(_pendingUserTuning);
-                        _pendingUserTuning = null;
-                    }
-                }
-                finally
-                {
-                    _frameStreamer?.SetHoldOutput(false);
-                }
-
-                SendJson(new JObject
-                {
-                    ["type"] = "outfit_loaded",
-                    ["outfit_id"] = outfitId,
-                    ["format"] = format,
+                        ["type"] = "outfit_loaded", ["outfit_id"] = outfitId, ["format"] = format,
+                    });
+                    previous.Dispose();
+                    _ = Resources.UnloadUnusedAssets();
                 });
-
-                _ = Resources.UnloadUnusedAssets();
             }
             catch (Exception ex)
             {
+                if (gen != _loadGeneration || ct.IsCancellationRequested) return;
+                Debug.LogError($"[StageApp] Outfit load failed: {ex}");
+                if (candidate != null)
+                    _wsServer?.IfCurrent(session, () => SendError("Failed to load outfit.", outfitId));
+            }
+            finally
+            {
+                candidate?.Dispose();
                 if (gen == _loadGeneration)
                 {
                     _isLoadingOutfit = false;
+                    _loadingOutfitId = null;
                     _pendingUserTuning = null;
-                    Debug.LogError($"[StageApp] Failed to load outfit '{outfitId}': {ex}");
-                    SendError($"Failed to load outfit '{outfitId}': {ex.Message}", outfitId);
+                    if (_rig?.Root != null)
+                        _wsServer?.IfCurrent(session, () => _frameStreamer.SetHoldOutput(false, session));
                 }
             }
+        }
+
+        private void BindCandidate(OutfitRig candidate, JObject cmd, bool isPack)
+        {
+            GameObject root = candidate.Root;
+            Animator animator = candidate.Animator = root.GetComponentInChildren<Animator>();
+            string stance = candidate.Stance = cmd["default_stance"]?.ToString() ?? "seated";
+            string bodyType = cmd["body_type"]?.ToString() ?? "standard";
+            float armScale = ReadTuningFloat(cmd, "arm_scale", 1f);
+            JObject tuning = candidate.Tuning = cmd["outfit_tuning"] as JObject ?? new JObject();
+            float armOutward = ReadTuningFloat(tuning, "arm_outward", SeatedPoseController.DefaultArmOutward);
+            float hairFluff = ReadTuningFloat(tuning, "hair_fluff", SeatedPoseController.DefaultHairFluff);
+
+            candidate.Materials.Bind(root);
+            candidate.Arms.Bind(animator, isPack ? tuning["pmx_arm_rig"] as JObject : null);
+            candidate.Pose.Bind(animator, stance, armScale, armOutward, hairFluff, bodyType,
+                candidate.Arms, tuning["arm_pose"] as JObject);
+            candidate.Motion.Bind(animator, stance);
+            candidate.Motion.TouchSettled += elapsed => _wsServer?.IfCurrent(_session, () => SendJson(new JObject {
+                ["type"] = "motion_settled", ["outfit_id"] = _activeOutfitId, ["elapsed_ms"] = elapsed,
+            }));
+            candidate.Expression.Bind(root, cmd["morph_map"] as JObject);
+            ApplyExpressionTuning(tuning, candidate.Expression);
+            candidate.Pose.ApplyBasePose(Time.time, suppressBreath: false, skipStyledHair: false);
+            candidate.Expression.ApplyCurrentFrame(0f);
+            candidate.Arms.Apply();
+            candidate.Physics.Bind(root, animator, stance, tuning);
+            for (int i = 0; i < 3; i++) candidate.Physics.PrewarmStep(1f / 60f);
+            if (_pendingUserTuning != null)
+            {
+                ApplyExpressionTuning(_pendingUserTuning, candidate.Expression);
+                candidate.Physics.ApplyTuning(_pendingUserTuning);
+            }
+
+            // Camera, lights and post-FX are shared. Apply them last, rolling
+            // back to the still-bound rig if any of these operations fail.
+            try
+            {
+                ApplyScene(candidate);
+                if (_pendingUserTuning != null) ApplyLiveLighting(candidate, _pendingUserTuning, false);
+            }
+            catch
+            {
+                ApplyScene(_rig);
+                throw;
+            }
+        }
+
+        private void ApplyScene(OutfitRig rig)
+        {
+            _rigLighting.ResetToBaseline();
+            _rigLighting.ResetFrameDefaults(_frameStreamer, _windowController, _viewportFps);
+            _rigLighting.ApplyTuning(rig.Tuning, _frameStreamer, _windowController, isUserOverride: false);
+            if (rig.Root != null) _rigLighting.ApplyAutoFraming(rig.Animator, rig.Root, rig.Tuning);
+            if (rig.LightingOverrides.Count != 0)
+                _rigLighting.ApplyTuning(rig.LightingOverrides, _frameStreamer, _windowController, true, true);
+        }
+
+        private void ApplyLiveLighting(OutfitRig rig, JObject tuning, bool lookDev)
+        {
+            _rigLighting.ApplyTuning(tuning, _frameStreamer, _windowController, true, lookDev);
+            foreach (var prop in tuning.Properties())
+                rig.LightingOverrides[prop.Name] = prop.Value?.DeepClone();
         }
 
         private static float ReadTuningFloat(JObject tuning, string key, float fallback)
@@ -435,32 +482,33 @@ namespace YousaStage
             }
         }
 
-        private void ApplyExpressionTuning(JObject tuning)
+        private void ApplyExpressionTuning(JObject tuning, SemanticExpressionDriver expression = null)
         {
-            if (tuning == null || _expressionDriver == null) return;
+            expression = expression ?? _rig.Expression;
+            if (tuning == null || expression == null) return;
             if (tuning["idle_smile"] != null)
             {
-                try { _expressionDriver.SetIdleSmile(tuning["idle_smile"].Value<float>()); } catch (Exception) { }
+                try { expression.SetIdleSmile(tuning["idle_smile"].Value<float>()); } catch (Exception) { }
             }
             if (tuning["idle_brow_up"] != null)
             {
-                try { _expressionDriver.SetIdleBrowUp(tuning["idle_brow_up"].Value<float>()); } catch (Exception) { }
+                try { expression.SetIdleBrowUp(tuning["idle_brow_up"].Value<float>()); } catch (Exception) { }
             }
             if (tuning["idle_eye_open"] != null)
             {
-                try { _expressionDriver.SetIdleEyeOpen(tuning["idle_eye_open"].Value<float>()); } catch (Exception) { }
+                try { expression.SetIdleEyeOpen(tuning["idle_eye_open"].Value<float>()); } catch (Exception) { }
             }
             if (tuning["idle_eye_relax"] != null)
             {
-                _expressionDriver.SetIdleEyeRelax(ReadTuningFloat(tuning, "idle_eye_relax", 0f));
+                expression.SetIdleEyeRelax(ReadTuningFloat(tuning, "idle_eye_relax", 0f));
             }
             if (tuning["head_pitch_bias"] != null)
             {
-                try { _expressionDriver.SetHeadPitchBias(tuning["head_pitch_bias"].Value<float>()); } catch (Exception) { }
+                try { expression.SetHeadPitchBias(tuning["head_pitch_bias"].Value<float>()); } catch (Exception) { }
             }
             if (tuning["motion_scale"] != null)
             {
-                try { _expressionDriver.SetMotionScale(tuning["motion_scale"].Value<float>()); } catch (Exception) { }
+                try { expression.SetMotionScale(tuning["motion_scale"].Value<float>()); } catch (Exception) { }
             }
         }
 
@@ -476,13 +524,13 @@ namespace YousaStage
             {
                 ["type"] = "lookdev_info",
                 ["outfit_id"] = _activeOutfitId,
-                ["materials"] = _materialHotTuner != null ? _materialHotTuner.BuildMaterialsArray() : new JArray(),
+                ["materials"] = _rig.Materials != null ? _rig.Materials.BuildMaterialsArray() : new JArray(),
                 ["scene"] = _rigLighting != null ? _rigLighting.BuildInspectPayload(_frameStreamer) : new JObject(),
             };
-            JObject armMetrics = PmxArmRig.Measure(_activeAnimator,
-                armRigProbe ?? _loadedOutfitTuning?["pmx_arm_rig"] as JObject);
+            JObject armMetrics = PmxArmRig.Measure(_rig.Animator,
+                armRigProbe ?? _rig.Tuning?["pmx_arm_rig"] as JObject);
             if (armMetrics != null) info["arm_metrics"] = armMetrics;
-            info["motion"] = _motionLayer.Inspect();
+            info["motion"] = _rig.Motion.Inspect();
             SendJson(info);
         }
 
@@ -496,41 +544,47 @@ namespace YousaStage
 
             if (cmd.Value<bool?>("reset_materials") == true)
             {
-                _materialHotTuner?.ResetAll();
+                _rig.Materials?.ResetAll();
             }
 
             if (cmd.Value<bool?>("reset_lighting") == true)
             {
+                _rig.LightingOverrides.RemoveAll();
                 _rigLighting.ResetToBaseline();
                 _rigLighting.ResetFrameDefaults(_frameStreamer, _windowController, _viewportFps);
-                _rigLighting.ApplyTuning(_loadedOutfitTuning, _frameStreamer, _windowController, isUserOverride: false);
-                if (_activeAnimator != null || _activeRootGo != null)
+                _rigLighting.ApplyTuning(_rig.Tuning, _frameStreamer, _windowController, isUserOverride: false);
+                if (_rig.Animator != null || _rig.Root != null)
                 {
-                    _rigLighting.ApplyAutoFraming(_activeAnimator, _activeRootGo, _loadedOutfitTuning);
+                    _rigLighting.ApplyAutoFraming(_rig.Animator, _rig.Root, _rig.Tuning);
                 }
             }
 
             if (cmd["tuning"] is JObject lookTuning)
             {
-                _rigLighting.ApplyTuning(lookTuning, _frameStreamer, _windowController, isUserOverride: true, allowFramingOverride: true);
+                ApplyLiveLighting(_rig, lookTuning, true);
                 ApplyExpressionTuning(lookTuning);
-                bool poseChanged = _poseController != null && _poseController.ApplyPoseTuning(lookTuning);
+                bool poseChanged = _rig.Pose != null && _rig.Pose.ApplyPoseTuning(lookTuning);
                 if (lookTuning["stance"] != null && lookTuning["stance"].Type == JTokenType.String)
                 {
-                    _physicsController?.SetStance(lookTuning["stance"].Value<string>());
+                    string stance = lookTuning["stance"].Value<string>();
+                    if (!string.IsNullOrWhiteSpace(stance))
+                    {
+                        _rig.Motion.SetSeated(stance != "standing");
+                        _rig.Physics?.SetStance(stance);
+                    }
                 }
-                _physicsController?.ApplyTuning(lookTuning);
+                _rig.Physics?.ApplyTuning(lookTuning);
 
                 if (poseChanged)
                 {
-                    bool hasPose = _expressionDriver != null && _expressionDriver.HasActivePoseFrame;
-                    bool skipHair = _physicsController != null && _physicsController.IsHairPhysicsActive;
-                    _poseController?.ApplyBasePose(Time.time, suppressBreath: hasPose, skipStyledHair: skipHair);
+                    bool hasPose = _rig.Expression != null && _rig.Expression.HasActivePoseFrame;
+                    bool skipHair = _rig.Physics != null && _rig.Physics.IsHairPhysicsActive;
+                    _rig.Pose?.ApplyBasePose(Time.time, suppressBreath: hasPose, skipStyledHair: skipHair);
 
                     bool hasExplicitCamPos = lookTuning["cam_pos"] != null && lookTuning["cam_pos"].Type != JTokenType.Null;
-                    if (!hasExplicitCamPos && (_activeAnimator != null || _activeRootGo != null))
+                    if (!hasExplicitCamPos && (_rig.Animator != null || _rig.Root != null))
                     {
-                        _rigLighting.ApplyAutoFraming(_activeAnimator, _activeRootGo, lookTuning);
+                        _rigLighting.ApplyAutoFraming(_rig.Animator, _rig.Root, lookTuning);
                     }
                 }
             }
@@ -541,9 +595,9 @@ namespace YousaStage
                 ["applied_props"] = 0,
                 ["warnings"] = new JArray(),
             };
-            if (cmd["materials"] != null && cmd["materials"].Type != JTokenType.Null && _materialHotTuner != null)
+            if (cmd["materials"] != null && cmd["materials"].Type != JTokenType.Null && _rig.Materials != null)
             {
-                matResult = _materialHotTuner.ApplyMaterialPatches(cmd["materials"]);
+                matResult = _rig.Materials.ApplyMaterialPatches(cmd["materials"]);
             }
 
             SendJson(new JObject
@@ -562,38 +616,40 @@ namespace YousaStage
                 return;
             }
 
-            _materialHotTuner?.ResetAll();
+            _rig.Materials?.ResetAll();
+            _rig.LightingOverrides.RemoveAll();
             _rigLighting.ResetToBaseline();
             _rigLighting.ResetFrameDefaults(_frameStreamer, _windowController, _viewportFps);
-            _rigLighting.ApplyTuning(_loadedOutfitTuning, _frameStreamer, _windowController, isUserOverride: false);
+            _rigLighting.ApplyTuning(_rig.Tuning, _frameStreamer, _windowController, isUserOverride: false);
 
-            if (_expressionDriver != null)
+            if (_rig.Expression != null)
             {
-                _expressionDriver.SetIdleSmile(0f);
-                _expressionDriver.SetIdleBrowUp(0f);
-                _expressionDriver.SetIdleEyeOpen(0f);
-                _expressionDriver.SetIdleEyeRelax(0f);
-                _expressionDriver.SetHeadPitchBias(0f);
-                _expressionDriver.SetMotionScale(1.0f);
+                _rig.Expression.SetIdleSmile(0f);
+                _rig.Expression.SetIdleBrowUp(0f);
+                _rig.Expression.SetIdleEyeOpen(0f);
+                _rig.Expression.SetIdleEyeRelax(0f);
+                _rig.Expression.SetHeadPitchBias(0f);
+                _rig.Expression.SetMotionScale(1.0f);
             }
-            ApplyExpressionTuning(_loadedOutfitTuning);
+            ApplyExpressionTuning(_rig.Tuning);
 
-            _poseController?.ResetToLoadedPose();
-            _physicsController?.SetStance(_loadedStance);
+            _rig.Pose?.ResetToLoadedPose();
+            _rig.Motion.SetSeated(_rig.Stance != "standing");
+            _rig.Physics?.SetStance(_rig.Stance);
 
             var physicsReset = new JObject
             {
-                ["physics_mode"] = _loadedOutfitTuning["physics_mode"]?.DeepClone() ?? "full",
-                ["physics_stiffness"] = _loadedOutfitTuning["physics_stiffness"]?.DeepClone() ?? 1.0f,
+                ["physics_mode"] = _rig.Tuning["physics_mode"]?.DeepClone() ?? "full",
+                ["physics_stiffness"] = _rig.Tuning["physics_stiffness"]?.DeepClone() ?? 1.0f,
             };
-            _physicsController?.ApplyTuning(physicsReset);
+            _rig.Physics?.ApplyTuning(physicsReset);
 
-            _poseController?.ApplyBasePose(Time.time, suppressBreath: false, skipStyledHair: false);
-            _expressionDriver?.ApplyCurrentFrame(0f);
-            _pmxArmRig.Apply();
-            if (_activeAnimator != null || _activeRootGo != null)
+            _rig.Pose?.ApplyBasePose(Time.time, suppressBreath: false, skipStyledHair: false);
+            _rig.Expression?.ApplyCurrentFrame(0f);
+            _rig.Arms.Apply();
+            if (_rig.Animator != null || _rig.Root != null)
             {
-                _rigLighting.ApplyAutoFraming(_activeAnimator, _activeRootGo, _loadedOutfitTuning);
+                _rigLighting.ApplyAutoFraming(_rig.Animator, _rig.Root, _rig.Tuning);
             }
 
             SendJson(new JObject

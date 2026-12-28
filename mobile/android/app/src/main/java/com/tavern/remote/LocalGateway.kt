@@ -6,10 +6,12 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -156,19 +158,26 @@ class LocalGateway(
         probePool = null
     }
 
-    fun switchRoute(newRoute: UpstreamRoute, forceResetSockets: Boolean = false): Boolean {
+    fun switchRoute(newRoute: UpstreamRoute, forceResetSockets: Boolean = false): Boolean =
+        applyRoute(newRoute, forceResetSockets)
+
+    private fun applyRoute(
+        newRoute: UpstreamRoute,
+        forceResetSockets: Boolean = false,
+        expectedEpoch: Long? = null,
+    ): Boolean {
         val changed: Boolean
-        val shouldNotify: Boolean
+        val next: RouteState
         synchronized(routeLock) {
             val prev = routeState.get()
+            if (!running.get() || (expectedEpoch != null && prev.epoch != expectedEpoch)) return false
             changed = prev.route != newRoute
-            shouldNotify = changed || forceResetSockets
-            if (shouldNotify) {
-                routeState.set(RouteState(newRoute, nextEpoch.getAndIncrement()))
-                closeAllTunnels()
-            }
+            if (!changed && !forceResetSockets) return false
+            next = RouteState(newRoute, nextEpoch.getAndIncrement())
+            routeState.set(next)
+            closeAllTunnels()
         }
-        if (shouldNotify) {
+        if (running.get() && routeState.get() === next) {
             onRouteChanged?.invoke(newRoute)
         }
         return changed
@@ -187,7 +196,11 @@ class LocalGateway(
         easyTierLocalPort: Int,
         probeTimeoutMs: Int = DEFAULT_PROBE_TIMEOUT_MS,
         easyTierReady: Boolean = true,
+        confirm: (UpstreamRoute) -> Boolean = { it.mode != RouteMode.CUSTOM || probeRoute(profile, it) },
     ): UpstreamRoute {
+        // A ping may finish after stop(), even after a new gateway has started.
+        val expectedEpoch = currentRouteEpoch
+        if (!running.get()) return activeRoute
         val customTarget = profile.resolveCustomTarget()
         val chosen = when (customTarget) {
             is CustomTarget.TcpGateway -> {
@@ -212,8 +225,10 @@ class LocalGateway(
                 }
             }
         }
-        switchRoute(chosen)
-        return chosen
+        val verified = if (profile.instanceId.isNotBlank() && confirm(chosen)) chosen
+            else UpstreamRoute(RouteMode.OFFLINE, "", 0)
+        applyRoute(verified, expectedEpoch = expectedEpoch)
+        return activeRoute
     }
 
     fun findFirstHealthyLanIp(
@@ -273,7 +288,8 @@ class LocalGateway(
                 break
             }
             try {
-                pool.execute { handleAcceptedClient(client) }
+                val accepted = routeState.get()
+                pool.execute { handleAcceptedClient(client, accepted) }
             } catch (_: RejectedExecutionException) {
                 closeQuietly(client)
                 break
@@ -281,8 +297,7 @@ class LocalGateway(
         }
     }
 
-    private fun handleAcceptedClient(client: Socket) {
-        val snapshot = routeState.get()
+    private fun handleAcceptedClient(client: Socket, snapshot: RouteState) {
         val route = snapshot.route
         val expectedEpoch = snapshot.epoch
         if (route.host.isBlank() || route.port !in 1..65535) {
@@ -352,16 +367,17 @@ class LocalGateway(
         }
 
         val remainingSides = AtomicInteger(2)
-        val finishSide = { shutdownHalf: () -> Unit, errorClose: Boolean ->
-            if (errorClose) {
-                activeTunnels.remove(tunnel)
-                tunnel.close()
-            } else {
-                try {
-                    shutdownHalf()
-                } catch (_: IOException) {
-                }
-                if (remainingSides.decrementAndGet() <= 0) {
+        fun forward(from: Socket, to: Socket) {
+            var completed = false
+            try {
+                // Route changes may close either socket even before stream acquisition.
+                pumpStream(from.getInputStream(), to.getOutputStream())
+                if (!to.isClosed && !to.isOutputShutdown) to.shutdownOutput()
+                completed = true
+            } catch (_: IOException) {
+                // Both pumps must exit on a failed connection.
+            } finally {
+                if (!completed || remainingSides.decrementAndGet() == 0) {
                     activeTunnels.remove(tunnel)
                     tunnel.close()
                 }
@@ -369,34 +385,23 @@ class LocalGateway(
         }
 
         try {
-            pool.execute {
-                val ok = pumpStream(client.getInputStream(), upstream.getOutputStream())
-                finishSide({ if (!upstream.isClosed && !upstream.isOutputShutdown) upstream.shutdownOutput() }, !ok)
-            }
-            pool.execute {
-                val ok = pumpStream(upstream.getInputStream(), client.getOutputStream())
-                finishSide({ if (!client.isClosed && !client.isOutputShutdown) client.shutdownOutput() }, !ok)
-            }
+            pool.execute { forward(client, upstream) }
+            pool.execute { forward(upstream, client) }
         } catch (_: RejectedExecutionException) {
             activeTunnels.remove(tunnel)
             tunnel.close()
         }
     }
 
-    private fun pumpStream(input: InputStream, output: OutputStream): Boolean {
+    private fun pumpStream(input: InputStream, output: OutputStream) {
         val buffer = ByteArray(16 * 1024)
-        return try {
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (read > 0) {
-                    output.write(buffer, 0, read)
-                    output.flush()
-                }
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) {
+                output.write(buffer, 0, read)
+                output.flush()
             }
-            true
-        } catch (_: IOException) {
-            false
         }
     }
 
@@ -405,31 +410,61 @@ class LocalGateway(
         const val DEFAULT_PROBE_TIMEOUT_MS = 800
         private const val UPSTREAM_CONNECT_TIMEOUT_MS = 5000
 
+        fun probeRoute(profile: RemoteProfile, route: UpstreamRoute): Boolean {
+            if (profile.instanceId.isBlank()) return false
+            return when (route.mode) {
+                RouteMode.WIFI, RouteMode.EASYTIER ->
+                    probeLanPing(route.host, route.port, profile.instanceId, 2500)
+                RouteMode.CUSTOM -> profile.resolveCustomTarget()?.let {
+                    probeCustomInstance(it) == profile.instanceId
+                } ?: false
+                RouteMode.OFFLINE -> false
+            }
+        }
+
+        fun probeCustomInstance(target: CustomTarget): String? = when (target) {
+            is CustomTarget.TcpGateway -> tcpInstance(target.host, target.port, 2000)
+            is CustomTarget.DirectHttps -> httpsInstance(target.baseUrl)
+        }
+
         fun probeLanPing(
             host: String,
             port: Int,
-            expectedInstanceId: String = "",
+            expectedInstanceId: String,
             timeoutMs: Int = DEFAULT_PROBE_TIMEOUT_MS,
-        ): Boolean {
-            if (host.isBlank() || port !in 1..65535) return false
+        ): Boolean = expectedInstanceId.isNotBlank() && tcpInstance(host, port, timeoutMs) == expectedInstanceId
+
+        private fun pingIdentity(body: String): String? {
+            val json = JSONObject(body)
+            if (json.opt("ok") != true || json.opt("remote") != true) return null
+            return json.instanceIdOrNull()
+        }
+
+        private fun tcpInstance(host: String, port: Int, timeoutMs: Int): String? {
+            if (host.isBlank() || port !in 1..65535) return null
             return try {
-                val resp = executeRawHttp(
-                    host = host,
-                    port = port,
-                    method = "GET",
-                    path = "/api/remote/ping",
-                    timeoutMs = timeoutMs,
-                )
-                if (resp.statusCode != 200) return false
-                val json = JSONObject(resp.body)
-                if (!json.optBoolean("ok", false)) return false
-                if (expectedInstanceId.isNotBlank() && json.has("instance_id")) {
-                    val actualId = json.optString("instance_id", "").trim()
-                    if (actualId != expectedInstanceId) return false
-                }
-                true
+                val resp = executeRawHttp(host, port, "GET", "/api/remote/ping", timeoutMs = timeoutMs)
+                if (resp.statusCode == 200) pingIdentity(resp.body) else null
             } catch (_: Exception) {
-                false
+                null
+            }
+        }
+
+        private fun httpsInstance(baseUrl: String): String? {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = URL("$baseUrl/api/remote/ping").openConnection() as HttpURLConnection
+                conn.connectTimeout = 3000
+                conn.readTimeout = 3000
+                conn.instanceFollowRedirects = false
+                conn.useCaches = false
+                if (conn.responseCode != 200) return null
+                val bytes = conn.inputStream.use { readBounded(it, 8192) }
+                if (bytes.size >= 8192) null else pingIdentity(String(bytes, Charsets.UTF_8))
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
             }
         }
 

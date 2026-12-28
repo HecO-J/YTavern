@@ -2,6 +2,49 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {openApp, selectSettingsTab} from "./support/browser.mjs";
 
+test("a delayed lyrics save preserves newer typing and a plain draft remains editable", async t => {
+  const song = {id:"draft", character_id:"sample", title:"夜航", aliases:[], kind:"song",
+    full_audio:"mix.wav", vocal_audio:"vocal.wav", vocal_status:"ready", lrc_file:"", plain_draft:true,
+    duration_s:64, vocal_duration_s:64, highlight_start_s:8, highlight_end_s:26};
+  let saved = "第一稿";
+  let release;
+  const delayed = new Promise(done => {release = done;});
+  const page = await openApp(t, {async api({pathname}, req) {
+    if (pathname === "/api/songs") return {json:{songs:[song]}};
+    if (pathname === "/api/songs/separation_status") return {json:{
+      runtime_installed:true, lyrics_installed:true, active_song_id:"", queue:[], progress:0,
+    }};
+    if (pathname === "/api/songs/draft/lyrics") return {json:{raw_text:saved,lyrics:[]}};
+    if (pathname === "/api/songs/draft/lyrics/edit") {
+      await delayed;
+      saved = req.postDataJSON().text;
+      return {json:{song,queued_align:false}};
+    }
+  }});
+  const button = name => page.getByRole("button", {name,exact:typeof name === "string"});
+  await button("设置").click();
+  await selectSettingsTab(page, "songs");
+  await button(/展开 夜航/).click();
+  await button("编辑 / 选段").click();
+  const input = page.getByLabel("歌词文本", {exact:true});
+  try {
+    await input.fill("第二稿");
+    const sent = page.waitForRequest(req => new URL(req.url()).pathname.endsWith("/lyrics/edit"));
+    await button("直接保存歌词").click();
+    await sent;
+    await input.fill("第三稿");
+    release();
+    await t.waitFor(async () => assert.equal(await button("直接保存歌词").isEnabled(), true));
+    assert.equal(saved, "第二稿");
+    assert.equal(await input.inputValue(), "第三稿");
+    assert.equal(await button("字字对轴").isVisible(), true);
+    await page.getByText("曲目信息与高级操作", {exact:true}).click();
+    await button("删歌词").waitFor();
+    await button("直接保存歌词").click();
+    await t.waitFor(() => assert.equal(saved, "第三稿"));
+  } finally { release(); }
+});
+
 test("songbook previews complete phrases and keeps a manual selection during reanalysis", async t => {
   const song = {
     id: "phrase", character_id: "sample", title: "夜航", aliases: [], kind: "song",

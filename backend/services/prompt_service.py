@@ -26,14 +26,15 @@ from backend.prompt.preset_manager import PromptSources, render_macros
 from backend.prompt.world_info import WorldInfoEngine
 from backend.core.local_data import read_document
 from backend.services.connection_resolver import resolve_session_connection
-from backend.services.runtime import AppRuntime
+from backend.services.runtime import AppRuntime, character_snapshot
 from backend.services.sleep_scheduler import preview_window_status, recent_prompt_window
 from backend.services import bgm_store, song_store
-from backend.services.singing_director import latest_song_note, prepare_song_turn, songbook_prompt
+from backend.services.singing_director import prepare_song_turn, songbook_prompt, song_background
 from backend.services.vision_service import VisionFrame
 from backend.storage.repositories.memory_v2_repo import new_session_flags
 from backend.storage.repositories.memory_trace import build_receipt, prompt_stamp
 from backend.storage.repositories.recall_turns import discard_pending_recall
+from backend.storage.repositories.session_repo import ActiveBranchChanged
 from backend.voice.emotion_registry import format_emotion_menu_for_prompt
 
 
@@ -427,11 +428,13 @@ def compile_session_prompt(
         rt.db, songs, song_prefs, character_id=sess.get("character_id") or rt.active_pack.id,
         session_id=session_id, branch_id=branch_id, cutoff=cutoff_before_seq, history=listener_turns,
         request=current_request, turn_source=turn_source, continuation=continuation, history_enabled=sources.history,
+        core_slots=living.core_slots if living and "personaDescription" not in sources.disabled else (),
     )
     bundle["song_turn"] = song_turn
+    background, active_music = song_background(song_turn, (now or local_now()).timestamp())
     song_context = "\n".join(filter(None, [
         songbook_prompt(songs, song_prefs, song_turn, budget=1500),
-        latest_song_note(song_turn.previous) if sources.history else "",
+        background,
     ]))
     plugin_result = {}
     manager = getattr(rt, "plugin_manager", None)
@@ -484,6 +487,7 @@ def compile_session_prompt(
         tts_engine=active_tts_engine,
         paralinguistic_enabled=bool(voice_cfg.get("cosyvoice_paralinguistic_enabled", True)),
         living_memory=living,
+        active_music=active_music,
         revisit_thought_enabled=mem_cfg.get("revisit_thought_enabled") is True,
     )
     local_reply = turn_source == "chat" and bool(bundle["plugin_slash_reply"])
@@ -613,17 +617,23 @@ def create_session_with_greeting(
     profile_id: str = "deepseek",
     *,
     ensure_default: bool = False,
+    expected_pack: CharacterPack | None = None,
+    expected_character_epoch: int | None = None,
 ) -> Dict[str, Any]:
     """创建新会话并把角色卡去重后的开场白填入 Turn-0 的多版本 Swipe。"""
+    current, epoch = character_snapshot(rt)
+    pack = expected_pack or current
+    if (pack is not current or (character_id and pack.id != character_id)
+            or (expected_character_epoch is not None and epoch != expected_character_epoch)):
+        if ensure_default:
+            return {}
+        raise ActiveBranchChanged("当前角色已切换，请刷新后重试")
     cfg = load_user_config()
     session_id = f"sess_{uuid.uuid4().hex[:10]}"
     branch_id = f"br_{uuid.uuid4().hex[:8]}"
     local_time = local_now()
     now = local_time.astimezone(timezone.utc).isoformat()
 
-    pack = rt.active_pack
-    if ensure_default and character_id and pack.id != character_id:
-        return {}
     character_id = pack.id
     title = title or pack.default_session_title or "新对话"
     preset_id = preset_id or cfg.get("active_preset_id") or pack.default_preset_id
@@ -632,7 +642,7 @@ def create_session_with_greeting(
     c_data = card.get("data", {})
 
     pers = rt.personas.get_persona(persona_id)
-    user_name = rt.display_persona(pers or {"id": "default_user"}).get("name") or pack.default_user_name
+    user_name = rt.display_persona(pers or {"id": "default_user"}, pack).get("name") or pack.default_user_name
 
     first = c_data.get("first_mes") or ""
     alternates = c_data.get("alternate_greetings") or []
@@ -648,12 +658,14 @@ def create_session_with_greeting(
     macro_ctx = {"char": str(c_data.get("nickname") or c_data.get("name") or pack.display_name), "user": user_name}
 
     with rt.db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if rt.active_pack is not pack or rt.character_epoch != epoch:
+            if ensure_default:
+                return {}
+            raise ActiveBranchChanged("当前角色已切换，请刷新后重试")
         if ensure_default:
             # Concurrent tabs may all have seen an empty list. Only the first
             # writer may create an implicit session. Explicit POSTs stay distinct.
-            conn.execute("BEGIN IMMEDIATE")
-            if rt.active_pack is not pack:
-                return {}
             existing = conn.execute("""
                 SELECT id AS session_id, active_branch_id AS branch_id FROM sessions
                 WHERE character_id=? AND library_state!='trash' ORDER BY updated_at DESC LIMIT 1
@@ -710,4 +722,11 @@ def create_session_with_greeting(
                     """,
                     (swp_id, msg_id, idx, rendered_raw, disp, now),
                 )
+        with rt.character_lock:
+            if rt.active_pack is not pack or rt.character_epoch != epoch:
+                if ensure_default:
+                    conn.rollback()
+                    return {}
+                raise ActiveBranchChanged("当前角色已切换，请刷新后重试")
+            conn.commit()
     return {"session_id": session_id, "branch_id": branch_id}

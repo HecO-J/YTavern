@@ -1,25 +1,91 @@
 import { useEffect } from "preact/hooks";
 import type { RefObject } from "preact";
 
+let nativePopover: boolean | undefined;
+const dismissers = new WeakMap<HTMLElement, () => void>();
+
+export function supportsNativePopover(): boolean {
+  if (nativePopover !== undefined) return nativePopover;
+  try {
+    const probe = document.createElement("div");
+    if (!("popover" in probe) || typeof probe.showPopover !== "function" ||
+        typeof probe.hidePopover !== "function") return nativePopover = false;
+    // Older WebViews and partial polyfills can expose the API but reject the selector.
+    probe.matches(":popover-open");
+    document.querySelector(":popover-open");
+    return nativePopover = true;
+  } catch {
+    return nativePopover = false;
+  }
+}
+
+export function isPopoverOpen(el: HTMLElement): boolean {
+  return el.classList.contains("is-open") || (supportsNativePopover() && el.matches(":popover-open"));
+}
+
+export function hasOpenPopover(): boolean {
+  return !!document.querySelector(".composer-popover-menu.is-open, .term-tip-popover.is-open, [popover].is-open") ||
+    (supportsNativePopover() && !!document.querySelector(":popover-open"));
+}
+
+export function registerPopoverEscape(el: HTMLElement, dismiss: () => void): () => void {
+  dismissers.set(el, dismiss);
+  return () => dismissers.delete(el);
+}
+
+/** Capture before the underlying menu, recorder or native dialog sees the same key. */
+export function handlePopoverEscape(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  const dialog = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog[open]");
+  const scope = dialog ?? document;
+  for (const selector of [".term-tip-popover", ".composer-popover-menu"]) {
+    for (const el of scope.querySelectorAll<HTMLElement>(selector)) {
+      const dismiss = dismissers.get(el);
+      if (!dismiss || el.closest("dialog") !== dialog || !isPopoverOpen(el)) continue;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) dismiss();
+      return;
+    }
+  }
+}
+
+// A frosted parent or transformed dialog can establish the fixed containing
+// block. Subtract its origin rather than positioning twice from the viewport.
+export function positionFallback(el: HTMLElement, trigger: HTMLElement): void {
+  const r = trigger.getBoundingClientRect();
+  Object.assign(el.style, { position: "fixed", inset: "0 auto auto 0", margin: "0", zIndex: "80" });
+  const origin = el.getBoundingClientRect();
+  const left = Math.max(10, Math.min(window.innerWidth - el.offsetWidth - 10, r.left));
+  const above = r.top - el.offsetHeight - 8;
+  const top = above >= 12 ? above : Math.max(12, Math.min(r.bottom + 8, window.innerHeight - el.offsetHeight - 12));
+  el.style.left = `${left - origin.left}px`;
+  el.style.top = `${top - origin.top}px`;
+}
+
+function setFallbackOpen(menu: HTMLElement, open: boolean, dock = menu.closest(".composer-dock-floating")): void {
+  menu.classList.toggle("is-open", open);
+  menu.style.display = open ? "block" : "none";
+  dock?.classList.toggle("has-fallback-menu", open || !!dock.querySelector(".composer-popover-menu.is-open"));
+}
+
 export function closePopoverMenu(
   menuEl: HTMLDivElement | null,
   triggerEl: HTMLButtonElement | null,
   fromPointer = true
 ): void {
   try {
-    menuEl?.hidePopover?.();
+    if (supportsNativePopover()) menuEl?.hidePopover?.();
   } catch {
     // ignore
   }
-  menuEl?.classList.remove("is-open");
-  if (menuEl && !Object.hasOwn(HTMLElement.prototype, "popover")) {
-    menuEl.style.display = "none";
-  }
+  if (menuEl && !supportsNativePopover()) setFallbackOpen(menuEl, false);
+  else menuEl?.classList.remove("is-open");
   triggerEl?.setAttribute("aria-expanded", "false");
   if (fromPointer) {
     triggerEl?.focus({ focusVisible: false } as FocusOptions);
   } else {
-    triggerEl?.focus();
+    triggerEl?.focus({ preventScroll: true });
   }
 }
 
@@ -34,32 +100,21 @@ export function usePopoverMenu(
     const focusgroupEl = groupRef.current;
     if (!triggerEl || !menuEl) return;
 
-    const cleanups: Array<() => void> = [];
-    const hasPopover = Object.hasOwn(HTMLElement.prototype, "popover");
+    const cleanups = [registerPopoverEscape(menuEl, () => closePopoverMenu(menuEl, triggerEl, false))];
+    const hasPopover = supportsNativePopover();
     const hasInvoker = hasPopover && "commandForElement" in HTMLButtonElement.prototype;
     const hasFocusGroup = "focusGroup" in HTMLElement.prototype;
-    const hasAnchorPos = typeof CSS !== "undefined" && CSS.supports("position-area", "block-start");
-
-    const positionFallback = () => {
-      if (hasAnchorPos) return;
-      const r = triggerEl.getBoundingClientRect();
-      menuEl.style.position = "fixed";
-      menuEl.style.inset = "auto";
-      menuEl.style.margin = "0";
-      menuEl.style.zIndex = "80";
-      menuEl.style.left = `${Math.max(10, Math.min(window.innerWidth - menuEl.offsetWidth - 10, r.left))}px`;
-      const mw = menuEl.offsetHeight || 168;
-      menuEl.style.top = `${Math.max(12, r.top - mw - 8)}px`;
-    };
+    const hasAnchorPos = hasPopover && typeof CSS !== "undefined" && CSS.supports("position-area", "block-start");
 
     if (!hasPopover) {
+      menuEl.removeAttribute("popover");
+      const dock = menuEl.closest(".composer-dock-floating");
       const setOpen = (open: boolean) => {
-        menuEl.classList.toggle("is-open", open);
-        menuEl.style.display = open ? "block" : "none";
+        setFallbackOpen(menuEl, open, dock);
         triggerEl.setAttribute("aria-expanded", open ? "true" : "false");
-        if (open) positionFallback();
+        if (open) positionFallback(menuEl, triggerEl);
       };
-      const onDocDown = (e: PointerEvent) => {
+      const onOutside = (e: PointerEvent | FocusEvent) => {
         if (menuEl.classList.contains("is-open") && !menuEl.contains(e.target as Node) && !triggerEl.contains(e.target as Node)) {
           setOpen(false);
         }
@@ -69,16 +124,19 @@ export function usePopoverMenu(
         setOpen(!menuEl.classList.contains("is-open"));
       };
       triggerEl.addEventListener("click", onTriggerClick);
-      document.addEventListener("pointerdown", onDocDown);
+      document.addEventListener("pointerdown", onOutside);
+      document.addEventListener("focusin", onOutside);
       cleanups.push(() => {
+        setOpen(false);
         triggerEl.removeEventListener("click", onTriggerClick);
-        document.removeEventListener("pointerdown", onDocDown);
+        document.removeEventListener("pointerdown", onOutside);
+        document.removeEventListener("focusin", onOutside);
       });
     } else {
-      const onToggle = (ev: Event) => {
-        const isOpen = (ev as ToggleEvent).newState === "open" || menuEl.matches(":popover-open");
+      const onToggle = () => {
+        const isOpen = isPopoverOpen(menuEl);
         triggerEl.setAttribute("aria-expanded", isOpen ? "true" : "false");
-        if (isOpen) positionFallback();
+        if (isOpen && !hasAnchorPos) positionFallback(menuEl, triggerEl);
       };
       menuEl.addEventListener("toggle", onToggle);
       cleanups.push(() => menuEl.removeEventListener("toggle", onToggle));
@@ -86,7 +144,7 @@ export function usePopoverMenu(
       if (!hasInvoker) {
         const onClick = (ev: MouseEvent) => {
           ev.preventDefault();
-          if (menuEl.matches(":popover-open")) {
+          if (isPopoverOpen(menuEl)) {
             menuEl.hidePopover();
           } else {
             (menuEl as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }).showPopover({

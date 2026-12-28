@@ -29,9 +29,14 @@ export function LivePrivacyPills({voice, vision, hideVision}: LiveCompanionProps
   const showScreen = !hideVision && vision.screenActive;
   const showCamera = !hideVision && (vision.cameraActive || vision.cameraPending);
   if (!voice.liveCallActive && !showScreen && !showCamera) return null;
+  const micLabel = voice.micState === "starting" ? "连接中"
+    : voice.checking ? "确认中" : voice.micState === "hearing" ? "收音中"
+    : voice.transcribing ? (preparingAsr.value ? "准备识别" : "转写中")
+    : voice.waitingForReply ? "等回复" : "通话中";
   return <div class="live-sensors" aria-label="正在使用的设备">
     {voice.liveCallActive && <button type="button" aria-label="关闭自由通话" title="关闭自由通话" onClick={voice.stopLiveCall}>
-      <UiIcon name="mic" />{voice.micState === "starting" ? "连接中" : voice.micState === "hearing" ? "收音中" : voice.micState === "transcribing" ? (preparingAsr.value ? "准备识别" : "转写中") : "通话中"}
+      <UiIcon name="mic" /><span aria-live="polite">{micLabel}
+        {voice.queuedUtterances > 0 && ` · 排队 ${voice.queuedUtterances} 句`}</span>
     </button>}
     {showScreen && <button type="button" aria-label="停止看屏幕" title="停止看屏幕" onClick={() => vision.setScreenEnabled(false)}>
       <UiIcon name="screen" />看屏中</button>}
@@ -44,10 +49,18 @@ export function CallDeviceControls({voice, voiceHint}: LiveCompanionProps) {
   useEffect(() => {
     if (!voiceHint) prepareAsr();
   }, [voiceHint]);
+  const status = [
+    voice.micState === "starting" && "正在连接麦克风。",
+    voice.checking && "已暂停朗读，正在确认是否要打断。超时后会继续朗读，迟到的转写会保留在草稿。",
+    voice.micState === "hearing" && "正在收音。",
+    voice.transcribing && "正在转写语音。",
+    voice.queuedUtterances > 0 && `还有 ${voice.queuedUtterances} 句排队等待转写。`,
+    voice.waitingForReply && "正在等待回复。",
+  ].filter(Boolean).join("");
   return <div class="device-controls">
     <label class="live-switch"><span>自由语音通话</span><input type="checkbox" checked={voice.liveCallActive}
       disabled={!!voiceHint && !voice.liveCallActive} onChange={() => void voice.toggleLiveCall()} /></label>
-    <p class="bgm-caption" role="status">{voiceHint || (preparingAsr.value
+    <p class="bgm-caption" role="status">{voiceHint || status || (preparingAsr.value
       ? (voice.liveCallActive ? "正在准备本地语音识别，可以先说话。" : "正在准备本地语音识别，开启通话后才会收音。")
       : isDesktopApp()
       ? "说完后自动发送。收起到托盘时，可选择停止通话或保持后台通话。"
@@ -65,7 +78,9 @@ export function VisionDeviceControls({vision, settings, updateVision}: LiveCompa
     setTargets([]);
     setTargetError("");
     void apiVision.listVisionTargets(controller.signal).then(rows => {
-      if (!controller.signal.aborted) setTargets(rows);
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(rows)) throw new Error("Invalid vision target list");
+      setTargets(rows.filter(row => typeof row?.id === "string" && typeof row.title === "string"));
     }).catch(err => {
       if (!controller.signal.aborted) setTargetError(uiError("无法读取窗口列表，请重新打开视觉面板。", err));
     });

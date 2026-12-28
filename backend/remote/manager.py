@@ -9,6 +9,7 @@ import socket
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.core.local_data import LocalDataError
 from backend.core.logging_setup import get_logger
 from backend.core.security import redact_text
 from backend.remote.auth import RemoteAuthStore
@@ -115,6 +116,13 @@ class RemoteManager:
             merged.update(raw)
         return merged
 
+    def tunnel_ready(self, identity: Dict[str, str], virtual_ip: str, peers: List[str], port: int) -> bool:
+        """The only route in a tunnel-only QR must still match the running process."""
+        spec = (identity["network_name"], identity["network_secret"], virtual_ip, tuple(peers), port)
+        status = self.easytier.status()
+        return bool(self._active_et_spec == spec and status.get("running")
+                    and status.get("binary_available") and not status.get("error"))
+
     async def apply_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         """Reconcile desired remote_settings against the listener, EasyTier, and PowerKeepAwake."""
         async with self._apply_lock:
@@ -144,11 +152,12 @@ class RemoteManager:
                 self._listener_error = "远程端口配置无效，请填写 1–65535 之间的端口"
                 return await asyncio.to_thread(self.status)
 
-            identity = await asyncio.to_thread(self.auth_store.ensure_easytier_identity)
-
             if self.listener.running and self.listener.bound_host == "0.0.0.0" and self.listener.bound_port == port:
                 self._listener_error = ""
             else:
+                if self.listener.running:
+                    # Rebinding stops the old server, whose SSE handlers wait on these queues.
+                    self.notifications.disconnect_all()
                 try:
                     await self.listener.start("0.0.0.0", port)
                     self._listener_error = ""
@@ -166,6 +175,7 @@ class RemoteManager:
 
             easytier_enabled = bool(rs.get("easytier_enabled", False))
             if easytier_enabled:
+                identity = await asyncio.to_thread(self.auth_store.ensure_easytier_identity)
                 peers = [str(p).strip() for p in (rs.get("easytier_peers") or []) if str(p).strip()]
                 virtual_ip = str(rs.get("easytier_virtual_ip") or DEFAULT_REMOTE_SETTINGS["easytier_virtual_ip"]).strip()
                 desired_spec = (identity["network_name"], identity["network_secret"], virtual_ip, tuple(peers), port)
@@ -216,17 +226,25 @@ class RemoteManager:
 
     def connection_status(self) -> Dict[str, Any]:
         """Tray and health polling need no LAN address or tunnel diagnostics."""
+        warning = ""
+        try:
+            count = len(self.auth_store.list_devices())
+        except LocalDataError as exc:
+            # /api/health consumes an integer. Distinguish unavailable from no devices.
+            count, warning = -1, str(exc)
         return {
             "enabled": self._enabled,
             "listener_running": self.listener.running,
             "listener_port": self.listener.bound_port,
-            "device_count": len(self.auth_store.list_devices()),
+            "device_count": count,
+            "device_warning": warning,
             "proactive_backend_managed": self.proactive.is_managing(),
         }
 
     def status(self, *, include_lan: bool = True) -> Dict[str, Any]:
         return {
             **self.connection_status(),
+            "listener_host": self.listener.bound_host,
             "listener_error": self._listener_error or self.listener.last_error,
             "easytier": self.easytier.status(),
             "power_keep_awake": self.power.active,

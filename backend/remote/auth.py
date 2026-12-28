@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import posixpath
 import re
 import secrets
@@ -52,7 +51,7 @@ _VOICE_PATH_SUFFIXES = ("_root", "_dir", "_path", "_exe")
 
 _OUTFIT_THUMB_RE = re.compile(r"^/api/stage/outfits/[^/]+/thumb$")
 _SONG_CUE_RE = re.compile(r"^/api/songs/[^/]+/(?:cue|relay)$")
-_SONG_READ_RE = re.compile(r"^/api/songs/[^/]+/(?:lyrics|audio/[^/]+)$")
+_SONG_READ_RE = re.compile(r"^/api/songs/[^/]+/(?:lyrics|vocal-mouth|audio/[^/]+)$")
 _PRESET_READ_RE = re.compile(r"^/api/presets/[^/]+(?:/export_st)?$")
 _PLUGIN_IMAGE_RE = re.compile(r"^/api/plugins/[^/]+/images/[^/]+$")
 
@@ -87,8 +86,28 @@ def _hash_token(raw_token: str) -> str:
 _DEVICE_FILE_ERROR = "远程设备清单无法读取，已保留原文件。请在电脑端检查设备清单或从备份恢复。"
 
 
+def _stored_device(row: Any) -> RemoteDevice:
+    # The permissive wire model coerces missing fields and unknown permissions.
+    # Validate the persisted values before any such conversion or last-seen update.
+    if (not isinstance(row, dict)
+            or any(not isinstance(row.get(key), str) or not row[key].strip()
+                   for key in ("id", "name", "platform", "token_hash", "permission"))
+            or row["id"] != row["id"].strip() or row.get("device_id", row["id"]) != row["id"]
+            or row["permission"] not in ("chat_only", "full_control")
+            or not re.fullmatch("[0-9a-f]{64}", row["token_hash"])):
+        raise LocalDataError(_DEVICE_FILE_ERROR)
+    for key in ("created_at", "last_seen_at"):
+        value = row.get(key)
+        # Unix seconds through year 9999. Reject booleans and non-finite floats.
+        if type(value) not in (int, float) or not 0 < value < 253402300800:
+            raise LocalDataError(_DEVICE_FILE_ERROR)
+    return RemoteDevice(id=row["id"], name=row["name"], platform=row["platform"],
+                        permission=row["permission"], token_hash=row["token_hash"],
+                        created_at=row["created_at"], last_seen_at=row["last_seen_at"])
+
+
 class _RemoteStream:
-    """One live SSE or WebSocket connection, registered atomically with authentication."""
+    """One revocable response, registered atomically with authentication."""
 
     def __init__(self) -> None:
         self.device_id = ""
@@ -112,13 +131,15 @@ class _RemoteStream:
 
     async def serve(self, app, scope, receive, send):
         socket = scope["type"] == "websocket"
-        started = finished = False
+        started = finished = fixed_length = False
 
         async def guarded_send(message):
-            nonlocal started, finished
+            nonlocal started, finished, fixed_length
             if self.revoked:
-                return
+                raise asyncio.CancelledError
             kind = message["type"]
+            if kind == "http.response.start":
+                fixed_length = any(k.lower() == b"content-length" for k, _ in message.get("headers", ()))
             if kind in ("websocket.accept", "http.response.start"):
                 started = True
             if kind == "websocket.close" or (kind == "http.response.body" and not message.get("more_body")):
@@ -138,7 +159,9 @@ class _RemoteStream:
             try:
                 if socket or not started:
                     await _deny_remote(scope["type"], send, 401, "此设备已断开，请重新配对。")
-                else:
+                elif not fixed_length:
+                    # A truncated Content-Length response must be closed by the server.
+                    # Sending a synthetic final frame would violate HTTP framing.
                     body = (b'data: {"type":"access_revoked"}\n\n'
                             if scope["path"].startswith("/api/events/") else b"")
                     await send({"type": "http.response.body", "body": body, "more_body": False})
@@ -178,13 +201,8 @@ class RemoteAuthStore:
         devices: List[RemoteDevice] = []
         seen_ids, seen_tokens = set(), set()
         for entry in items:
-            try:
-                dev = RemoteDevice.from_dict(entry)
-            except (ValueError, OverflowError, TypeError):
-                raise LocalDataError(_DEVICE_FILE_ERROR) from None
-            if (not dev or not re.fullmatch("[0-9a-f]{64}", dev.token_hash)
-                    or not math.isfinite(dev.created_at) or not math.isfinite(dev.last_seen_at)
-                    or dev.id in seen_ids or dev.token_hash in seen_tokens):
+            dev = _stored_device(entry)
+            if dev.id in seen_ids or dev.token_hash in seen_tokens:
                 raise LocalDataError(_DEVICE_FILE_ERROR)
             seen_ids.add(dev.id)
             seen_tokens.add(dev.token_hash)
@@ -685,9 +703,9 @@ class RemoteAccessMiddleware:
         token = _extract_remote_token(headers)
         store = self._get_store()
         norm = _normalize_route_path(raw_path)
-        live = (scope_type == "websocket" or norm.startswith("/api/events/")
-                or norm == "/api/remote/notifications/stream")
-        stream = _RemoteStream() if live else None
+        # FileResponse, range reads and streaming exports can all outlive the
+        # device. Logout itself must still return its cookie deletion.
+        stream = None if method == "POST" and norm == "/api/remote/logout" else _RemoteStream()
         device = None
         if store is not None and token:
             try:
@@ -712,7 +730,7 @@ class RemoteAccessMiddleware:
             await _deny_remote(scope_type, send, 403, "此操作仅限在电脑本机酒馆执行")
             return
 
-        if scope_type == "http" and method == "PATCH" and norm == "/api/config":
+        async def config_patch(scope, receive, send):
             try:
                 raw_body, trailing = await _read_bounded_asgi_body(receive, headers, _MAX_CONFIG_PATCH_BYTES)
             except _PayloadTooLargeError:
@@ -754,7 +772,12 @@ class RemoteAccessMiddleware:
                     return trailing.pop(0)
                 return await receive()
 
-            await self.app(scope, replay_receive, send)
+            if not stream.revoked:
+                await self.app(scope, replay_receive, send)
+
+        if scope_type == "http" and method == "PATCH" and norm == "/api/config":
+            # Registration covers the very first receive, including stalled uploads.
+            await stream.serve(config_patch, scope, receive, send)
             return
 
         tier = classify_remote_route(method, raw_path)
@@ -767,6 +790,11 @@ class RemoteAccessMiddleware:
             return
 
         if stream is not None:
+            # Keep file transfers cancellable between chunks even on servers
+            # offering a one-shot file transfer extension.
+            if "http.response.pathsend" in scope.get("extensions", {}):
+                scope = dict(scope, extensions={k: v for k, v in scope["extensions"].items()
+                                               if k != "http.response.pathsend"})
             await stream.serve(self.app, scope, receive, send)
         else:
             await self.app(scope, receive, send)

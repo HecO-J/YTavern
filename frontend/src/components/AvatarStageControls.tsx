@@ -2,8 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { STAGE_ACTION_LABELS, type StageAction } from "../types/avatar";
 import type { AvatarManifestItem, AvatarMotionClip, AvatarTuningSettings, Live2DRuntimeInfo, OutfitOverrideTuning } from "../types/avatar";
 import type { ThemeSettings, ThemesManifest } from "../types/config";
-import type { AvatarStageStatus } from "../avatar/AvatarAdapter";
+import type { StageViewStatus } from "../hooks/useAvatarStage";
 import { api } from "../services/api";
+import { activeCharacterSignal, avatarAdaptersSignal, avatarManifestsSignal, captureCharacterContext } from "../state/appStore";
 import { reportClientError } from "../utils/clientLogReporter";
 import { AvatarGearPopover } from "./AvatarGearPopover";
 import { LIVE2D_WEB_ADAPTER } from "../avatar/Live2DStageAdapter";
@@ -21,7 +22,7 @@ interface AvatarStageControlsProps {
   live2dManifests?: AvatarManifestItem[];
   live2dInfo?: Live2DRuntimeInfo | null;
   motions: AvatarMotionClip[];
-  status: AvatarStageStatus;
+  status: StageViewStatus;
   themes: ThemesManifest | null;
   themeSettings?: ThemeSettings;
   studioCutoutUrl: string;
@@ -53,12 +54,42 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
   const {
     visible, effectiveAdapterId, has3dModels, hasLive2dModels, cameraPreset, physicsMode, selectedManifest, stageManifests,
     live2dManifests, live2dInfo,
-    motions, status, themes, themeSettings, studioCutoutUrl,
+    motions, themes, themeSettings, studioCutoutUrl,
     onSelectCameraPreset, onPatchOutfitOverrides, onSwitchModel, onPlayMotion, onStopMotion, onResetPose, onTriggerCue,
     onSetLive2DExpression, onSetLive2DClip, onSetLive2DPose, onSetLive2DView, onSetLive2DAdvanced,
     onSwitchTo3D, onSwitchToLive2D, onSwitchTo2D, onPatchTheme, onThemesUpdated, onOpenAvatarSettings, hideModeSlider,
   } = props;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const refreshModels = async () => {
+    if (refreshingModels) return;
+    const current = captureCharacterContext();
+    setRefreshingModels(true);
+    try {
+      const catalog = await api.getAvatars();
+      if (!current() || (catalog.pack_id && catalog.pack_id !== activeCharacterSignal.peek()?.id)) return;
+      avatarAdaptersSignal.value = catalog.adapters || [];
+      avatarManifestsSignal.value = catalog.manifests || [];
+    } catch (err) {
+      reportClientError("stage", "刷新形象列表失败", err);
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+  // The stage hook can select a portrait before a Live2D adapter even
+  // mounts. Remote portrait-only mode is intentional and needs no recovery.
+  const desiredMode = props.status.desiredMode ?? themeSettings?.avatar_adapter_id ?? effectiveAdapterId;
+  const preparingMode = props.status.preparingMode;
+  const activeMode = props.status.activeMode ?? props.status.actualAdapterId ?? effectiveAdapterId;
+  const missingModel = !hideModeSlider && !props.status.manifestLoading && desiredMode === LIVE2D_WEB_ADAPTER
+    && effectiveAdapterId === "portrait_2d" && !hasLive2dModels;
+  const wantsLive2d = effectiveAdapterId === LIVE2D_WEB_ADAPTER || missingModel;
+  const portraitFallback = wantsLive2d && (missingModel || activeMode === "portrait_2d"
+    || !!live2dInfo?.fallbackActive);
+  const status = portraitFallback && !props.status.retryLoad ? {
+    ...props.status, loading: refreshingModels || props.status.loading,
+    fallbackReason: props.status.fallbackReason || "未找到可用模型", retryLoad: refreshModels,
+  } : props.status;
   const [restarting, setRestarting] = useState(false);
   const [restartFailed, setRestartFailed] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
@@ -110,17 +141,29 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
   if (!visible) return null;
 
   const isUnityStage = effectiveAdapterId === UNITY_STAGE_ADAPTER;
-  const isLive2dStage = effectiveAdapterId === LIVE2D_WEB_ADAPTER;
+  const isLive2dStage = wantsLive2d && !portraitFallback;
   const is3d = isUnityStage;
-  const sliderMode = isUnityStage ? "3d" : isLive2dStage ? "live2d" : "2d";
+  const requested = preparingMode ?? (portraitFallback ? "portrait_2d" : effectiveAdapterId);
+  const sliderMode = requested === UNITY_STAGE_ADAPTER ? "3d" : requested === LIVE2D_WEB_ADAPTER ? "live2d" : "2d";
+  const outfitFailed = status.outfitFailed;
 
   return (
     <>
+      {status.manifestLoading && <div class="avatar-stage-status-chip mono" role="status">正在读取形象列表…</div>}
+      {!status.manifestLoading && !hideModeSlider && desiredMode === UNITY_STAGE_ADAPTER
+        && !isUnityStage && status.fallbackReason && (
+        <div class="avatar-stage-status-chip mono" role="status">
+          {status.fallbackReason}
+          <button type="button" onClick={status.retryLoad}>重试加载</button>
+          <button type="button" onClick={onSwitchTo2D}>保留立绘</button>
+        </div>
+      )}
       {waiting && (
         <div class="avatar-stage-status-chip mono" role="status">
           {restartFailed && !props.chatOnly ? "重启失败，可在设置里查看日志。"
-            : status.error ? "正在重连舞台…" : `正在加载 ${status.loadedName || "舞台"}…`}
-          {showRecovery && <>
+            : outfitFailed ? status.error : status.error ? "正在重连舞台…" : `正在加载 ${status.loadedName || "舞台"}…`}
+          {outfitFailed && <button type="button" onClick={status.retryLoad}>重试加载</button>}
+          {showRecovery && !outfitFailed && <>
             {props.chatOnly || !status.error
               ? props.onReconnectStream && <button type="button" onClick={() => {
                   setStreamAttempt(previous => previous + 1);
@@ -131,9 +174,16 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
           </>}
         </div>
       )}
-      {isLive2dStage && status.loading && (
+      {wantsLive2d && status.loading && (
         <div class="avatar-stage-status-chip mono" role="status">
-          {`正在加载 ${status.loadedName || "动态 2D"}…`}
+          {refreshingModels ? "正在刷新 Live2D 模型…" : `正在加载 ${status.loadedName || "动态 2D"}…`}
+        </div>
+      )}
+      {portraitFallback && !status.loading && (
+        <div class="avatar-stage-status-chip mono" role="status">
+          <span>Live2D 已切至立绘 · {status.fallbackReason || "加载失败"}</span>
+          {status.retryLoad && <button type="button" onClick={status.retryLoad}>重试加载</button>}
+          <button type="button" onClick={onSwitchTo2D}>保留立绘</button>
         </div>
       )}
 
@@ -144,6 +194,8 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
             is3d={is3d}
             isUnityStage={isUnityStage}
             isLive2dStage={isLive2dStage}
+            portraitFallback={portraitFallback}
+            onKeepPortrait={onSwitchTo2D}
             cameraPreset={cameraPreset}
             physicsMode={physicsMode}
             selectedManifest={selectedManifest}
@@ -191,6 +243,8 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
             <div
               class={`avatar-mode-slider ${hasLive2dModels ? "has-live2d" : ""}`}
               data-mode={sliderMode}
+              data-active-mode={activeMode}
+              aria-busy={!!preparingMode}
               role="group"
               aria-label="形象模式切换滑块"
             >
@@ -200,7 +254,7 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
                 class={`avatar-mode-opt ${sliderMode === "2d" ? "is-active" : ""}`}
                 aria-pressed={sliderMode === "2d"}
                 title="使用静态 2D 立绘"
-                onClick={() => { if (sliderMode !== "2d") onSwitchTo2D(); }}
+                onClick={onSwitchTo2D}
               >
                 2D
               </button>
@@ -210,7 +264,10 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
                   class={`avatar-mode-opt ${sliderMode === "live2d" ? "is-active" : ""}`}
                   aria-pressed={sliderMode === "live2d"}
                   title="显示动态 2D（Live2D）"
-                  onClick={() => { if (sliderMode !== "live2d") onSwitchToLive2D?.(); }}
+                  onClick={() => {
+                    if (portraitFallback && status.retryLoad) status.retryLoad();
+                    else onSwitchToLive2D?.();
+                  }}
                 >
                   Live2D
                 </button>
@@ -221,7 +278,7 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
                 aria-pressed={sliderMode === "3d"}
                 disabled={!has3dModels}
                 title={has3dModels ? "显示 3D 角色" : "尚未导入 3D 模型"}
-                onClick={() => { if (sliderMode !== "3d" && has3dModels) onSwitchTo3D(); }}
+                onClick={onSwitchTo3D}
               >
                 3D
               </button>
@@ -233,7 +290,7 @@ export function AvatarStageControls(props: AvatarStageControlsProps) {
             ref={gearRef}
             aria-haspopup="dialog"
             class={`avatar-gear-btn ${menuOpen ? "is-open" : ""}`}
-            aria-label={isUnityStage ? "3D 形象与彩蛋设置" : isLive2dStage ? "动态 2D 快捷设置" : "2D 立绘自定义设置"}
+            aria-label={portraitFallback ? "立绘与 Live2D 恢复设置" : isUnityStage ? "3D 形象与彩蛋设置" : isLive2dStage ? "动态 2D 快捷设置" : "2D 立绘自定义设置"}
             aria-expanded={menuOpen}
             title={isUnityStage ? "衣橱和镜头" : isLive2dStage ? "动态 2D 设置" : "2D 立绘自定义设置"}
             onClick={() => setMenuOpen(!menuOpen)}

@@ -13,6 +13,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 class GatewayAndPairingTest {
@@ -44,7 +45,11 @@ class GatewayAndPairingTest {
         }.toString()
     }
 
-    private fun startOneShotHttpServer(statusLine: String, jsonBody: String): Pair<ServerSocket, Thread> {
+    private fun startOneShotHttpServer(
+        statusLine: String,
+        jsonBody: String,
+        beforeResponse: () -> Unit = {},
+    ): Pair<ServerSocket, Thread> {
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val worker = Thread {
             while (!server.isClosed) {
@@ -62,6 +67,7 @@ class GatewayAndPairingTest {
                             input.read(buf)
                         } catch (_: IOException) {
                         }
+                        beforeResponse()
                         val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
                         val resp = (
                             "HTTP/1.1 $statusLine\r\n" +
@@ -225,6 +231,37 @@ class GatewayAndPairingTest {
             gateway.stop()
             healthyPingServer.close()
             mismatchedPingServer.close()
+        }
+    }
+
+    @Test
+    fun stop_discardsPendingLanProbeEvenAfterRestart() {
+        for (restart in listOf(false, true)) {
+            val probing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val (server, _) = startOneShotHttpServer("200 OK", """{"ok":true,"instance_id":"pc"}""") {
+                probing.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+            val changes = mutableListOf<RouteMode>()
+            val gateway = LocalGateway(onRouteChanged = { changes.add(it.mode) })
+            try {
+                gateway.start(0)
+                val profile = RemoteProfile("pc", "PC", listOf("127.0.0.1"), server.localPort, "", "", "", null)
+                val probe = FutureTask { gateway.probeAndSelectRoute(profile, 0, probeTimeoutMs = 3000) }
+                Thread(probe).apply { isDaemon = true }.start()
+                assertTrue(probing.await(2, TimeUnit.SECONDS))
+                gateway.stop()
+                if (restart) gateway.start(0)
+                release.countDown()
+                assertEquals(RouteMode.OFFLINE, probe.get(3, TimeUnit.SECONDS).mode)
+                assertEquals(RouteMode.OFFLINE, gateway.activeRoute.mode)
+                assertTrue(changes.isEmpty())
+            } finally {
+                release.countDown()
+                gateway.stop()
+                server.close()
+            }
         }
     }
 

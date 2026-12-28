@@ -3,6 +3,16 @@ export const STAGE_ACTION_LABELS = {
 } as const;
 export type StageAction = keyof typeof STAGE_ACTION_LABELS;
 
+/** Borrowed for one render frame. A zero vocalLevel is authoritative silence. */
+export interface SongAudioFrame {
+  rms: number;
+  peak: number;
+  bins?: Uint8Array;
+  rate?: number;
+  vocalLevel?: number;
+  vocalShape?: {form:number; pucker:number; tongue:number};
+}
+
 /** Delivery attached to one audible clip, including the optional conversational intent. */
 export interface SpeechPerformance {
   performance_mode?: "speech" | "sing_full" | "sing_soft";
@@ -11,6 +21,8 @@ export interface SpeechPerformance {
   expression?: string;
   /** Duration of the decoded buffer, in seconds, when the browser is actually playing it. */
   duration?: number;
+  /** Local render-time sampler for songs and spoken asides. Never sent to Unity. */
+  songAudio?: () => SongAudioFrame | null;
 }
 
 export interface AvatarStateEventData {

@@ -1,5 +1,11 @@
 /* 壁纸直接铺满舞台，阅读底色随每条消息绘制。 */
 .app-shell {
+  /* The measured header already includes the device inset. Fixed overlays also
+     need the panned visual viewport and the portrait control row. */
+  --stage-inset-top: env(safe-area-inset-top, 0px);
+  --stage-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --stage-safe-top: calc(var(--visible-top, 0px) + var(--top-bar-height, calc(60px + var(--stage-inset-top))) + var(--layout-bar-space, 0px));
+  --stage-safe-bottom: calc(var(--visible-bottom, 0px) + var(--stage-inset-bottom));
   position: relative;
   top: var(--visible-top, 0px);
   height: var(--visible-height, 100dvh);
@@ -1100,8 +1106,9 @@ html[data-desktop-mode="mini"] .history-page:nth-last-child(n + 5) { display: no
   background: var(--surface-control);
   border: 1px solid var(--border-hairline);
   overflow: hidden;
-  transition: border-color var(--dur-fast) var(--ease-calm), background var(--dur-fast) var(--ease-calm);
 }
+
+.voice-capsule-group button:focus-visible { outline-offset: -2px; }
 
 .voice-capsule-group.is-playing {
   border-color: var(--accent-primary);
@@ -1307,7 +1314,7 @@ html[data-desktop-mode="mini"] .history-page:nth-last-child(n + 5) { display: no
 
 @media (max-width: 768px) {
   .top-bar {
-    padding: 0 10px;
+    padding: var(--stage-inset-top) 10px 0;
   }
   .brand-subtitle:not(.voice-retry),
   .hide-on-mobile {
@@ -1574,8 +1581,11 @@ html[data-desktop-mode="mini"] .bubble { padding: .35rem .65rem; font-size: .9re
 }
 
 @media (orientation: portrait) and (max-width: 1024px) {
-  .app-shell[data-stage-mode="3d"] { --layout-bar-space: 50px; }
-  .app-shell[data-stage-mode="3d"] .chat-stage-full { padding-top: var(--layout-bar-space); }
+  .app-shell[data-stage-mode="3d"] {
+    --layout-bar-gap: 6px;
+    --layout-bar-space: calc(40px + 2 * var(--layout-bar-gap));
+  }
+  .app-shell[data-stage-mode="3d"] .chat-stage-full { padding-top: var(--layout-bar-space, 0px); }
 
   .app-shell[data-stage-mode="3d"] .chat-track,
   .app-shell[data-stage-mode="3d"] .top-banner-warn,
@@ -1596,7 +1606,7 @@ html[data-desktop-mode="mini"] .bubble { padding: .35rem .65rem; font-size: .9re
     background: var(--surface-menu);
     border: 1px solid var(--border-hairline);
     box-shadow: var(--shadow-bubble);
-    top: 6px;
+    top: var(--layout-bar-gap);
     left: 50%;
     transform: translateX(-50%);
     white-space: nowrap;
@@ -1623,7 +1633,7 @@ html[data-desktop-mode="mini"] .bubble { padding: .35rem .65rem; font-size: .9re
   .app-shell[data-stage-mode="3d"][data-portrait-3d="split"] .studio-cutout-layer .warudo-stage-canvas,
   .app-shell[data-stage-mode="3d"][data-portrait-3d="split"] .studio-cutout-layer .unity-stage-canvas {
     left: 50%;
-    top: calc(var(--top-bar-height, 82px) + var(--layout-bar-space) - 12px);
+    top: calc(var(--stage-safe-top) - 12px);
     bottom: auto;
     height: min(50dvh, 520px);
   }
@@ -1640,7 +1650,7 @@ html[data-desktop-mode="mini"] .bubble { padding: .35rem .65rem; font-size: .9re
   .app-shell[data-stage-mode="3d"][data-portrait-3d="subtitle"] .studio-cutout-layer .warudo-stage-canvas,
   .app-shell[data-stage-mode="3d"][data-portrait-3d="subtitle"] .studio-cutout-layer .unity-stage-canvas {
     left: 50%;
-    top: calc(var(--top-bar-height, 82px) + var(--layout-bar-space) - 12px);
+    top: calc(var(--stage-safe-top) - 12px);
     bottom: auto;
     height: min(69dvh, 680px);
   }

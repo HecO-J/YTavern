@@ -24,7 +24,7 @@ from backend.memory.recall_flow import validate_recall_flow
 from backend.services.prompt_service import compile_session_prompt
 from backend.services.connection_resolver import resolve_session_connection
 from backend.services.runtime import AppRuntime, public_voice_state
-from backend.services.turn_runner import run_chat_turn_task
+from backend.services.turn_runner import TextCueListeners, run_chat_turn_task
 from backend.prompt.preset_manager import PrefixCacheError
 from backend.core.memory_profile import ProfileCapacityError
 from backend.prompt.context_budget import ContextBudgetError
@@ -152,6 +152,7 @@ async def stream_session_events(request: Request, session_id: str, playback_clie
         if getattr(rt, "shutting_down", False):
             return
         sub_q = rt.broker.subscribe(session_id)
+        disconnect_cues = TextCueListeners.subscribe(rt, session_id, playback_client, sub_q)
         if playback_client:
             rt.playback_subscribers[key] = sub_q
         try:
@@ -188,6 +189,7 @@ async def stream_session_events(request: Request, session_id: str, playback_clie
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
+            disconnect_cues()
             rt.broker.unsubscribe(session_id, sub_q)
             if playback_client and rt.playback_subscribers.get(key) is sub_q:
                 del rt.playback_subscribers[key]

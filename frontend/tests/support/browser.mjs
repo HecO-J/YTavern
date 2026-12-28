@@ -83,6 +83,7 @@ export async function openApp(t, { api = () => undefined, init, viewport, ready 
     "/api/characters/active": pack, "/api/characters": {characters: [pack]},
     "/api/config": { theme_settings: { avatar_adapter_id: "portrait_2d", bg_mode: "plain" }, voice_settings: {} },
     "/api/health": {tts_ready: false, is_ascii_path: true}, "/api/themes": {packs: [], shared: {}},
+    "/api/remote/session": {remote: false, authenticated: true, permission: "local", device: null},
     "/api/sessions": {sessions: []}, "/api/avatars": {adapters: [], manifests: []},
   };
   await page.route("http://127.0.0.1:18888/**", async route => {

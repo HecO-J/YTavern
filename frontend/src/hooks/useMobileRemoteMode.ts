@@ -1,7 +1,30 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { signal } from "@preact/signals";
+import type { AvatarStageStatus } from "../avatar/AvatarAdapter";
 import type { RemoteSessionInfo, TavernMobileConnectionInfo } from "../types/remote";
 
 import { readProfileItem, writeProfileItem } from "../utils/profileStorage";
+
+// The session flag is the user's preference. Only the mounted chat stage can confirm a picture.
+type StageView = Pick<AvatarStageStatus, "actualAdapterId" | "fallbackReason" | "loading">;
+const stageView = signal<StageView>({ loading: false });
+
+export function reportStageView({ actualAdapterId, fallbackReason, loading }: StageView) {
+  const previous = stageView.peek();
+  if (actualAdapterId !== previous.actualAdapterId || fallbackReason !== previous.fallbackReason
+      || loading !== previous.loading) stageView.value = { actualAdapterId, fallbackReason, loading };
+}
+
+export function remoteStageView(enabled: boolean, hasModels = true) {
+  const { actualAdapterId, fallbackReason, loading } = stageView.value;
+  const active = enabled && hasModels && actualAdapterId === "unity_stage";
+  const label = active ? "3D 舞台" : !enabled ? "省流立绘" : loading ? "连接中"
+    : actualAdapterId === "portrait_2d" ? "2D 立绘" : "舞台未连接";
+  const title = !enabled ? (hasModels ? "点击开启 3D 舞台" : "暂无可用的 3D 模型")
+    : active ? "当前为 3D 舞台，点击切回省流 2D 立绘"
+    : (fallbackReason || label) + "，点击关闭 3D 并切回省流模式";
+  return { active, label, title };
+}
 
 const STAGE_ENABLED_KEY = "ytavern_mobile_stage_enabled";
 const STAGE_HD_KEY = "ytavern_remote_stage_hd";

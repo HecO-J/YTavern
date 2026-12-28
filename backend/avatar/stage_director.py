@@ -164,6 +164,7 @@ class StageDirector:
         self._background_thinking: dict[Any, float] = {}
         self._performance = StagePerformance()
         self._song_mouth = SongMouthReader(extra_audio_resolver) if extra_audio_resolver else None
+        self._song_stamp: tuple[str | None, int | None] = (None, None)
         self._interaction_owner: Any = None
         self._interaction_at = 0.0
         self._action_owner: Any = None
@@ -318,6 +319,11 @@ class StageDirector:
             owner, kind, x, y, distance, zone=zone, phase=phase
         ).accepted
 
+    def invalidate_song_mouth(self, character_id: str, song_id: str) -> None:
+        """Discard just this song's analysis without interrupting the playback clock."""
+        if hasattr(self._song_mouth, "invalidate"):
+            self._song_mouth.invalidate(character_id, song_id)
+
     def update(
         self,
         owner: Any,
@@ -329,6 +335,8 @@ class StageDirector:
         duration: Optional[float] = None,
         performance_mode: str = "speech",
         expression: str = "",
+        vocal_revision: str | None = None,
+        vocal_offset_ms: int | None = None,
     ) -> bool:
         """Anchor one WAV clip to the browser's AudioContext playback clock."""
         name = _audio_name(clip)
@@ -363,6 +371,17 @@ class StageDirector:
             self._track = None
             self._requested = None
             self._name = name
+            self._song_stamp = (None, None)
+        if name.startswith("song:"):
+            revision, offset = self._song_stamp
+            if isinstance(vocal_revision, str):
+                revision = vocal_revision
+            if type(vocal_offset_ms) is int:
+                offset = vocal_offset_ms
+            if (revision, offset) != self._song_stamp:
+                _, character_id, song_id, _ = name.split(":")
+                self.invalidate_song_mouth(character_id, song_id)
+                self._song_stamp = revision, offset
         self._owner, self._updated, self._position, self._rms = owner, now, float(seconds), float(rms)
         bounded_duration = (
             float(duration)
@@ -463,7 +482,9 @@ class StageDirector:
             face, angles, position = self._speech_frame(now)
             self._performance.position = position
             if self._song_mouth and self._name and self._name.startswith("song:"):
-                self._performance.set_sing_music(self._song_mouth.music_at(self._name, position))
+                self._performance.set_sing_music(self._song_mouth.music_at(
+                    self._name, position, apply_offset=self._performance.singing_mode == "sing_full"
+                ))
             else:
                 self._performance.set_sing_music(None)
             state = "speaking"
@@ -510,6 +531,9 @@ class StageDirector:
         elif reduced:
             cue["weight"] *= 0.30
         frame["gesture_cue"] = cue
+        frame["singing_cue"] = self._performance.singing_cue
+        frame["reduced_motion"] = reduced
+        frame["attention"] = self._performance.attention
         return frame
 
     async def _emit_frame(self, frame: dict[str, Any]) -> None:

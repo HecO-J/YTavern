@@ -1,5 +1,5 @@
 import type { JSX } from "preact";
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { UiIcon } from "../UiIcon";
 import { linkError } from "./contextFlow";
 
@@ -29,8 +29,9 @@ type Box = Point & {width: number; height: number; bundle?: boolean; side?: bool
 type Camera = Point & {zoom: number};
 type Pointer = JSX.TargetedPointerEvent<HTMLDivElement>;
 type Drag = {pointer: number; start: Point; camera: Camera; id?: string; from?: string;
-  offset: Point; moved: boolean; distance?: number};
+  offset: Point; moved: boolean; distance?: number; origin: Point; pan?: Camera};
 const origin = {x: 0, y: 0};
+const translation = (p: Point) => "translate3d(" + p.x + "px," + p.y + "px,0)";
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const shift = (p: Point, q: Point): Point => ({x: p.x + q.x, y: p.y + q.y});
 const middle = (a: Point, b: Point): Point => ({x: (a.x + b.x) / 2, y: (a.y + b.y) / 2});
@@ -139,6 +140,7 @@ function diagram(boxes: Map<string, Box>, vertical: boolean, groups: string[][],
 export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge, onConnect,
   professional, layoutKey, full}: Props) {
   const stage = useRef<HTMLDivElement>(null);
+  const panLayer = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag>();
   const pointers = useRef(new Map<number, Point>());
   const suppressClick = useRef(false);
@@ -149,10 +151,28 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
   const [wire, setWire] = useState<{from: string; point?: Point}>();
   const [error, setError] = useState("");
   const ports = Boolean(professional && onConnect);
-  const groups = columns(nodes, edges);
-  const {vertical, boxes} = layout(groups, size.width, heights, !!onEdge);
-  const topology = JSON.stringify([layoutKey, nodes.map(n => n.id), edges]);
-  const nodeById = new Map(nodes.map(n => [n.id, n]));
+  const topology = useMemo(() => JSON.stringify([layoutKey, nodes.map(n => n.id), edges]), [layoutKey, nodes, edges]);
+  const groups = useMemo(() => columns(nodes, edges), [topology]);
+  const editable = !!onEdge;
+  const base = useMemo(() => layout(groups, size.width, heights, editable), [groups, size.width, heights, editable]);
+  const {vertical} = base;
+  const initial = useMemo(() => diagram(base.boxes, vertical, groups, edges), [base, groups]);
+  const {boxes, graph} = useMemo(() => {
+    if (!offsets.size) return {boxes: base.boxes, graph: initial};
+    const boxes = new Map(base.boxes);
+    for (const [id, delta] of offsets) {
+      const box = boxes.get(id);
+      if (box) boxes.set(id, {...box, ...shift(box, delta)});
+    }
+    return {boxes, graph: diagram(boxes, vertical, groups, edges)};
+  }, [initial, offsets]);
+  const nodeById = useMemo(() => new Map(nodes.map(n => [n.id, n])), [nodes]);
+  const frame = useRef<number>();
+  function cancelMove() {
+    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+    frame.current = undefined;
+  }
+  useLayoutEffect(() => cancelMove, []);
 
   useLayoutEffect(() => {
     const el = stage.current;
@@ -175,6 +195,7 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
   }, [topology]);
 
   function reset() {
+    cancelMove();
     setOffsets(new Map()); setView(undefined); setWire(undefined); setError("");
     pointers.current.clear(); drag.current = undefined;
   }
@@ -182,15 +203,9 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
   useLayoutEffect(() => {setView(undefined)}, [size.width, size.height, full]);
   useLayoutEffect(() => {setWire(undefined); setError("")}, [ports]);
   if (!nodes.length) return null;
-  const initial = diagram(boxes, vertical, groups, edges);
-  for (const [id, delta] of offsets) {
-    const box = boxes.get(id);
-    if (box) boxes.set(id, {...box, ...shift(box, delta)});
-  }
-  const graph = offsets.size ? diagram(boxes, vertical, groups, edges) : initial;
   const zoom = clamp(Math.min((size.width - (onEdge ? 32 : 28)) / graph.width, (size.height - 34) / graph.height), .22, 1);
   const camera = view ?? {x: size.width / 2 - graph.x * zoom, y: size.height / 2 - graph.y * zoom, zoom};
-  const screen = (p: Point) => ({x: camera.x + p.x * camera.zoom, y: camera.y + p.y * camera.zoom});
+  const screen = (p: Point) => ({x: p.x * camera.zoom, y: p.y * camera.zoom});
   const scene = (p: Point) => ({x: (p.x - camera.x) / camera.zoom, y: (p.y - camera.y) / camera.zoom});
   function local(event: MouseEvent) {
     const rect = stage.current!.getBoundingClientRect();
@@ -223,15 +238,23 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
     const start = local(e);
     pointers.current.set(e.pointerId, start);
     (button || e.currentTarget).setPointerCapture(e.pointerId);
-    const item = {pointer: e.pointerId, start, camera, moved: false, offset: offsets.get(id || "") ?? origin};
+    const item = {pointer: e.pointerId, start, camera: drag.current?.pan ?? camera, moved: false,
+      origin: {x: e.clientX - start.x, y: e.clientY - start.y}, offset: offsets.get(id || "") ?? origin};
     drag.current = pointers.current.size === 1 ? {...item, id, from} : {...item, distance: pinch().distance};
     setError("");
   }
   function move(e: Pointer) {
     const d = drag.current;
     if (!d || !pointers.current.has(e.pointerId)) return;
-    const p = local(e);
-    pointers.current.set(e.pointerId, p);
+    pointers.current.set(e.pointerId, {x: e.clientX - d.origin.x, y: e.clientY - d.origin.y});
+    if (frame.current === undefined) frame.current = requestAnimationFrame(applyMove);
+  }
+  function applyMove() {
+    frame.current = undefined;
+    const d = drag.current;
+    if (!d) return;
+    const p = pointers.current.get(d.pointer);
+    if (!p) return;
     if (d.distance) {
       const pair = pinch();
       d.moved = true; setWire(undefined);
@@ -244,13 +267,24 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
     if (d.from) {setWire({from: d.from, point: scene(p)}); return}
     setWire(undefined);
     if (d.id) moveCard(d.id, {x: d.offset.x + dx / d.camera.zoom, y: d.offset.y + dy / d.camera.zoom});
-    else setView({...d.camera, x: d.camera.x + dx, y: d.camera.y + dy});
+    else if (panLayer.current && stage.current) {
+      // Pan never changes topology, zoom or the positions relative to each
+      // other. Move the entire layer once per frame and commit on release.
+      d.pan = {...d.camera, x: d.camera.x + dx, y: d.camera.y + dy};
+      panLayer.current.style.transform = translation(d.pan);
+      stage.current.style.backgroundPosition = d.pan.x + "px " + d.pan.y + "px";
+    }
   }
   function end(e: Pointer) {
     const d = drag.current;
+    if (frame.current !== undefined && pointers.current.has(e.pointerId)) {
+      cancelMove();
+      applyMove();
+    }
     if (!pointers.current.delete(e.pointerId) || !d) return;
     drag.current = undefined;
     pointers.current.clear();
+    if (d.pan) setView(d.pan);
     suppressClick.current = d.moved;
     if (!d.moved || !d.from) return;
     setWire(undefined);
@@ -291,7 +325,8 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
         else if (!(e.target as Element).closest("button,[data-wire]")) setWire(undefined);
         suppressClick.current = false;
       }}>
-      <div class="cc-world" style={{transform: `translate(${camera.x}px,${camera.y}px) scale(${camera.zoom})`}}>
+      <div ref={panLayer} class="cc-pan" style={{position: "absolute", inset: 0, transform: translation(camera)}}>
+      <div class="cc-world" style={{transform: `scale(${camera.zoom})`}}>
         <svg class="cc-wires" aria-hidden="true" width="1" height="1">
           {graph.wires.map(w => {
             const active = selected === w.from || selected === w.to;
@@ -340,6 +375,7 @@ export function ContextCanvas({nodes, edges, selected, onSelect, onOpen, onEdge,
           aria-label={`在${nodeById.get(w.from)?.title}和${nodeById.get(w.to)?.title}之间插入步骤`}
           onClick={() => onEdge(w.index)}><UiIcon name="plus"/></button>;
       })}
+      </div>
     </div>
     <div class="cc-toolbar">
       <div class="cc-buttons">

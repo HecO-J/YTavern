@@ -39,10 +39,9 @@ def _detect_aligner_language(text: str) -> str:
 
 
 def _format_ts(seconds: float) -> str:
-    s = max(0.0, float(seconds))
-    mins = int(s // 60)
-    rem = s - mins * 60
-    return f"{mins:02d}:{rem:05.2f}"
+    total_cs = round(max(0.0, float(seconds)) * 100)
+    mins, rem = divmod(total_cs, 6000)
+    return f"{mins:02d}:{rem // 100:02d}.{rem % 100:02d}"
 
 
 def _format_lrc_output(meta_lines: Sequence[dict], aligned_lines: Sequence[dict]) -> str:

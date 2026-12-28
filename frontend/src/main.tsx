@@ -11,6 +11,7 @@ import "./styles/modelSetup.css";
 import "./styles/widgets.css";
 import "./styles/themes.css";
 import "./styles/galgame.css";
+import { RecoveryBoundary } from "./components/settings/SettingsShared";
 import { App } from "./App";
 import { CharacterOutput } from "./components/CharacterOutput";
 
@@ -33,4 +34,4 @@ else window.addEventListener("pywebviewready", syncDesktopWindow, {once: true});
 
 const characterOnly = new URLSearchParams(location.search).get("stage") === "character";
 if (characterOnly) document.documentElement.classList.add("character-only");
-render(characterOnly ? <CharacterOutput /> : <App />, document.getElementById("app")!);
+render(<RecoveryBoundary>{characterOnly ? <CharacterOutput /> : <App />}</RecoveryBoundary>, document.getElementById("app")!);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../services/api";
-import type { CacheLint, ChatAttachment, PromptInspectResponse } from "../types";
+import type { CacheLint, PromptInspectResponse } from "../types";
+import { composerDraft } from "../state/conversationDraft";
 import { CacheCheck, PromptMemoryDiagnostics } from "./PromptMemoryDiagnostics";
 
 import { openDiagnostics, uiError } from "../utils/uiError";
@@ -8,8 +9,6 @@ import { openDiagnostics, uiError } from "../utils/uiError";
 interface PromptInspectorModalProps {
   open: boolean;
   sessionId: string;
-  draftText: string;
-  attachments?: ChatAttachment[];
   onClose: () => void;
 }
 
@@ -32,57 +31,42 @@ const LAYERS = [
   { key: "plugin_context", label: "插件", color: "#96505b" },
   { key: "author_and_director", label: "便签和对话指令", color: "#9c6d3e" },
 ];
-const EMPTY_ATTACHMENTS: ChatAttachment[] = [];
-
 export function PromptInspectorModal(props: PromptInspectorModalProps) {
-  const { open, sessionId, draftText, attachments = EMPTY_ATTACHMENTS, onClose } = props;
+  return props.open ? <OpenInspector key={props.sessionId} {...props} /> : null;
+}
+
+function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
+  const [{text: draftText, attachments}] = useState(() => composerDraft.peek());
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<PromptInspectResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [failedLint, setFailedLint] = useState<CacheLint | null>(null);
-
-  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (open) {
-      if (!dlg.open) dlg.showModal();
-      const controller = new AbortController();
-      const seq = ++reqSeqRef.current;
-      setLoading(true);
-      setData(null);
-      setFailedLint(null);
-      setErr("");
-      api
-        .inspectPrompt(sessionId, draftText, attachments, controller.signal)
-        .then((res) => {
-          if (!controller.signal.aborted && reqSeqRef.current === seq) {
-            setData(res);
-          }
-        })
-        .catch((e) => {
-          if (controller.signal.aborted || reqSeqRef.current !== seq) return;
-          if (e?.status === 422 && e.detail?.passed === false && Array.isArray(e.detail.issues)) {
-            setFailedLint(e.detail);
-          } else if (e?.status === 422 && typeof e.detail === "string" && e.detail.startsWith("上下文长度超出本轮预算")) {
-            setErr("上下文长度超出本轮预算，请缩短消息、减少附件或检查模型容量与回复上限。");
-          } else {
-            setErr(uiError("预览失败，请重试。", e));
-          }
-        })
-        .finally(() => {
-          if (!controller.signal.aborted && reqSeqRef.current === seq) {
-            setLoading(false);
-          }
-        });
-      return () => controller.abort();
-    } else if (dlg.open) {
-      ++reqSeqRef.current;
-      dlg.close();
-    }
-  }, [open, sessionId, draftText, attachments]);
+    if (!dlg.open) dlg.showModal();
+    const controller = new AbortController();
+    void api.inspectPrompt(sessionId, draftText, attachments, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setData(res);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        if (e?.status === 422 && e.detail?.passed === false && Array.isArray(e.detail.issues)) {
+          setFailedLint(e.detail);
+        } else if (e?.status === 422 && typeof e.detail === "string" && e.detail.startsWith("上下文长度超出本轮预算")) {
+          setErr("上下文长度超出本轮预算，请缩短消息、减少附件或检查模型容量与回复上限。");
+        } else {
+          setErr(uiError("预览失败，请重试。", e));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [sessionId, draftText, attachments]);
 
   useEffect(() => {
     const dlg = dialogRef.current;

@@ -65,9 +65,11 @@ for (const [permission,width,height] of [["local",1440,900],["full_control",1024
 
 test("memory reads can be retried and an unconfirmed device cannot act on displayed records", async t => {
   let reads = 0;
+  let probes = 0;
   const slot = {id:"draft",content:"周末徒步",slot_type:"reflection",status:"draft",user_locked:0};
   const {page,writes} = await memoryPage(t,"local",390,844,(url,req) => {
-    if (url.pathname === "/api/remote/session") return {status:503,json:{detail:"服务忙"}};
+    // Bootstrap requires a verified session. Fail the memory panel's own recheck.
+    if (url.pathname === "/api/remote/session" && ++probes > 1) return {status:503,json:{detail:"服务忙"}};
     if (url.pathname === "/api/memory/v2/profile" && req.method() === "GET") {
       return ++reads === 1 ? {status:503,json:{detail:"稍后重试"}} : {json:{slots:[slot]}};
     }
@@ -75,6 +77,7 @@ test("memory reads can be retried and an unconfirmed device cannot act on displa
   const detail = page.locator("#memory-detail");
   await detail.getByRole("button",{name:"重新读取"}).click();
   await detail.getByText(slot.content,{exact:true}).waitFor();
+  assert.ok(probes > 1);
   assert.equal(await detail.getByRole("button",{name:/解锁|锁定|转正|添加档案|删除/}).count(),0);
   const tabs = page.getByRole("tablist",{name:"记忆管理"});
   await tabs.getByRole("tab",{name:"核心档案"}).focus();

@@ -7,7 +7,7 @@ import threading
 import tempfile
 import uuid
 from collections import deque
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, TYPE_CHECKING
@@ -25,6 +25,7 @@ class DatabaseMaintenance:
         self.active = {}
         self.restoring = False
         self.snapshots = threading.RLock()
+        self.cleanup_warning: dict[str, str] | None = None
         self.restore_revision = 0
         self.library_instance = uuid.uuid4().hex
         self.character_revisions = {}
@@ -141,13 +142,30 @@ class DatabaseBackups:
             snapshots = {p.name: {"kind": self._kind(p),
                                    "saved_at": datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).isoformat()}
                          for p in paths}
-            return {"backups": sorted(snapshots, key=lambda n: snapshots[n]["saved_at"], reverse=True),
-                    "snapshots": snapshots}
+            result = {"backups": sorted(snapshots, key=lambda n: snapshots[n]["saved_at"], reverse=True),
+                      "snapshots": snapshots}
+            if self.db.maintenance.cleanup_warning:
+                result["cleanup_warning"] = self.db.maintenance.cleanup_warning.copy()
+            return result
 
     def _rotate(self, kind: str) -> None:
         same_kind = [p for p in self.list_snapshots() if self._kind(p) == kind]
         for expired in same_kind[_LIMITS[kind]:]:
             expired.unlink()
+
+    def _after_publish(self, kind: str) -> dict:
+        """Rotation is best effort. Never invite a second restore after a committed one."""
+        maintenance = self.db.maintenance
+        try:
+            self._rotate(kind)
+        except (OSError, ValueError):
+            warning = {"code": "backup_cleanup_failed", "kind": kind,
+                       "message": "操作已完成，部分旧快照未能清理，请检查文件占用和目录权限。"}
+            maintenance.cleanup_warning = warning
+            return {"ok": True, "cleanup_warning": warning.copy()}
+        if maintenance.cleanup_warning and maintenance.cleanup_warning["kind"] == kind:
+            maintenance.cleanup_warning = None
+        return {"ok": True}
 
     def _publish(self, source: sqlite3.Connection, target: Path) -> None:
         staging = target.parent / (uuid.uuid4().hex + ".tmp")
@@ -171,7 +189,7 @@ class DatabaseBackups:
             self.directory.mkdir(parents=True, exist_ok=True)
             with self.db.connect() as source:
                 target = self._savepoint(source, "manual")
-            self._rotate("manual")
+            self._after_publish("manual")
             return target
 
     @staticmethod
@@ -200,62 +218,64 @@ class DatabaseBackups:
             if not valid:
                 with self.db.connect() as source:
                     self._publish(source, target)
-            self._rotate("daily")
+            self._after_publish("daily")
             return target
 
-    def restore(self, name: str, *, stop_work: Callable[[], None], reset_caches: Callable[[], None]) -> None:
+    @contextmanager
+    def _restore_directory(self, warnings: list[dict]):
+        # Catch only the directory's __exit__. A restore error (including an
+        # OSError) must still propagate even when cleanup also fails.
+        stack = ExitStack()
+        folder = stack.enter_context(tempfile.TemporaryDirectory(prefix=".restore-", dir=self.directory))
+        try:
+            yield folder
+        finally:
+            try:
+                stack.close()
+            except OSError:
+                warnings.append({"code": "backup_cleanup_failed", "kind": "restore",
+                                 "message": "还原已完成，临时目录未能清理，请检查文件占用和目录权限。"})
+
+    def restore(self, name: str, *, stop_work: Callable[[], None], reset_caches: Callable[[], None]) -> dict:
         if not _NAME.fullmatch(name):
             raise ValueError("快照名称无效")
         with self.db.maintenance.snapshots:
             path = safe_path(self.directory, name)
             if not path.is_file():
                 raise FileNotFoundError(path)
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source, ExitStack() as resources:
+            warnings = []
+            with self._restore_directory(warnings) as folder:
+                from backend.storage.db import TavernDB
+                from backend.storage.repositories.playback import settle_disconnected
+                from backend.storage.repositories.session_repo import recover_active_branches
+
+                # Run the same migrations as startup on a disposable copy. Never partially
+                # upgrade the snapshot or replace the live DB with an untested schema.
+                staged_path = Path(folder) / "upgraded.db"
                 try:
-                    self._verify(source)
-                    from backend.storage.db import utc_now_iso
-                    from backend.storage.history import (
-                        has_history_stamps, install_history_stamps, missing_history_columns, upgrade_history_columns,
-                    )
-                    from backend.storage.repositories.memory_v2_repo import bind_companion_timeline, mismatched_primary_cursors
-                    from backend.storage.repositories.recall_turns import missing_recall_columns, upgrade_recall_turns
-                    from backend.storage.repositories.sleep_repo import missing_sleep_columns, upgrade_sleep_columns
-                    from backend.storage.repositories.playback import has_playback_column, settle_disconnected, upgrade_playback
-                    from backend.storage.repositories.promise_delivery import has_delivery_state, upgrade_delivery_state
-                    from backend.storage.repositories.library_schema import has_library, upgrade_library
-                    has_playback = has_playback_column(source)
-                    pending = has_playback and source.execute("SELECT 1 FROM swipes WHERE playback_pending_json<>'' LIMIT 1").fetchone()
-                    mismatched = mismatched_primary_cursors(source)
-                    if (missing_recall_columns(source) or missing_sleep_columns(source) or not has_playback
-                            or not has_delivery_state(source) or not has_history_stamps(source)
-                            or missing_history_columns(source) or pending or mismatched or not has_library(source)):
-                        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix=".restore-", dir=self.directory))
-                        upgraded = resources.enter_context(closing(sqlite3.connect(Path(folder) / "upgraded.db")))
-                        source.backup(upgraded)
-                        upgraded.row_factory = sqlite3.Row
-                        with upgraded:
-                            upgraded.execute("BEGIN IMMEDIATE")
-                            upgrade_recall_turns(upgraded, utc_now_iso())
-                            upgrade_sleep_columns(upgraded)
-                            upgrade_history_columns(upgraded)
-                            upgrade_playback(upgraded)
-                            install_history_stamps(upgraded)
-                            upgrade_delivery_state(upgraded)
-                            upgrade_library(upgraded)
-                            settle_disconnected(upgraded)
-                            for row in mismatched:
-                                bind_companion_timeline(upgraded, *row)
+                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
+                        self._verify(source)
+                        with closing(sqlite3.connect(staged_path)) as copy:
+                            source.backup(copy)
+                    staged = TavernDB(staged_path)
+                    with staged.connect() as upgraded:
+                        recover_active_branches(upgraded)
+                        settle_disconnected(upgraded)
                         self._verify(upgraded)
-                        source = upgraded
                 except sqlite3.DatabaseError as exc:
                     raise ValueError("无法读取数据库快照") from exc
-                with self.db.maintenance.exclusive_restore():
+                with staged.connect() as ready, self.db.maintenance.exclusive_restore():
                     with closing(sqlite3.connect(self.db.db_path, timeout=15)) as destination:
                         # No writer can slip in between the safety copy and the restore.
                         self._savepoint(destination, "undo")
                         stop_work()
-                        source.backup(destination)
+                        ready.backup(destination)
                     self.db.maintenance.invalidate_memory()
                     reset_caches()
             # Release the source first: on Windows it may itself be an older undo file.
-            self._rotate("undo")
+            result = self._after_publish("undo")
+            if "cleanup_warning" in result:
+                warnings.append(result["cleanup_warning"])
+            if warnings:
+                result["cleanup_warnings"] = warnings
+            return result

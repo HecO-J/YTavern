@@ -1,36 +1,18 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import type { ChatAttachment, MessageItem, SpeechSegment, SwipeItem } from "../types";
+import { useState } from "preact/hooks";
+import type { ChatAttachment, MessageEdit, MessageItem, SpeechSegment, SwipeItem } from "../types";
 import type { MemoryAction } from "../state/memoryLink";
 import { UiIcon } from "./UiIcon";
 import {
-  activeSessionSignal, configSignal, characterDisplayName, characterNickname, statusNoticeSignal, streamingContentSignal, streamingThoughtSignal,
+  activeSessionSignal, configSignal, characterDisplayName, characterNickname, statusNoticeSignal, streamingThoughtSignal,
   streamingVoiceExpected, isSpeakingSignal, isBusySignal, streamingMsgIdSignal, failedReplySignal,
 } from "../state/appStore";
 import { safeUploadUrl } from "../utils/safeUrl";
 import { conversationProvider, needsModelKey } from "../utils/modelSetup";
-
-export function renderStyledContent(text: string) {
-  const parts = text.split(/(\*[^*\n]{1,60}\*)/g);
-  const firstNonEmpty = parts.findIndex((p) => p.length > 0);
-  const leadingAction =
-    firstNonEmpty >= 0 &&
-    parts[firstNonEmpty].startsWith("*") &&
-    parts[firstNonEmpty].endsWith("*") &&
-    parts[firstNonEmpty].length >= 3 &&
-    parts.slice(firstNonEmpty + 1).some((p) => p.trim().length > 0);
-  return parts.map((part, idx) => {
-    if (part.startsWith("*") && part.endsWith("*") && part.length >= 3) {
-      const isLeading = leadingAction && idx === firstNonEmpty;
-      return (
-        <em key={idx} class={`stage-action-inline${isLeading ? " is-leading" : ""}`}>
-          {part.slice(1, -1)}
-        </em>
-      );
-    }
-    const cleaned = leadingAction && idx === firstNonEmpty + 1 ? part.replace(/^[ \t]+/, "") : part;
-    return <span key={idx}>{cleaned}</span>;
-  });
-}
+import { DraftRecoveryAction, messageActions, TextActions } from "./chat/messageActions";
+import { useEditorFocus, useMessageMutation, type useMessageEditor } from "./chat/messageDraftStore";
+import { useDisplayText, useStyledContent } from "./chat/styledTextCache";
+export { renderStyledContent } from "./chat/styledTextCache";
+export { type SaveMessageEdit, useMessageEditor } from "./chat/messageDraftStore";
 
 function formatSpeechDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
@@ -88,6 +70,9 @@ export function ChatMemoryActions({message, swipe, close, open}: {
 }
 
 interface MessageBubbleProps {
+  scope: string;
+  onViewDraft: (edits: MessageEdit[]) => void;
+  onQuote?: (text: string) => void;
   onMemoryAction?: (action: MemoryAction) => void;
   canManageHistory: boolean;
   msg: MessageItem;
@@ -99,18 +84,12 @@ interface MessageBubbleProps {
   autoCollapseThought: boolean;
   showThoughtInline: boolean;
   thoughtOverride?: boolean;
-  isEditing: boolean;
-  editRaw: string;
-  editThought: string;
+  editor?: ReturnType<typeof useMessageEditor>["editor"];
   menuOpen: boolean;
   confirmDeleteKey: string | null;
   onToggleThought: (swipeId: string, open: boolean) => void;
   onViewThought: (msgId: string, text: string) => void;
-  onStartEdit: (msgId: string, raw: string, thought: string) => void;
-  onCancelEdit: () => void;
-  onSaveEdit?: (msgId: string) => void;
-  onEditRawChange: (v: string) => void;
-  onEditThoughtChange: (v: string) => void;
+  onStartEdit: (msgId: string, swipe: SwipeItem) => void;
   onToggleMenu: (msgId: string) => void;
   onCloseMenu: () => void;
   onSetConfirmDeleteKey: (key: string | null) => void;
@@ -128,31 +107,24 @@ interface MessageBubbleProps {
 export function MessageBubble(props: MessageBubbleProps) {
   const {
     msg, swipe, isStreamingThis, playingHere, canManageHistory,
-    autoCollapseThought, showThoughtInline, thoughtOverride, isEditing, editRaw, editThought, menuOpen, confirmDeleteKey,
-    onToggleThought, onViewThought, onStartEdit, onCancelEdit, onSaveEdit, onEditRawChange, onEditThoughtChange,
+    autoCollapseThought, showThoughtInline, thoughtOverride, menuOpen, confirmDeleteKey,
+    onToggleThought, onViewThought, onStartEdit,
     onToggleMenu, onCloseMenu, onSetConfirmDeleteKey, onOpenLightbox,
     onSwipe, onRegenerate, onSynthesize, onReplayAudio, onToggleHide, onDelete, onBranchFrom, onExportMessageAudio,
   } = props;
 
   const [segmentsExpanded, setSegmentsExpanded] = useState(false);
-  const [copiedFeedback, setCopiedFeedback] = useState(false);
-  const copyTimerRef = useRef<number | undefined>();
+  const rights = messageActions(msg);
+  const editor = props.editor?.swipeId === swipe.id ? props.editor : null;
+  const {input, trigger} = useEditorFocus(editor, swipe.id);
+  const {pending, run} = useMessageMutation(props.scope, msg.id);
+  const busy = pending ? true : isBusySignal;
+  const regenerate = () => run("重新生成中", () => onRegenerate(msg.id));
+  const switchSwipe = (delta: number) => run("切换版本中", () => onSwipe(msg.id, delta));
 
-  useEffect(() => {
-    if (!menuOpen && copiedFeedback) setCopiedFeedback(false);
-    return () => {
-      if (copyTimerRef.current !== undefined) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = undefined;
-      }
-    };
-  }, [menuOpen]);
-
-  // Subscribe only the growing bubble to token updates.
   const thoughtText = isStreamingThis ? streamingThoughtSignal.value : swipe.thought_text || "";
-  const displayText = isStreamingThis
-    ? streamingContentSignal.value
-    : swipe.display_text || swipe.raw_content || "";
+  const displayText = useDisplayText(swipe.id, isStreamingThis, swipe.display_text || swipe.raw_content || "");
+  const styled = useStyledContent(displayText);
   const empty = msg.role === "assistant" && !isStreamingThis && !displayText && !swipe.segments?.length && !swipe.attachments?.length;
   const thinking = (isStreamingThis && !displayText) ||
     (empty && props.isLast && isBusySignal.value && !streamingMsgIdSignal.value);
@@ -169,20 +141,20 @@ export function MessageBubble(props: MessageBubbleProps) {
   const isPlayingAny = activeSegIndex >= 0;
   const totalDurationMs = segments.reduce((sum, s) => sum + (Number.isFinite(s.duration_ms) && s.duration_ms > 0 ? s.duration_ms : 0), 0);
 
-  const shortcuts = () => (
+  const shortcuts = (compact = false) => (
     <>
-      {canManageHistory && totalSwipes > 1 && (
+      {canManageHistory && rights.switchSwipe && totalSwipes > 1 && (
         <>
-          <button type="button" aria-label="上一版本" disabled={isBusySignal} onClick={() => onSwipe(msg.id, -1)}>‹</button>
-          <span class="mono" style="font-size:12px;padding:0 4px;">{msg.active_swipe_index + 1}/{totalSwipes}</span>
-          <button type="button" aria-label="下一版本" disabled={isBusySignal} onClick={() => onSwipe(msg.id, 1)}>›</button>
+          <button type="button" aria-label="上一版本" disabled={busy} onClick={() => switchSwipe(-1)}>‹</button>
+          <span class="mono" style="font-size:12px;padding:0 4px;">{msg.swipes.indexOf(swipe) + 1}/{totalSwipes}</span>
+          <button type="button" aria-label="下一版本" disabled={busy} onClick={() => switchSwipe(1)}>›</button>
         </>
       )}
       {msg.role === "assistant" && <button type="button" onClick={() => onReplayAudio(msg.id, swipe.id)}>朗读</button>}
-      {canManageHistory && msg.role === "assistant" && msg.seq > 0 && (
-        <button type="button" disabled={isBusySignal} onClick={() => onRegenerate(msg.id)}>重抽</button>
+      {canManageHistory && rights.regenerate && msg.role === "assistant" && msg.seq > 0 && (
+        <button type="button" disabled={busy} onClick={regenerate}>重抽</button>
       )}
-      {canManageHistory && <button type="button" onClick={() => onStartEdit(msg.id, swipe.raw_content || swipe.display_text, swipe.thought_text || "")}>
+      {canManageHistory && rights.edit && <button ref={compact ? undefined : trigger} type="button" disabled={isStreamingThis || !!pending} onClick={() => onStartEdit(msg.id, swipe)}>
         编辑
       </button>}
     </>
@@ -190,7 +162,7 @@ export function MessageBubble(props: MessageBubbleProps) {
 
   return (
     <article key={msg.id} class={`message-floor role-${msg.role}${isHidden ? " is-hidden" : ""}${props.inTail ? " is-tail" : ""}`} data-message-id={msg.id}
-      aria-busy={isStreamingThis}>
+      aria-busy={isStreamingThis || !!pending}>
       <div class="bubble">
         <div class="floor-meta">
           <span>{msg.role === "user" ? "你" : characterDisplayName.value}</span>
@@ -204,6 +176,8 @@ export function MessageBubble(props: MessageBubbleProps) {
             <span class="reply-ending" title={swipe.reply_notice || "已保留收到的部分，可以重新生成"}>回复中断</span>}
           {!isStreamingThis && displayText && swipe.reply_status === "retry_failed" &&
             <span class="reply-ending" title={swipe.reply_notice}>重抽失败，已保留原回复</span>}
+          {canManageHistory && rights.reason && <span class="reply-ending" title={rights.reason} aria-label={rights.reason}>{rights.label}</span>}
+          {pending && <span role="status">{pending}…</span>}
           {isHidden && <span class="pill-badge is-ok">已屏蔽</span>}
           {!isStreamingThis && swipe.completion_tokens > 0 && (
             <span class="mono floor-usage" title="缓存命中 / 输入 Token">
@@ -228,24 +202,29 @@ export function MessageBubble(props: MessageBubbleProps) {
           </details>
         )}
 
-        {isEditing ? (
+        {editor ? (
           <div class="message-edit-fields">
             <label class="field-label">
               <span>台词内容</span>
-              <textarea rows={4} value={editRaw} onInput={(e) => onEditRawChange(e.currentTarget.value)} />
+              <textarea ref={input} rows={4} readOnly={!rights.edit || editor.saving} value={editor.edit.raw_content}
+                onInput={(e) => editor.change("raw_content", e.currentTarget.value)} />
             </label>
             {msg.role === "assistant" && (
               <details class="edit-thought-fold">
                 <summary>编辑思考记录</summary>
                 <label class="field-label">
                   <span class="visually-hidden">思考记录</span>
-                  <textarea rows={2} value={editThought} onInput={(e) => onEditThoughtChange(e.currentTarget.value)} />
+                  <textarea rows={2} readOnly={!rights.edit || editor.saving} value={editor.edit.thought_text}
+                    onInput={(e) => editor.change("thought_text", e.currentTarget.value)} />
                 </label>
               </details>
             )}
+            {!rights.edit && <span role="status">消息已变为只读，可复制草稿。</span>}
+            {editor.failed && <span role="alert">保存失败，草稿已保留。</span>}
             <div style="display:flex;gap:6px;justify-content:flex-end;">
-              <button type="button" onClick={onCancelEdit}>取消</button>
-              <button type="button" class="primary-btn" onClick={() => onSaveEdit?.(msg.id)}>保存</button>
+              <button type="button" disabled={editor.saving} onClick={editor.cancel}>取消</button>
+              <button type="button" class="primary-btn" disabled={!rights.edit || editor.saving || isStreamingThis || !!pending}
+                onClick={() => run("保存中", editor.save)}>保存</button>
             </div>
           </div>
         ) : (
@@ -286,12 +265,12 @@ export function MessageBubble(props: MessageBubbleProps) {
               </div>
             )}
             {empty && !thinking && (
-              <EmptyReply key={swipe.id} swipe={swipe} canRetry={canManageHistory && msg.seq > 0} hasNotice={hasNotice}
-                onRetry={() => onRegenerate(msg.id)} />
+              <EmptyReply key={swipe.id} swipe={swipe} canRetry={canManageHistory && rights.regenerate && msg.seq > 0} hasNotice={hasNotice}
+                onRetry={regenerate} />
             )}
             {displayText && (
               <div class="bubble-text">
-                {renderStyledContent(displayText)}
+                {styled}
                 {isStreamingThis && <span class="reply-caret" aria-hidden="true" />}
               </div>
             )}
@@ -389,7 +368,7 @@ export function MessageBubble(props: MessageBubbleProps) {
         )}
       </div>
 
-      {!isEditing && (
+      {!editor && (
         <div class="floor-actions">
           {shortcuts()}
           <button type="button" class="message-more" aria-expanded={menuOpen} aria-label="更多操作"
@@ -399,66 +378,23 @@ export function MessageBubble(props: MessageBubbleProps) {
         </div>
       )}
 
-      {menuOpen && !isEditing && (
+      {menuOpen && !editor && (
         <div class="floor-dropdown" id={"message-actions-" + msg.id} role="group" aria-label="消息操作">
-          <div class="floor-compact-actions">{shortcuts()}</div>
-          <button
-            type="button"
-            class={copiedFeedback ? "is-copied" : undefined}
-            onClick={() => {
-              const textToCopy = isStreamingThis ? displayText : swipe.display_text || swipe.raw_content || "";
-              if (!textToCopy) { onCloseMenu(); return; }
-              const finishCopy = (ok: boolean) => {
-                if (ok) {
-                  statusNoticeSignal.value = "已复制消息内容";
-                  setCopiedFeedback(true);
-                  window.clearTimeout(copyTimerRef.current);
-                  copyTimerRef.current = window.setTimeout(() => {
-                    copyTimerRef.current = undefined;
-                    setCopiedFeedback(false);
-                    onCloseMenu();
-                  }, 550);
-                } else {
-                  statusNoticeSignal.value = "复制失败，请稍后重试";
-                  onCloseMenu();
-                }
-              };
-              if (navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(textToCopy).then(
-                  () => finishCopy(true),
-                  () => finishCopy(false),
-                );
-              } else {
-                const ta = document.createElement("textarea");
-                const focused = document.activeElement;
-                try {
-                  ta.value = textToCopy;
-                  ta.style.position = "fixed";
-                  ta.style.opacity = "0";
-                  document.body.appendChild(ta);
-                  ta.select();
-                  const ok = document.execCommand("copy");
-                  if (!ok) statusNoticeSignal.value = "复制失败，请手动选择文字。";
-                  finishCopy(ok);
-                } catch {
-                  finishCopy(false);
-                } finally {
-                  ta.remove();
-                  if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
-                }
-              }
-            }}
-          >
-            {copiedFeedback ? "✓ 已复制" : "复制文本"}
-          </button>
+          <div class="floor-compact-actions">{shortcuts(true)}</div>
+          <TextActions key={swipe.id} text={displayText} close={onCloseMenu} onQuote={props.onQuote} />
+          {canManageHistory && !rights.edit && <DraftRecoveryAction
+            scope={props.scope} id={msg.id} close={onCloseMenu} view={props.onViewDraft} />}
           {canManageHistory && !isStreamingThis &&
             <ChatMemoryActions message={msg} swipe={swipe} close={onCloseMenu} open={props.onMemoryAction}/>}
           {canManageHistory && <>
             <button type="button" onClick={() => { onCloseMenu(); onBranchFrom(msg.id, false); }}>从这里分支</button>
             <button type="button" onClick={() => { onCloseMenu(); onBranchFrom(msg.id, true); }}>存为检查点</button>
-            <button type="button" onClick={() => { onCloseMenu(); onToggleHide(msg.id, !isHidden); }}>
+            {rights.edit && <button type="button" disabled={!!pending} onClick={() => {
+              onCloseMenu();
+              void run("更新可见性中", () => onToggleHide(msg.id, !isHidden));
+            }}>
               {isHidden ? "恢复上下文" : "屏蔽此楼"}
-            </button>
+            </button>}
           </>}
           {msg.role === "assistant" && (
             <button type="button" onClick={() => { onCloseMenu(); onSynthesize(msg.id, swipe.id); }}>重抽语音</button>
@@ -469,14 +405,15 @@ export function MessageBubble(props: MessageBubbleProps) {
           {hasThought && !showThoughtInline && (
             <button type="button" onClick={() => { onCloseMenu(); onViewThought(msg.id, thoughtText); }}>查看思考记录</button>
           )}
-          {canManageHistory && msg.seq > 0 && (
+          {canManageHistory && rights.remove && msg.seq > 0 && (
             <>
               <button
                 type="button"
                 class="danger-btn"
+                disabled={!!pending}
                 onClick={() => {
                   const key = `${msg.id}:single`;
-                  if (confirmDeleteKey === key) { onCloseMenu(); onDelete(msg.id, false); }
+                  if (confirmDeleteKey === key) { onCloseMenu(); void run("删除中", () => onDelete(msg.id, false)); }
                   else onSetConfirmDeleteKey(key);
                 }}
               >
@@ -485,9 +422,10 @@ export function MessageBubble(props: MessageBubbleProps) {
               <button
                 type="button"
                 class="danger-btn"
+                disabled={!!pending}
                 onClick={() => {
                   const key = `${msg.id}:after`;
-                  if (confirmDeleteKey === key) { onCloseMenu(); onDelete(msg.id, true); }
+                  if (confirmDeleteKey === key) { onCloseMenu(); void run("删除中", () => onDelete(msg.id, true)); }
                   else onSetConfirmDeleteKey(key);
                 }}
               >

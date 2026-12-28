@@ -4,6 +4,7 @@ Only page keys cross the SQLite/Python boundary for large tables. Quotes are rec
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 
@@ -21,6 +22,21 @@ TTL = "julianday(created_at) >= julianday('now','-90 days')"
 
 def clock():
     return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def library_transaction(db, *, write):
+    """Keep the page and its counts, or a checked edit, in a single snapshot."""
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+
+
+def hidden_record_ids(db, character, kind):
+    with db.connect() as conn:
+        return {row[0] for row in conn.execute(
+            """SELECT record_id FROM memory_control
+               WHERE character_id=? AND kind=? AND (disabled=1 OR historical=2)""", (character, kind))}
 
 
 def primary(conn, char):
@@ -305,8 +321,17 @@ class Library:
         view = params.get("view","list")
         for key,relation in (("date_from",">="),("date_to","<=")):
             if params.get(key):
-                col = "day" if view=="timeline" else "substr(stamp,1,10)"
-                clauses.append(f"length({col})=10 AND {col}{relation}:{key}")
+                if view=="timeline":
+                    clauses.append(f"length(day)=10 AND day{relation}:{key}")
+                else:
+                    # Each boundary has its own UTC offset (DST). Older clients
+                    # use this computer's time zone. Truncate fractional seconds
+                    # on UTC stamps before SQLite can round 23:59:59.999999 up.
+                    offset = params.get(key+"_offset")
+                    args[key+"_zone"] = "localtime" if offset is None else f"{offset:+d} minutes"
+                    stamp_sql = """CASE WHEN substr(stamp,-6)='+00:00' OR substr(stamp,-1)='Z'
+                                    THEN substr(stamp,1,19) ELSE stamp END"""
+                    clauses.append(f"date({stamp_sql},:{key}_zone){relation}:{key}")
                 args[key]=params[key]
         if view=="recent" and not self.manager:
             clauses.append("0")

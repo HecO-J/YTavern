@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from backend.storage.db import TavernDB, utc_now_iso
+from backend.storage.history import VISIBLE_SWIPE_ID
 from backend.storage.repositories.session_repo import require_writable_branch
 
 PUBLIC_CAPSULE_COLS = (
@@ -244,9 +245,9 @@ class MemoryRepository:
                 return None
             require_writable_branch(conn, session_id, branch_id)
             if source_messages is not None:
-                snapshot = conn.execute("""
+                snapshot = conn.execute(f"""
                     SELECT m.id, m.seq, m.role, s.id AS swipe_id, s.raw_content, s.display_text, s.attachments_json
-                    FROM messages m JOIN swipes s ON s.message_id = m.id AND s.swipe_index = m.active_swipe_index
+                    FROM messages m JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
                     WHERE m.session_id = ? AND m.branch_id = ? AND m.seq BETWEEN ? AND ? AND m.is_hidden = 0
                     ORDER BY m.seq
                 """, (session_id, branch_id, start_seq, end_seq)).fetchall()

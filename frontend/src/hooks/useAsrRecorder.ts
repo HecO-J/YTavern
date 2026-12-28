@@ -1,12 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { activeSessionSignal, captureCharacterContext, configSignal, isBusySignal, openingSessionSignal } from "../state/appStore";
+import { composerDraft, updateComposerDraft } from "../state/conversationDraft";
 import { uiError } from "../utils/uiError";
 import { api } from "../services/api";
 import { prepareAsr, preparingAsr } from "../services/asrPreparation";
+import { hasOpenPopover } from "./usePopoverMenu";
 
 interface UseAsrRecorderOpts {
   onInterrupt: () => void;
-  onTranscribed: (text: string) => void;
+  /** A text override appends manually. No override sends the already persisted draft. */
+  onTranscribed: (textOverride?: string) => void;
+  onSendDraft?: () => void;
   onError: (msg: string) => void;
+}
+
+const MAX_UPLOADS = 2;
+export const ASR_QUEUE_FULL_HINT = "两段待转写…";
+
+function deliverTranscript(text: string, opts: UseAsrRecorderOpts, draftOnly: boolean) {
+  if (draftOnly || !configSignal.peek()?.voice_settings?.asr_auto_send) {
+    opts.onTranscribed(text);
+    return;
+  }
+  // Send through the normal draft path. Only a successful admission clears
+  // this text, and clearSentDraft protects edits made during the request.
+  const draft = composerDraft.peek();
+  updateComposerDraft({text: draft.text ? `${draft.text} ${text}` : text});
+  if (draft.text.trim() || draft.attachments.length) {
+    opts.onError("转写已追加到草稿，请确认后发送。");
+    return;
+  }
+  if (isBusySignal.peek() || openingSessionSignal.peek()) {
+    opts.onError("转写已保留在草稿，稍后可发送。");
+    return;
+  }
+  (opts.onSendDraft ?? opts.onTranscribed)();
 }
 
 function pickRecorderMime(): { mimeType: string; ext: string } {
@@ -23,79 +51,107 @@ function pickRecorderMime(): { mimeType: string; ext: string } {
   return { mimeType: "", ext: "webm" };
 }
 
-type Phase = "starting" | "recording" | "finishing" | "transcribing";
+export interface TranscriptionHint {
+  label: string;
+  full: boolean;
+  cancel: () => void;
+}
+
+type Phase = "opening_mic" | "recording";
 interface Capture {
   pointer: number;
   phase: Phase;
-  onError: UseAsrRecorderOpts["onError"];
+  notReady: () => void;
+  finish?: () => void;
   stream?: MediaStream;
   recorder?: MediaRecorder;
   timer?: number;
-  upload?: AbortController;
+}
+
+function releaseTracks(capture: Capture) {
+  capture.stream?.getTracks().forEach(track => track.stop());
+  capture.stream = undefined;
 }
 
 function releaseMic(capture: Capture) {
   window.clearTimeout(capture.timer);
   const rec = capture.recorder;
   if (rec) {
-    rec.ondataavailable = rec.onerror = rec.onstop = null;
+    rec.onstart = rec.ondataavailable = rec.onerror = rec.onstop = null;
     if (rec.state !== "inactive") {
       try { rec.stop(); } catch { /* Always release the actual tracks below. */ }
     }
   }
-  capture.stream?.getTracks().forEach(track => track.stop());
-  capture.stream = capture.recorder = undefined;
+  releaseTracks(capture);
+  capture.recorder = undefined;
 }
 
 export function useAsrRecorder(opts: UseAsrRecorderOpts) {
   const [phase, setPhase] = useState<Phase | null>(null);
   const active = useRef<Capture | null>(null);
+  const uploads = useRef(new Set<AbortController>());
+  const draftOnly = useRef(new WeakSet<AbortController>());
+  const tail = useRef(Promise.resolve());
+  const [pending, setPending] = useState(0);
 
-  const cancelRecording = useCallback(() => {
+  const releaseCapture = useCallback(() => {
     const current = active.current;
     if (!current) return;
     active.current = null;
-    current.upload?.abort();
     releaseMic(current);
     setPhase(null);
   }, []);
 
+  // Only explicit cancellation or a context change invalidates uploads.
+  // A new press, permission failure or lost pointer affects just the mic.
+  const cancelTranscription = useCallback(() => {
+    for (const request of uploads.current) request.abort();
+    uploads.current.clear();
+    tail.current = Promise.resolve();
+    setPending(0);
+  }, []);
+
+  const cancelRecording = useCallback(() => {
+    releaseCapture();
+    cancelTranscription();
+  }, [releaseCapture, cancelTranscription]);
+
+  const releaseMicrophoneOnly = useCallback(() => {
+    releaseCapture();
+    // A handoff to a live call must not auto-send an earlier PTT utterance.
+    for (const upload of uploads.current) draftOnly.current.add(upload);
+  }, [releaseCapture]);
+
   const cancelPress = useCallback((pointer: number) => {
     const current = active.current;
-    if (current?.pointer === pointer && (current.phase === "recording" || current.phase === "starting")) {
-      cancelRecording();
+    if (current?.pointer === pointer) {
+      releaseCapture();
     }
-  }, [cancelRecording]);
+  }, [releaseCapture]);
 
   // pointerup may bubble to window and is followed by lostpointercapture.
   // Neither may invalidate the final dataavailable/stop events in flight.
   const stopRecording = useCallback((pointer: number) => {
     const current = active.current;
     if (!current || current.pointer !== pointer) return;
-    if (current.phase === "starting") { cancelRecording(); return; }
-    if (current.phase !== "recording" || !current.recorder) return;
-    current.phase = "finishing";
-    setPhase("finishing");
-    window.clearTimeout(current.timer);
-    const failStop = () => {
-      if (active.current !== current) return;
-      cancelRecording();
-      current.onError("录音中断，请再试一次。");
-    };
-    current.timer = window.setTimeout(failStop, 5000);
-    try {
-      if (current.recorder.state !== "inactive") current.recorder.stop();
-    } catch {
-      failStop();
+    if (current.phase === "opening_mic") {
+      releaseCapture();
+      current.notReady();
+      return;
     }
-  }, [cancelRecording]);
+    current.finish?.();
+  }, [releaseCapture]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const up = (e: PointerEvent) => stopRecording(e.pointerId);
     const abort = (e: PointerEvent) => cancelPress(e.pointerId);
     const blur = () => { if (active.current) cancelPress(active.current.pointer); };
     const escape = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || !active.current) return;
+      if (e.key !== "Escape" || e.repeat || e.isComposing || e.keyCode === 229 || e.defaultPrevented
+          || (!active.current && !uploads.current.size)) return;
+      if (hasOpenPopover() || document.querySelector(
+        "dialog[open], [role=dialog]:not(dialog):not([hidden]), [aria-modal=true]:not(dialog), .apple-select-menu, .avatar-gear-popover, .floor-dropdown, .galgame-overflow-menu"
+      )) return;
       cancelRecording();
       e.preventDefault();
     };
@@ -115,68 +171,118 @@ export function useAsrRecorder(opts: UseAsrRecorderOpts) {
   }, [stopRecording, cancelRecording, cancelPress]);
 
   async function start(pointer: number) {
-    if (active.current && active.current.phase !== "transcribing") return;
+    if (active.current || uploads.current.size >= MAX_UPLOADS) return;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       opts.onError("这个窗口不能录音，请用桌面窗口或支持录音的浏览器。");
       return;
     }
-    cancelRecording();
-    const capture: Capture = {pointer, phase:"starting", onError:opts.onError};
+    const sameSession = captureCharacterContext(activeSessionSignal.peek()?.id ?? null);
+    const capture: Capture = {pointer, phase:"opening_mic", notReady: () => {
+      if (sameSession()) opts.onError("麦克风尚未就绪，请再按住说话");
+    }};
     active.current = capture;
     setPhase(capture.phase);
     const current = () => active.current === capture;
     const fail = (message: string) => {
       if (!current()) return;
-      cancelRecording();
+      releaseCapture();
       opts.onError(message);
     };
     try {
-      opts.onInterrupt();
       prepareAsr();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {echoCancellation:true, noiseSuppression:true, channelCount:1},
       });
-      if (!current()) { stream.getTracks().forEach(track => track.stop()); return; }
+      if (!current() || !sameSession()) {
+        stream.getTracks().forEach(track => track.stop());
+        if (current()) releaseCapture();
+        return;
+      }
       capture.stream = stream;
       const {mimeType, ext} = pickRecorderMime();
       const rec = capture.recorder = mimeType ? new MediaRecorder(stream, {mimeType}) : new MediaRecorder(stream);
       const chunks: Blob[] = [];
-      const started = performance.now();
+      let started = performance.now();
+      let settle: ((blob: Blob | null) => void) | undefined;
       rec.ondataavailable = e => {
-        if (current() && e.data.size) chunks.push(e.data);
+        if (e.data.size) chunks.push(e.data);
       };
-      rec.onerror = () => fail("录音中断，请再试一次。");
-      rec.onstop = async () => {
+      const failRecorder = rec.onerror = () => {
+        if (!settle) return fail("录音中断，请再试一次。");
+        settle(null);
+        if (sameSession()) opts.onError("录音中断，请再试一次。");
+      };
+      // Reserve the slot at pointerup, before the asynchronous final data
+      // and stop events. A later recorder can finish first without overtaking.
+      capture.finish = () => {
         if (!current()) return;
+        active.current = null;
+        setPhase(null);
+        window.clearTimeout(capture.timer);
         const duration = performance.now() - started;
-        const recording = new Blob(chunks, {type:rec.mimeType || "audio/webm"});
-        chunks.length = 0;
-        releaseMic(capture);
-        if (duration < 200 || recording.size < 200) {
-          fail("录音太短，说完一句再松手。");
-          return;
-        }
-        capture.phase = "transcribing";
-        setPhase(capture.phase);
-        const upload = capture.upload = new AbortController();
-        try {
-          const result = await api.transcribeAsrAudio(recording, `voice.${ext}`, upload.signal);
-          if (!current()) return;
-          const text = (result.text || "").trim();
-          if (!text) opts.onError("没听清这句话，请靠近麦克风再试一次。");
-          else opts.onTranscribed(text);
-        } catch (error) {
-          if (current()) opts.onError(uiError("转写失败，请再说一次。", error, "voice"));
-        } finally {
-          if (current()) {
-            active.current = null;
-            setPhase(null);
+        const upload = new AbortController();
+        const ready = new Promise<Blob | null>(resolve => {
+          settle = blob => {
+            upload.signal.onabort = null;
+            releaseMic(capture);
+            resolve(blob);
+          };
+        });
+        upload.signal.onabort = () => settle?.(null);
+        uploads.current.add(upload);
+        setPending(uploads.current.size);
+        tail.current = tail.current.then(async () => {
+          const valid = () => !upload.signal.aborted && sameSession();
+          try {
+            const recording = await ready;
+            if (!recording || !valid()) return;
+            if (duration < 200 || recording.size < 200) {
+              opts.onError("录音太短，说完一句再松手。");
+              return;
+            }
+            const result = await api.transcribeAsrAudio(recording, `voice.${ext}`, upload.signal);
+            if (!valid()) return;
+            const text = (result.text || "").trim();
+            if (!text) opts.onError("没听清这句话，请靠近麦克风再试一次。");
+            else deliverTranscript(text, opts, draftOnly.current.has(upload));
+          } catch (error) {
+            if (valid()) opts.onError(uiError("转写失败，请再说一次。", error, "voice"));
+          } finally {
+            if (uploads.current.delete(upload)) setPending(uploads.current.size);
           }
+        });
+        capture.timer = window.setTimeout(failRecorder, 5000);
+        try {
+          if (rec.state !== "inactive") rec.stop();
+        } catch {
+          failRecorder();
+        } finally {
+          // Keep dataavailable/onstop attached, but release the device now.
+          releaseTracks(capture);
         }
       };
+      rec.onstop = () => {
+        if (current() && capture.phase === "opening_mic") return fail("录音中断，请再试一次。");
+        if (current()) capture.finish?.();
+        settle?.(new Blob(chunks, {type:rec.mimeType || "audio/webm"}));
+        chunks.length = 0;
+      };
+      // Some browsers report a device/encoder failure asynchronously,
+      // after start() returns but before the recorder emits "start".
+      const reportsStart = "onstart" in rec;
+      const interrupt = () => {
+        if (!current()) return;
+        if (!sameSession()) { releaseCapture(); return; }
+        if (rec.state !== "recording" || capture.phase === "recording") return;
+        started = performance.now();
+        capture.phase = "recording";
+        setPhase(capture.phase);
+        opts.onInterrupt();
+      };
+      if (reportsStart) rec.onstart = interrupt;
       rec.start(120);
-      capture.phase = "recording";
-      setPhase(capture.phase);
+      if (!current()) return;
+      if (!reportsStart) interrupt();
       // Leave a margin below the decoder's 65-second limit.
       capture.timer = window.setTimeout(() => { if (current()) stopRecording(pointer); }, 64000);
     } catch (error) {
@@ -184,14 +290,23 @@ export function useAsrRecorder(opts: UseAsrRecorderOpts) {
     }
   }
 
+  const label = phase === "opening_mic" ? "正在打开麦克风…" : phase === "recording" ? "录音中…" :
+    pending >= MAX_UPLOADS ? ASR_QUEUE_FULL_HINT : preparingAsr.value ? "准备识别…" : "转写中…";
+  const hint: string | TranscriptionHint = pending
+    ? {label, full: pending >= MAX_UPLOADS, cancel: cancelTranscription}
+    : phase ? label : "";
+
   return {
-    micInUse: phase === "starting" || phase === "recording",
+    phase,
+    micInUse: phase !== null,
     isRecordingAsr: phase === "recording",
-    hint: phase === "starting" ? "准备录音…" : phase === "recording" ? "录音中…" :
-      phase ? (preparingAsr.value ? "准备识别…" : "转写中…") : "",
+    isTranscribingAsr: pending > 0,
+    asrQueueFull: pending >= MAX_UPLOADS,
+    hint,
     startRecording: (pointer: number) => void start(pointer),
     stopRecording,
     cancelPress,
+    releaseMicrophoneOnly,
     cancelRecording,
   };
 }

@@ -3,7 +3,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 
-RESERVED_CHARACTERS = frozenset({"characters", "presets", "world_info", "emotions", "outfits", "motions"})
+RESERVED_CHARACTERS = frozenset({"all", "characters", "presets", "world_info", "emotions", "outfits", "motions"})
 
 
 def validate_plugin_id(value: str) -> str:

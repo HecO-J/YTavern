@@ -10,29 +10,38 @@ interface Options {
   onError: (message: string) => void;
 }
 
-function drawCamera(video: HTMLVideoElement, width: number, height: number) {
+function drawCamera(canvas: HTMLCanvasElement, video: HTMLVideoElement, width: number, height: number) {
   if (!video.videoWidth || !video.videoHeight || video.readyState < 2) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   ctx.drawImage(video, 0, 0, width, height);
   return ctx;
 }
 
-function cameraFrame(video: HTMLVideoElement): VisionFrame | null {
+async function cameraFrame(canvas: HTMLCanvasElement, video: HTMLVideoElement, signal: AbortSignal): Promise<VisionFrame | null> {
   const scale = Math.min(1, 1024 / Math.max(1, video.videoWidth, video.videoHeight));
   const width = Math.max(1, Math.round(video.videoWidth * scale));
   const height = Math.max(1, Math.round(video.videoHeight * scale));
-  const ctx = drawCamera(video, width, height);
-  if (!ctx) return null;
-  const encoded = ctx.canvas.toDataURL("image/jpeg", .8);
+  if (signal.aborted || !drawCamera(canvas, video, width, height)) return null;
+  // toBlob snapshots the bitmap immediately. A concurrent motion check can
+  // reuse the same canvas without changing this frame's pixels or dimensions.
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", .8));
+  if (signal.aborted) return null;
+  if (!blob || !blob.size || blob.type !== "image/jpeg") throw new Error("Camera encoding failed");
+  const encoded = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  if (signal.aborted) return null;
   return {source: "camera", mime: "image/jpeg", b64_jpeg: encoded.slice(encoded.indexOf(",") + 1), width, height};
 }
 
-function cameraGray(video: HTMLVideoElement) {
-  const pixels = drawCamera(video, 32, 32)?.getImageData(0, 0, 32, 32).data;
+function cameraGray(canvas: HTMLCanvasElement, video: HTMLVideoElement) {
+  const pixels = drawCamera(canvas, video, 32, 32)?.getImageData(0, 0, 32, 32).data;
   if (!pixels) return null;
   const gray = new Uint8Array(1024);
   for (let i = 0; i < gray.length; i++) {
@@ -64,6 +73,7 @@ export function useVisionCompanion(options: Options) {
   const cameraWanted = useRef(false);
   const cameraVersion = useRef(0);
   const video = useRef<HTMLVideoElement | null>(null);
+  const canvas = useRef<HTMLCanvasElement | null>(null);
   const stream = useRef<MediaStream | null>(null);
   const pendingCapture = useRef<AbortController | null>(null);
   const pendingWatch = useRef<AbortController | null>(null);
@@ -87,6 +97,7 @@ export function useVisionCompanion(options: Options) {
     cancelCapture();
     stream.current?.getTracks().forEach(track => { track.onended = null; track.stop(); });
     stream.current = null;
+    canvas.current = null;
     if (video.current) {
       video.current.pause();
       video.current.srcObject = null;
@@ -114,6 +125,7 @@ export function useVisionCompanion(options: Options) {
       element.srcObject = media;
       await element.play();
       if (revision !== cameraVersion.current) return;
+      canvas.current = document.createElement("canvas");
       setCameraPending(false);
       setCameraActive(true);
     } catch {
@@ -135,6 +147,15 @@ export function useVisionCompanion(options: Options) {
   }, [options.scope]);
 
   useLayoutEffect(() => () => { pendingCapture.current?.abort(); }, [target, settings?.on_demand_capture]);
+  const appendCamera = useCallback(async (frames: VisionFrame[], signal: AbortSignal) => {
+    if (signal.aborted || !cameraWanted.current || !video.current || !canvas.current) return;
+    try {
+      const frame = await cameraFrame(canvas.current, video.current, signal);
+      if (frame && !signal.aborted) frames.push(frame);
+    } catch {
+      if (!signal.aborted) latest.current.onError("无法读取摄像头画面，请检查设备后重试。");
+    }
+  }, []);
   const captureActiveFrames = useCallback(async () => {
     pendingCapture.current?.abort();
     const request = new AbortController();
@@ -147,11 +168,9 @@ export function useVisionCompanion(options: Options) {
         try { frames.push(await apiVision.captureScreen(screenTarget, request.signal)); }
         catch { if (!request.signal.aborted) latest.current.onError("无法读取所选屏幕或窗口，请检查窗口是否可见。"); }
       }
-      if (!request.signal.aborted && video.current && cameraWanted.current) {
-        const frame = cameraFrame(video.current);
-        if (frame) frames.push(frame);
-      }
+      await appendCamera(frames, request.signal);
     }
+    if (pendingCapture.current === request) pendingCapture.current = null;
     return {captureScreen: false, screenTarget, visionFrames: request.signal.aborted ? [] : frames};
   }, []);
 
@@ -184,17 +203,16 @@ export function useVisionCompanion(options: Options) {
           }
         }
         if (request.signal.aborted) return;
-        if (watchCamera && video.current && cameraWanted.current) {
-          const gray = cameraGray(video.current);
+        if (watchCamera && video.current && canvas.current && cameraWanted.current) {
+          const gray = cameraGray(canvas.current, video.current);
           if (gray) {
             if (computeCanvasGrayDiff(previousCamera, gray) > cameraThreshold) {
-              const frame = cameraFrame(video.current);
-              if (frame) frames.push(frame);
+              await appendCamera(frames, request.signal);
             }
             previousCamera = gray;
           }
         }
-        if (frames.length && latest.current.canWatch()) {
+        if (!stopped && !request.signal.aborted && frames.length && latest.current.canWatch()) {
           lastComment.current = Date.now();
           await latest.current.onWatch(frames, request.signal);
         }

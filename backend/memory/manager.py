@@ -16,6 +16,7 @@ from backend.memory.retriever import (
 from backend.memory.types import CapsuleMatch, EmbeddingProvider
 from backend.memory.retriever_v2 import LivingMemoryRetriever
 from backend.storage.db import TavernDB
+from backend.storage.history import VISIBLE_SWIPE_ID
 from backend.storage.repositories.memory_repo import MemoryRepository
 from backend.storage.repositories.memory_v2_repo import MemoryV2Repository
 
@@ -81,13 +82,13 @@ class MemoryManager:
         """拉取当前分支可见消息列表（含活跃 swipe 正文与附件）。"""
         with self.db.connect() as conn:
             rows = conn.execute(
-                """
-                SELECT m.id, m.seq, m.role, m.source, m.active_swipe_index, m.is_hidden, m.created_at,
+                f"""
+                SELECT m.id, m.seq, m.role, m.source, s.swipe_index AS active_swipe_index, m.is_hidden, m.created_at,
                        s.id AS swipe_id, s.thought_text, s.raw_content, s.display_text, s.attachments_json,
                        EXISTS (SELECT 1 FROM memory_capsules c WHERE c.branch_id = m.branch_id AND c.origin = 'archive'
                                AND m.seq BETWEEN c.start_seq AND c.end_seq AND (? IS NULL OR c.end_seq < ?)) AS is_archived
                 FROM messages m
-                JOIN swipes s ON s.message_id = m.id AND s.swipe_index = m.active_swipe_index
+                JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
                 WHERE m.session_id = ? AND m.branch_id = ? AND m.seq > ? AND (? IS NULL OR m.seq < ?)
                 ORDER BY m.seq ASC
                 """,
@@ -120,7 +121,7 @@ class MemoryManager:
             rows = conn.execute(f"""
                 SELECT m.id, m.seq, m.role, m.source, m.is_hidden, m.created_at,
                        s.id AS swipe_id, s.thought_text, s.raw_content, s.display_text, s.attachments_json
-                FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
+                FROM messages m JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
                 WHERE {condition} ORDER BY m.seq DESC LIMIT ?
             """, (*args, limit if history_enabled else 2)).fetchall()
         return [dict(row) for row in reversed(rows)], dict(counts)
@@ -128,9 +129,9 @@ class MemoryManager:
     def earlier_world_history(self, session_id: str, branch_id: str, before_seq: int):
         """Stream older text only for a cold world book with active timers."""
         with self.db.connect() as conn:
-            for row in conn.execute("""
+            for row in conn.execute(f"""
                 SELECT m.role, m.source, s.raw_content, s.display_text, s.attachments_json
-                FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
+                FROM messages m JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
                 WHERE m.branch_id=? AND m.session_id=? AND m.seq<? AND m.is_hidden=0 ORDER BY m.seq
             """, (branch_id, session_id, before_seq)):
                 yield dict(row)

@@ -11,6 +11,16 @@ import numpy as np
 import soundfile as sf
 
 
+def full_mix_phrases(song: dict) -> list[list[float]] | None:
+    """Map indexed stem phrases onto the mix clock. An empty index means silence."""
+    if not song.get("vocal_audio") or not isinstance(song.get("vocal_phrases"), list):
+        return None
+    offset = (song.get("vocal_offset_ms") or 0) / 1000
+    end = song["duration_s"]
+    return [[max(0, a - offset), min(end, b - offset)] for a, b in song["vocal_phrases"]
+            if 0 < b - offset and a - offset < end]
+
+
 def analyze_vocal(path: Path) -> tuple[list[tuple[float, float]], float | None]:
     """Return voiced phrases and a conservative playback gain. Keep decoding bounded."""
     from backend.voice.audio_post import measure_lufs
@@ -65,6 +75,13 @@ def _key(text: str) -> str:
     return re.sub(r"[\W_]", "", text.casefold())
 
 
+def is_instrumental_marker(text: str) -> bool:
+    return _key(text) in {
+        "前奏", "间奏", "尾奏", "纯音乐", "伴奏", "纯伴奏", "过门", "音乐",
+        "intro", "interlude", "outro", "instrumental", "instrumentalbreak", "music", "solo",
+    }
+
+
 def _pad(rows: list[dict], duration: float) -> list[dict]:
     for i, row in enumerate(rows):
         start, end = row["time_s"], row["end_s"]
@@ -87,7 +104,7 @@ def timed_lines(song: dict, lyrics: list[dict]) -> list[dict]:
         if row.get("is_meta") or not row["text"].strip():
             continue
         marker = _key(row["text"])
-        if marker in ("副歌", "chorus", "refrain", "主歌", "verse", "前奏", "间奏", "尾奏", "bridge", "intro", "outro"):
+        if is_instrumental_marker(row["text"]) or marker in ("副歌", "chorus", "refrain", "主歌", "verse", "bridge"):
             refrain_until = row["time_s"] + 26 if marker in ("副歌", "chorus", "refrain") else -1
             continue
         words = row.get("words")

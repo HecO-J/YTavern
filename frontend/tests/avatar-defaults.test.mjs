@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import test from "node:test";
 import {openApp, selectSettingsTab} from "./support/browser.mjs";
 import {sortUnityManifests} from "../src/types/avatar.ts";
@@ -79,9 +80,17 @@ test("mode switches restore the selected outfit and independent static and Live2
     {id: "first", adapter_id: "unity_stage", recommended: true},
     {id: "coat", adapter_id: "unity_stage", tuning: {camera_preset: "full", offset_x_pct: 13}},
     {id: "basic", adapter_id: "live2d_web", recommended: true},
-    {id: "rig", adapter_id: "live2d_web"},
+    {id: "rig", adapter_id: "live2d_web", model_url: "/rig"},
   ].map(m => ({...m, available: true, name: m.id}));
+  // Placement is editable while the rig loads. Finish each load with a
+  // controlled failure to check that the slider reflects the actual portrait.
+  let rig = Promise.withResolvers();
+  const failRig = () => rig.resolve({status: 503, body: ""});
+  t.after(failRig);
   const page = await openApp(t, {api(url, req) {
+    if (url.pathname === "/rig") return rig.promise;
+    if (url.pathname === "/live2d/p2l_runtime.wasm") return {contentType: "application/wasm",
+      body: readFileSync(new URL("../public/live2d/p2l_runtime.wasm", import.meta.url))};
     if (url.pathname === "/api/config") {
       if (req.method() === "PATCH") {
         const {live2d_models, ...patch} = req.postDataJSON().theme_settings;
@@ -117,8 +126,12 @@ test("mode switches restore the selected outfit and independent static and Live2
   await button("右移").click();
   await t.waitFor(() => assert.equal(theme.live2d_models.rig.portrait_2d_x_pct, 8));
   await page.keyboard.press("Escape");
+  failRig();
+  await page.locator('.avatar-mode-slider[data-mode="2d"]').waitFor();
+  assert.equal(theme.avatar_adapter_id, "live2d_web");
   await button("2D").click();
-  await page.locator('[data-mode="2d"]').waitFor();
+  await t.waitFor(() => assert.equal(theme.avatar_adapter_id, "portrait_2d"));
+  rig = Promise.withResolvers();
   await page.reload();
   const art = page.locator(".portrait-stage-img");
   await art.evaluate(img => img.decode());
@@ -132,6 +145,8 @@ test("mode switches restore the selected outfit and independent static and Live2
   await button("复位姿态").click();
   await t.waitFor(() => assert.equal(theme.live2d_models.rig.cutout_scale, 70));
   assert.equal(theme.cutout_scale, 46);
+  failRig();
+  await page.locator('.avatar-mode-slider[data-mode="2d"]').waitFor();
 });
 
 for (const available of [true, false]) {

@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from backend.llm.base import ConnectionProfile, LLMAdapter
 from backend.core.model_selection import ModelSelectionError, select_provider_model
+from backend.core.security import validate_connection_options
 from backend.llm.registry import create_llm_adapter
 from backend.prompt.context_budget import positive_limit
 
@@ -14,7 +15,15 @@ def get_llm_adapter(provider_type: str) -> LLMAdapter:
     return create_llm_adapter(provider_type)
 
 
+def _check_options(provider: dict) -> None:
+    try:
+        validate_connection_options(provider)
+    except ValueError as exc:
+        raise ModelSelectionError() from exc
+
+
 def build_connection_profile(prof_dict: Dict[str, Any]) -> ConnectionProfile:
+    _check_options(prof_dict)
     return ConnectionProfile(
         id=str(prof_dict.get("id", "deepseek")),
         name=str(prof_dict.get("name", "DeepSeek")),
@@ -50,6 +59,7 @@ def resolve_connection_from_config(
 ) -> Tuple[Dict[str, Any], ConnectionProfile]:
     """从标准 providers[] + models[] 配置结构解析活跃渠道与模型参数。"""
     prov, mod = select_provider_model(cfg, provider_id, model_id)
+    _check_options(prov)
     target_mid = mod["id"]
 
     protocol = str(prov.get("protocol", "openai_compat"))

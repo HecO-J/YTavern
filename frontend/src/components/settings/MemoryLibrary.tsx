@@ -1,4 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState} from "preact/hooks";
+import {useViewState} from "./SettingsShared";
 import {useMemoryAccess} from "../../hooks/useMemoryAccess";
 import {livingMemoryApi as memory} from "../../services/apiLivingMemory";
 import {memoryLibrary as api,memoryRequestId} from "../../services/apiMemoryLibrary";
@@ -31,8 +32,11 @@ export function MemoryLibrary(props:Props){
 function Book({status:initial,character,sessionId,sessions,config,access,accessError,canEdit,revoke,
   updateCfg,reloadSession,onSelectSession,onOpenSource,flashStatus}:Props&Access){
   const [initialLink,setLink]=useState(()=>takeMemoryLink(character));
-  const [tab,setTab]=useState<Page>("all");
-  const [query,setQuery]=useState<MemoryQuery>(empty);
+  const viewKey=JSON.stringify([character,sessionId,access]);
+  const [tab,setTab]=useViewState<Page>(viewKey+".page","all");
+  const [query,setQuery]=useViewState<MemoryQuery>(viewKey+".filter",empty);
+  const [detailRevision,refreshDetail]=useState(0);
+  const patchedRevision=useRef<string>();
   const [cursors,pageTo]=useState<string[]>([]);
   const [revision,reload]=useState(0);
   const [stack,setStack]=useState<MemoryKey[]>(()=>initialLink&&initialLink.kind!=="draft"?[initialLink]:[]);
@@ -53,9 +57,9 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
   const writing=useRef(false);
   const attempt=useRef<{payload:string;token:string}>();
   const selected=stack.at(-1);
-  const ctx={character,sessionId,revision,revoke};
-  const list=useMemoryList(ctx,query,cursors.at(-1)||"",tab!=="manage");
-  const record=useMemoryRecord(ctx,selected);
+  const ctx={character,sessionId,revision,revoke,access};
+  const list=useMemoryList(ctx,query,cursors,tab!=="manage");
+  const record=useMemoryRecord({...ctx,revision:revision+detailRevision},selected);
   const detail=record?.data, page=list?.data;
   const primaryId=page?.primary_session_id??status.primary_session_id;
   const primary={
@@ -69,6 +73,16 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
   const canNotify=!!config.live_voice_settings?.proactive_enabled&&primary.enabled;
   const receipt=selected?receipts.get(keyOf(selected)):undefined;
   const stale=!!(page&&detail&&page.revision!==detail.revision);
+  useEffect(()=>{
+    // A concurrent write can invalidate the receipt before the detail arrives.
+    if(stale&&patchedRevision.current&&page?.revision===patchedRevision.current&&!list.loading){
+      patchedRevision.current=undefined;
+      reload(n=>n+1);
+    }
+  },[stale,page?.revision,list.loading]);
+  useLayoutEffect(()=>{
+    if(initialLink){setTab("all"); setQuery(empty);}
+  },[]);
   const mounted=()=>{
     const current=captureCharacterContext(sessionId);
     return ()=>!disposed.current&&current();
@@ -98,7 +112,7 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
 
   // Resolve the deep link only once a server-issued snapshot is available.
   useEffect(()=>{
-    if(!page||!initialLink)return;
+    if(!page||list.loading||!initialLink)return;
     if(initialLink.kind==="draft"&&canEdit){
       if(outside||!primaryId)notify({alert:true,message:"主陪伴对话已经变化，请从原消息重新打开。"});
       else edit({action:"create",creating:"live",version:page.revision,text:initialLink.text,
@@ -139,7 +153,7 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
     area.current?.scrollIntoView({block:"nearest"});
   }
   function select(row:MemoryEntry,modify=false,drill=false){
-    if(busy)return;
+    if(busy||list.loading)return;
     if(!selected&&document.activeElement instanceof HTMLElement){
       last.current={element:document.activeElement,top:area.current?.closest("#settings-panel")?.scrollTop||0};
     }
@@ -168,7 +182,7 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
   useLayoutEffect(()=>{if(feedback)feedbackEl.current?.scrollIntoView({block:"nearest"});},[feedback]);
 
   function add(){
-    if(!page||busy||!canEdit)return;
+    if(!page||busy||list.loading||!canEdit)return;
     notify(undefined);setProblem(undefined);
     if(document.activeElement instanceof HTMLElement)last.current={element:document.activeElement,top:area.current?.closest("#settings-panel")?.scrollTop||0};
     edit({action:"create",creating:reminders?"promise":"live",version:page.revision});
@@ -191,7 +205,10 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
       }else{
         setStack([]);saveReceipts(new Map());notify({message:result.message});
       }
-      refresh();
+      if (["edit","correct","restore","evolve"].includes(body.action) && list.patch(result)) {
+        patchedRevision.current=result.revision;
+        refreshDetail(n=>n+1);
+      } else refresh();
     }catch(reason){
       if(!current())return;
       const code=(reason as {status?:number}).status;
@@ -277,12 +294,13 @@ function Book({status:initial,character,sessionId,sessions,config,access,accessE
         backups?<MaintenancePanel {...common} local={local} {...backups} sessions={sessions} reloadSession={reloadSession}/>:
         <p role="status">正在读取管理信息…</p>:<>
           {reminders&&!selected&&<RemindersPanel {...common} promises={[]} settingsOnly/>}
+          {list.loading&&page&&<small role="status">正在更新搜索结果…</small>}
           <div class="ml-content">
             <MemoryCatalog reminders={reminders} page={page} query={query} canEdit={canEdit} canNotify={canNotify} busy={busy}
               active={selected?keyOf(selected):""} showDetail={!!selected} change={filter} add={add} open={select}
               error={list?.error||""} first={refresh}
-              back={cursors.length?()=>turnPage(cursors.slice(0,-1)):undefined}
-              next={page?.next_cursor?()=>turnPage([...cursors,page.next_cursor]):undefined}/>
+              back={!list.loading&&cursors.length?()=>turnPage(cursors.slice(0,-1)):undefined}
+              next={!list.loading&&page?.next_cursor?()=>turnPage([...cursors,page.next_cursor]):undefined}/>
             {selected&&<section ref={detailEl} tabIndex={-1} class="ml-detail ml-stack" aria-label="记忆详情">
               <div class="ml-row ml-between">
                 <button class="ghost-btn" onClick={showList} disabled={busy}>返回列表</button>

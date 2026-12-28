@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 import uuid
 import zipfile
@@ -473,11 +478,93 @@ def target_binary_path(runtime_dir: Path, target: str) -> Path:
     return Path(runtime_dir) / "easytier" / TARGET_SPECS[target].dest_relpath
 
 
+def _metadata_path(binary: Path) -> Path:
+    return binary.with_name(binary.name + ".install.json")
+
+
+@contextmanager
+def _install_lock(runtime_dir: Path):
+    # Keep one stable inode. Closing the handle also releases the lock on a crash.
+    with (_scratch_dir_for(runtime_dir) / "easytier.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _verified_install(dest: Path, target: str, version: str, *, allow_linux_glibc: bool,
+                      binary_sha: str | None, archive_sha: str | None,
+                      expected_metadata: dict | None = None) -> dict | None:
+    """Read, verify and describe a single installation while holding its lock."""
+    try:
+        meta = json.loads(_metadata_path(dest).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(meta, dict) or (expected_metadata is not None and meta != expected_metadata)
+            or meta.get("version") != version or meta.get("target") != target
+            or not re.fullmatch("[0-9a-f]{64}", str(meta.get("archive_sha256", "")))
+            or not dest.is_file() or meta.get("binary_sha256") != sha256_file(dest)
+            or (binary_sha and meta["binary_sha256"] != binary_sha.lower())
+            or (archive_sha and meta["archive_sha256"] != archive_sha.lower())):
+        return None
+    entry = {"path": str(dest), "available": True, "version": version,
+             "sha256": meta["binary_sha256"], "asset_sha256": meta["archive_sha256"]}
+    if target == "win64":
+        packet = dest.parent / "Packet.dll"
+        # An explicitly pinned standalone executable has no companion in the archive.
+        if meta.get("standalone") is True:
+            if packet.exists() or "packet_sha256" in meta:
+                return None
+        elif not packet.is_file() or meta.get("packet_sha256") != sha256_file(packet):
+            return None
+        entry["packet_dll"] = packet.is_file()
+    else:
+        _validate_android_elf_abi(dest, allow_linux_glibc=allow_linux_glibc)
+        entry["elf"] = inspect_android_elf(dest)
+    return entry
+
+
+@contextmanager
+def _publish_install(staging: Path, destination: Path, names: list[str]):
+    """Stay on the same filesystem. Publish the identity last and roll back a failed swap."""
+    backup = staging / "previous"
+    backup.mkdir()
+    replaced = []
+    try:
+        for name in names:
+            dest = destination / name
+            if dest.is_file():
+                shutil.copyfile(dest, backup / name)
+            (staging / name).replace(dest)
+            replaced.append(name)
+        yield  # Keep the backups until read-back verification has succeeded.
+    except BaseException:
+        for name in reversed(replaced):
+            original = backup / name
+            if original.is_file():
+                original.replace(destination / name)
+            else:
+                (destination / name).unlink(missing_ok=True)
+        raise
+
+
 def install_easytier_from_archive(
     archive_path: Path,
     runtime_dir: Path = REMOTE_RUNTIME_DIR,
     target: str = "win64",
     *,
+    version: str = DEFAULT_EASYTIER_VERSION,
     expected_archive_sha256: Optional[str] = None,
     expected_binary_sha256: Optional[str] = None,
     allow_linux_glibc: bool = False,
@@ -485,6 +572,19 @@ def install_easytier_from_archive(
     opener: Optional[Callable[..., Any]] = None,
 ) -> Path:
     """Verify and extract an EasyTier binary from a local zip/apk archive into runtime_dir/easytier."""
+    result = _install_and_verify(
+        archive_path, runtime_dir, target, version=version, expected_archive_sha256=expected_archive_sha256,
+        expected_binary_sha256=expected_binary_sha256, allow_linux_glibc=allow_linux_glibc,
+        unpack_upx=unpack_upx, opener=opener,
+    )
+    return Path(result["path"])
+
+
+def _install_and_verify(
+    archive_path: Path, runtime_dir: Path, target: str, *, version: str,
+    expected_archive_sha256: Optional[str] = None, expected_binary_sha256: Optional[str] = None,
+    allow_linux_glibc: bool = False, unpack_upx: bool = True, opener: Optional[Callable[..., Any]] = None,
+) -> dict:
     if target not in TARGET_SPECS:
         raise ValueError(f"不支持的 EasyTier 目标平台: {target}")
     archive = Path(archive_path)
@@ -498,38 +598,55 @@ def install_easytier_from_archive(
             )
         _LOGGER.warning("正在按显式允许加载非 musl linux-aarch64 构建 (%s)", archive.name)
 
-    if expected_archive_sha256:
-        verify_sha256(archive, expected_archive_sha256)
-
+    version = version.strip()
+    if not version:
+        raise ValueError("EasyTier 版本不能为空")
     dest = target_binary_path(runtime_dir, target)
     scratch = _scratch_dir_for(runtime_dir)
-    chosen_member = _select_archive_member(archive, target)
 
     def _android_post_check(staged_path: Path) -> None:
         if unpack_upx and expected_binary_sha256 is None:
             _decompress_upx_in_place(staged_path, Path(runtime_dir), opener=opener)
         _validate_android_elf_abi(staged_path, allow_linux_glibc=allow_linux_glibc)
 
-    installed = safe_extract_zip_member(
-        archive,
-        lambda posix_name: posix_name == chosen_member,
-        dest,
-        scratch_dir=scratch,
-        expected_sha256=expected_binary_sha256,
-        post_extract_check=_android_post_check if target == "android_arm64" else None,
-    )
-
-    if target == "win64":
-        packet_member = _find_zip_member_ci(archive, "packet.dll")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with _install_lock(runtime_dir), tempfile.TemporaryDirectory(dir=scratch, prefix="install-") as tmp:
+        staging = Path(tmp)
+        archive_sha = (verify_sha256(archive, expected_archive_sha256)
+                       if expected_archive_sha256 is not None else sha256_file(archive))
+        chosen_member = _select_archive_member(archive, target)
+        binary = safe_extract_zip_member(
+            archive,
+            lambda posix_name: posix_name == chosen_member,
+            staging / dest.name,
+            expected_sha256=expected_binary_sha256,
+            post_extract_check=_android_post_check if target == "android_arm64" else None,
+        )
+        metadata = {"version": version, "target": target, "archive_sha256": archive_sha,
+                    "binary_sha256": sha256_file(binary)}
+        names = [dest.name]
+        packet_member = _find_zip_member_ci(archive, "packet.dll") if target == "win64" else None
         if packet_member is not None:
-            safe_extract_zip_member(
+            packet = safe_extract_zip_member(
                 archive,
                 lambda posix_name: posix_name == packet_member,
-                installed.parent / "Packet.dll",
-                scratch_dir=scratch,
+                staging / "Packet.dll",
             )
-
-    return installed
+            metadata["packet_sha256"] = sha256_file(packet)
+            names.append(packet.name)
+        elif target == "win64":
+            if not expected_binary_sha256 or (dest.parent / "Packet.dll").exists():
+                raise ValueError("新版 EasyTier 归档缺少 Packet.dll，已保留原安装")
+            metadata["standalone"] = True
+        info = _metadata_path(binary)
+        info.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        with _publish_install(staging, dest.parent, [*names, info.name]):
+            entry = _verified_install(dest, target, version, allow_linux_glibc=allow_linux_glibc,
+                                      binary_sha=expected_binary_sha256, archive_sha=archive_sha,
+                                      expected_metadata=metadata)
+            if entry is None:
+                raise ValueError("EasyTier 安装文件回读校验失败，已撤销安装")
+            return entry
 
 
 def ensure_easytier_binaries(
@@ -544,7 +661,10 @@ def ensure_easytier_binaries(
     unpack_upx: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """Ensure requested EasyTier target binaries exist and pass verification inside runtime_dir."""
-    rt_dir = Path(runtime_dir)
+    rt_dir = Path(runtime_dir).resolve()
+    version = version.strip()
+    if not version:
+        raise ValueError("EasyTier 版本不能为空")
     results: Dict[str, Dict[str, Any]] = {}
 
     for target in targets:
@@ -555,33 +675,19 @@ def ensure_easytier_binaries(
         expected_bin_sha = spec_manifest.get("binary_sha256")
         expected_arc_sha = spec_manifest.get("archive_sha256")
 
-        win64_missing_packet = (
-            target == "win64"
-            and not verify_only
-            and expected_bin_sha is None
-            and dest.is_file()
-            and not (dest.parent / "Packet.dll").is_file()
-        )
-        if dest.is_file() and not win64_missing_packet:
-            if target == "android_arm64":
-                if not verify_only and unpack_upx and expected_bin_sha is None:
-                    _decompress_upx_in_place(dest, rt_dir, opener=opener)
-                _validate_android_elf_abi(dest, allow_linux_glibc=allow_linux_glibc)
-            actual_sha = verify_sha256(dest, expected_bin_sha) if expected_bin_sha else sha256_file(dest)
-            entry: Dict[str, Any] = {
-                "path": str(dest),
-                "available": True,
-                "sha256": actual_sha,
-            }
-            if target == "win64":
-                entry["packet_dll"] = (dest.parent / "Packet.dll").is_file()
-            elif target == "android_arm64":
-                entry["elf"] = inspect_android_elf(dest)
-            results[target] = entry
-            continue
-
-        if verify_only:
-            raise FileNotFoundError(f"缺少 EasyTier 组件 ({target}): {dest}")
+        for digest in (expected_bin_sha, expected_arc_sha):
+            if digest is not None and (not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest)):
+                raise ValueError("EasyTier 清单中的 SHA-256 校验值无效")
+        with _install_lock(rt_dir):
+            entry = _verified_install(dest, target, version, allow_linux_glibc=allow_linux_glibc,
+                                      binary_sha=expected_bin_sha, archive_sha=expected_arc_sha)
+            if entry is not None and (verify_only or expected_bin_sha or entry.get("packet_dll", True)):
+                results[target] = entry
+                continue
+            if verify_only:
+                if dest.is_file():
+                    raise ValueError(f"EasyTier ({target}) 安装版本或摘要与 {version} 不符，请重新安装")
+                raise FileNotFoundError(f"缺少 EasyTier 组件 ({target}): {dest}")
 
         asset_info = (
             {
@@ -594,41 +700,35 @@ def ensure_easytier_binaries(
         )
         if not asset_info.get("url"):
             raise RuntimeError(f"无法获取 EasyTier ({target}) 下载地址")
+        release_sha = asset_info.get("sha256")
+        if expected_arc_sha and release_sha and expected_arc_sha.lower() != release_sha.lower():
+            raise ValueError("EasyTier 清单与发布资产的 SHA-256 校验值不一致")
+        archive_sha = expected_arc_sha or release_sha
 
         scratch = _scratch_dir_for(rt_dir)
-        archive_cache = scratch / str(asset_info["name"] or f"easytier-{target}.zip")
-        try:
+        asset_name = str(asset_info["name"] or f"easytier-{target}.zip")
+        if len(_ensure_safe_zip_member(asset_name).parts) != 1 or Path(asset_name).name != asset_name:
+            raise ValueError("无效的 EasyTier 发行文件名")
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="download-") as tmp:
+            archive_cache = Path(tmp) / asset_name
             download_file(
                 str(asset_info["url"]),
                 archive_cache,
-                expected_sha256=asset_info.get("sha256"),
+                expected_sha256=archive_sha,
                 opener=opener,
             )
-            install_easytier_from_archive(
+            entry = _install_and_verify(
                 archive_cache,
                 rt_dir,
                 target=target,
-                expected_archive_sha256=asset_info.get("sha256"),
+                version=version,
+                expected_archive_sha256=archive_sha,
                 expected_binary_sha256=expected_bin_sha,
                 allow_linux_glibc=allow_linux_glibc,
                 unpack_upx=unpack_upx,
                 opener=opener,
             )
-        finally:
-            if archive_cache.exists():
-                archive_cache.unlink(missing_ok=True)
-
-        entry = {
-            "path": str(dest),
-            "available": dest.is_file(),
-            "sha256": sha256_file(dest),
-            "asset_name": asset_info.get("name"),
-            "asset_sha256": asset_info.get("sha256"),
-        }
-        if target == "win64":
-            entry["packet_dll"] = (dest.parent / "Packet.dll").is_file()
-        elif target == "android_arm64":
-            entry["elf"] = inspect_android_elf(dest)
+        entry["asset_name"] = asset_info.get("name")
         results[target] = entry
 
     return results
@@ -647,13 +747,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.archive is not None:
         if len(args.targets) != 1:
             raise SystemExit("使用 --archive 时必须只指定一个 --targets")
-        installed = install_easytier_from_archive(
+        installed = _install_and_verify(
             args.archive,
             args.runtime_dir,
             target=args.targets[0],
+            version=args.version,
             allow_linux_glibc=args.allow_linux_glibc,
         )
-        print(json.dumps({"target": args.targets[0], "path": str(installed), "sha256": sha256_file(installed)}, ensure_ascii=False))
+        print(json.dumps({"target": args.targets[0], "path": installed["path"], "version": installed["version"],
+                          "sha256": installed["sha256"]}, ensure_ascii=False))
         return 0
 
     summary = ensure_easytier_binaries(

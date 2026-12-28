@@ -97,15 +97,19 @@ export const apiRemote = {
       throw Object.assign(new Error(detail), { status: resp.status });
     }
     const raw = (await resp.json()) as Partial<RemoteSessionInfo> | null;
-    if (!raw || typeof raw.remote !== "boolean") {
-      return { ...LOCAL_REMOTE_SESSION };
+    const device = raw?.device;
+    if (!raw || typeof raw.remote !== "boolean" || typeof raw.authenticated !== "boolean" || !raw.permission ||
+        (raw.remote ? (raw.permission !== "full_control" && raw.permission !== "chat_only") ||
+          (!raw.authenticated && (raw.permission !== "chat_only" || device != null))
+          : !raw.authenticated || raw.permission !== "local" || device != null) ||
+        (device != null && (typeof device.id !== "string" || !device.id.trim() ||
+          typeof device.name !== "string" || (device.platform !== undefined && typeof device.platform !== "string") ||
+          (device.permission !== undefined && device.permission !== raw.permission) ||
+          (device.created_at !== undefined && !Number.isFinite(device.created_at)) ||
+          (device.last_seen_at !== undefined && !Number.isFinite(device.last_seen_at))))) {
+      throw new Error("无法确认设备权限，请重新连接。");
     }
-    return {
-      remote: raw.remote,
-      authenticated: raw.authenticated !== false,
-      permission: raw.permission === "full_control" || raw.permission === "chat_only" ? raw.permission : "local",
-      device: raw.device ?? null,
-    };
+    return { remote: raw.remote, authenticated: raw.authenticated, permission: raw.permission, device: device ?? null };
   },
 
   async getStatus(signal?: AbortSignal): Promise<RemoteStatusResponse> {

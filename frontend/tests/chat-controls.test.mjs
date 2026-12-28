@@ -1,6 +1,69 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openApp } from "./support/browser.mjs";
+import { openApp, selectSettingsTab } from "./support/browser.mjs";
+
+test("bulk quick replies reject invalid backups as a whole and preserve label-only entries and extensions", async t => {
+  const writes = [], errors = [];
+  const config = {active_character_id:"sample", theme_settings:{avatar_adapter_id:"portrait_2d"},
+    voice_settings:{}, quick_replies:["原有回复"]};
+  const page = await openApp(t, {api(url, req) {
+    if (url.pathname !== "/api/config") return;
+    if (req.method() === "PATCH") {
+      config.quick_replies = req.postDataJSON().quick_replies;
+      writes.push(config.quick_replies);
+    }
+    return {json:config};
+  }});
+  page.on("pageerror", err => errors.push(err.message));
+  await page.locator(".top-settings").click();
+  await selectSettingsTab(page, "quick");
+  await page.getByRole("button", {name:"批量编辑", exact:true}).click();
+  const box = page.getByPlaceholder("每行写一条回复，也可以粘贴备份内容");
+  const save = page.getByRole("button", {name:"保存回复", exact:true});
+  for (const data of [["不能部分写入", null], [{}], [{text:"正文", extensions:[]}], []]) {
+    await box.fill(JSON.stringify(data));
+    await save.click();
+  }
+  const extensions = {example:{level:1}};
+  await box.fill(JSON.stringify([{label:"仅标题"}, {text:"正文", extensions}, "纯文本"]));
+  await save.click();
+  await page.getByText("批量快捷回复已保存", {exact:true}).waitFor();
+  assert.deepEqual(errors, []);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].map(item => item.text), ["仅标题", "正文", "纯文本"]);
+  assert.deepEqual(writes[0][1].extensions, extensions);
+});
+
+test("saving a quick reply does not overwrite a newer edit while the write is in flight", async t => {
+  const pending = Promise.withResolvers(), writes = [];
+  t.after(() => pending.resolve());
+  const config = {active_character_id:"sample", theme_settings:{avatar_adapter_id:"portrait_2d"},
+    voice_settings:{}, quick_replies:[{id:"one", label:"问候", text:"第一稿"}]};
+  const page = await openApp(t, {async api(url, req) {
+    if (url.pathname !== "/api/config") return;
+    if (req.method() === "PATCH" && req.postDataJSON().quick_replies) {
+      const list = req.postDataJSON().quick_replies;
+      writes.push(list[0].text);
+      await pending.promise;
+      config.quick_replies = list;
+    }
+    return {json:config};
+  }});
+  await page.locator(".top-settings").click();
+  await selectSettingsTab(page, "quick");
+  const body = page.getByTitle("实际发送内容", {exact:true});
+  const save = page.getByRole("button", {name:"保存修改",exact:true});
+  await body.fill("第二稿");
+  await save.click();
+  await t.waitFor(() => assert.deepEqual(writes, ["第二稿"]));
+  await body.fill("第三稿");
+  pending.resolve();
+  await page.getByText(/新修改还未保存/).waitFor();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await body.inputValue(), "第三稿");
+  await save.click();
+  await t.waitFor(() => assert.deepEqual(writes, ["第二稿", "第三稿"]));
+});
 
 async function conversation(t, {width = 390, height = 844, voiceError = false, items} = {}) {
   const session = {id:"chat", title:"刚刚的谈话", character_id:"sample", active_branch_id:"main"};

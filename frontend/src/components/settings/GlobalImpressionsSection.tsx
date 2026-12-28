@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { GlobalImpressionItem } from "../../types";
 import { api } from "../../services/api";
-import { ConfirmDeleteButton } from "./SettingsShared";
+import { legacyKeywords, ConfirmDeleteButton } from "./SettingsShared";
 import { TermTip } from "../TermTip";
 import {activeCharacterSignal, captureCharacterContext, switchingCharacterSignal} from "../../state/appStore";
 import {uiError} from "../../utils/uiError";
@@ -17,6 +17,8 @@ interface GlobalImpressionsSectionProps {
 export function GlobalImpressionsSection(props: GlobalImpressionsSectionProps) {
   const { enabled, isCurrentSessionTest, refreshSignal, onToggleEnabled, flashStatus } = props;
   const [items, setItems] = useState<GlobalImpressionItem[]>([]);
+  const submitting = useRef(false);
+  const [adding, setAdding] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [draftKeys, setDraftKeys] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -96,8 +98,11 @@ export function GlobalImpressionsSection(props: GlobalImpressionsSectionProps) {
         <button
           type="button"
           class="primary-btn"
+          disabled={adding || !draftText.trim()}
           onClick={async () => {
-            if (!draftText.trim()) return;
+            if (submitting.current || !draftText.trim() || !current()) return;
+            submitting.current = true;
+            setAdding(true);
             const kws = draftKeys.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
             try {
               const res = await api.createGlobalImpression(draftText.trim(), kws, character);
@@ -108,6 +113,7 @@ export function GlobalImpressionsSection(props: GlobalImpressionsSectionProps) {
               refreshIfReading();
               flashStatus("已添加共享记忆");
             } catch (err) { if (current()) flashStatus(uiError("共享记忆未能添加，请重试。", err)); }
+            finally { submitting.current = false; setAdding(false); }
           }}
         >
           添加
@@ -119,12 +125,7 @@ export function GlobalImpressionsSection(props: GlobalImpressionsSectionProps) {
         <button type="button" onClick={() => setRevision(value => value + 1)}>重新读取共享记忆</button></div>}
       <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;">
         {items.map((item) => {
-          let kwArr: string[] = [];
-          try {
-            kwArr = JSON.parse(item.keywords_json || "[]");
-          } catch {
-            kwArr = [];
-          }
+          const kwArr = legacyKeywords(item.keywords_json);
           if (editingId === item.id) {
             return (
               <div key={item.id} class="model-row" style="flex-direction:column;align-items:stretch;">

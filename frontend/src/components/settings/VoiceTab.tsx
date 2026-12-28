@@ -24,6 +24,7 @@ const engineNames = { auto: "自动选择", none: "关闭（纯文字）", cosyv
 const engineChoices: VoiceChoice[] = ["auto", "none", "cosyvoice3", "gsv"];
 
 interface VoiceTabProps extends SettingsTabContextProps {
+  open?: boolean;
   emotions: EmotionRecipeItem[];
   soundboard: SoundboardClipItem[];
   health: HealthInfo | null;
@@ -58,7 +59,7 @@ export function VoiceTab(props: VoiceTabProps) {
   const anchorOverride = typeof vs.anchor_alpha_override === "number" && Number.isFinite(vs.anchor_alpha_override)
     ? vs.anchor_alpha_override : null;
   const switching = switchingVoiceEngine.value;
-  const audition = useVoiceAudition(props, engine);
+  const audition = useVoiceAudition(props, engine, props.open ?? true);
   const { saving, setSaving } = props;
   const recipeError = recipeErrorSignal.value;
 

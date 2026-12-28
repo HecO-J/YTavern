@@ -40,10 +40,10 @@ function createFakeAudioEnv(t) {
     clearInterval(id) {
       timers.delete(id);
     },
-    requestAnimationFrame() {
-      return nextTimerId++;
+    requestAnimationFrame(callback) {
+      return fakeWindow.setTimeout(callback, 16);
     },
-    cancelAnimationFrame() {},
+    cancelAnimationFrame(id) { fakeWindow.clearTimeout(id); },
   };
 
   class MockAudioBuffer {
@@ -75,8 +75,9 @@ function createFakeAudioEnv(t) {
     disconnect() {
       this.disconnected = true;
     }
-    start(when = 0) {
+    start(when = 0, offset = 0) {
       this.startedAt = when;
+      this.offset = offset;
     }
     stop() {
       this.stopCount += 1;
@@ -99,6 +100,7 @@ function createFakeAudioEnv(t) {
     }
     createAnalyser() {
       return {
+        context: this,
         fftSize: 256,
         frequencyBinCount: 128,
         connect() {},
@@ -359,6 +361,36 @@ test("stopping a source during playback frees its completion and never marks it 
   player.dispose();
 });
 
+test("a late fetch cannot release a replacement controller for the same URL, including its 20s timeout", async t => {
+  const env = createFakeAudioEnv(t);
+  const player = new AudioQueuePlayer(createCallbacks().callbacks);
+  const requests = [];
+  globalThis.fetch = (_, {signal}) => {
+    const response = Promise.withResolvers();
+    requests.push({signal, ...response});
+    return response.promise;
+  };
+  const ok = {ok: true, arrayBuffer: async () => new ArrayBuffer(16)};
+  await player.playSingleUrl("/repeat.wav");
+  await player.playSingleUrl("/repeat.wav");
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve(ok);
+  await env.flushMicrotasks();
+  assert.equal(requests[1].signal.aborted, false);
+  player.abortAll();
+  assert.equal(requests[1].signal.aborted, true);
+  requests[1].resolve(ok);
+  await player.playSingleUrl("/repeat.wav");
+  env.advanceTimers(19999);
+  assert.equal(requests[2].signal.aborted, false);
+  env.advanceTimers(1);
+  assert.equal(requests[2].signal.aborted, true);
+  requests[2].resolve(ok);
+  await env.flushMicrotasks();
+  assert.equal(env.ctx.sources.length, 0);
+  player.dispose();
+});
+
 test("duplicate and late PCM chunks cannot play twice, or restart a finished stream", t => {
   const env = createFakeAudioEnv(t);
   const player = new AudioQueuePlayer(createCallbacks().callbacks);
@@ -395,6 +427,69 @@ test("live playback cut uses the audio clock and ignores audition and replay", a
   assert.equal(player.getPlaybackCutState(), null);
 });
 
+test("soft pause freezes the heard prefix and mouth clock, then resumes the same clip and queue", async t => {
+  const env = createFakeAudioEnv(t);
+  const {callbacks, events} = createCallbacks();
+  const player = new AudioQueuePlayer(callbacks);
+  const heard = [];
+  const target = {turn_id: 32, message_id: "m", swipe_id: "s"};
+  player.beginLivePlayback(target, idx => heard.push(idx));
+  for (const seg_idx of [1, 2]) player.enqueue({...target, seg_idx, emotion: "calm",
+    pause_after_ms: 0, audio_url: "/" + seg_idx + ".wav"});
+  await env.flushMicrotasks();
+  const ctx = env.ctx;
+  ctx.currentTime = 1.25;
+  const staleEnd = ctx.sources[0].onended;
+  player.softPause();
+  assert.equal(ctx.state, "running");
+  assert.equal(ctx.sources[0].stopCount, 1);
+  ctx.currentTime = 4.25;
+  env.advanceTimers(3000);
+  assert.equal(player.getPlaybackCutState().played_ratio, .5);
+  assert.equal(events.clock.at(-1).clip, null);
+  assert.equal(events.rms.at(-1).rms, 0);
+  player.resumeSoftPause();
+  player.resumeSoftPause();
+  staleEnd();
+  await env.flushMicrotasks();
+  assert.deepEqual(heard, []);
+  assert.equal(ctx.sources.length, 2);
+  assert.equal(ctx.sources[1].offset, .25);
+  assert.equal(ctx.sources[1].buffer, ctx.sources[0].buffer);
+  assert.equal(events.clock.at(-1).position, .25, "the mouth clock resumes immediately");
+  ctx.currentTime += .125;
+  env.advanceTimers(125);
+  assert.equal(events.clock.at(-1).position, .375);
+  ctx.sources[1].triggerEnded();
+  await env.flushMicrotasks();
+  assert.deepEqual(heard, [1]);
+  assert.equal(events.active.at(-1).seg_idx, 2);
+  assert.deepEqual(env.fetchCalls, ["/1.wav", "/2.wav"]);
+  player.dispose();
+});
+
+test("a decode completed during confirmation cannot start sound or frame sampling until resumed", async t => {
+  const env = createFakeAudioEnv(t);
+  const {callbacks, events} = createCallbacks();
+  const player = new AudioQueuePlayer(callbacks);
+  player.enqueue({turn_id: 51, message_id: "m", swipe_id: "s", seg_idx: 1,
+    audio_url: "/1.wav", emotion: "calm", pause_after_ms: 0});
+  const hold = player.softPause();
+  await env.flushMicrotasks();
+  env.ctx.currentTime += 1;
+  env.envState.analyserSampleValue = .5;
+  env.advanceTimers(1000);
+  assert.equal(env.ctx.sources.length, 0);
+  assert.deepEqual(events.rms, [{rms: 0, peak: 0}]);
+  assert.deepEqual(events.speaking, []);
+  player.resumeSoftPause(hold);
+  assert.equal(events.speaking.at(-1).speaking, true);
+  assert.equal(env.ctx.sources[0].offset, 0);
+  env.advanceTimers(32);
+  assert.deepEqual(events.rms.slice(1), [{rms: .5, peak: .5}, {rms: .5, peak: .5}]);
+  player.dispose();
+});
+
 test("stream cut waits for final duration and excludes silence between chunks", t => {
   const env = createFakeAudioEnv(t);
   const player = new AudioQueuePlayer(createCallbacks().callbacks);
@@ -407,6 +502,42 @@ test("stream cut waits for final duration and excludes silence between chunks", 
   player.enqueueStreamChunk({ ...chunk, seq: 1 });
   player.finishStreamSegment({ ...live, seg_idx: 1, emotion: "calm", audio_url: "/1.wav", pause_after_ms: 0 });
   assert.equal(player.getPlaybackCutState().played_ratio, .5);
+});
+
+test("soft pause keeps pending PCM and new chunks gapless, and an old resume cannot revive an aborted turn", t => {
+  const env = createFakeAudioEnv(t);
+  const {callbacks, events} = createCallbacks();
+  const player = new AudioQueuePlayer(callbacks);
+  const target = {turn_id: 33, message_id: "m", swipe_id: "s"};
+  player.beginLivePlayback(target);
+  const chunk = {...target, seg_idx: 1, sample_rate: 16000, emotion: "calm",
+    pcm_b64: encodeFloat32Base64(new Float32Array(4000))};
+  player.enqueueStreamChunk({...chunk, seq: 0});
+  player.enqueueStreamChunk({...chunk, seq: 1});
+  const ctx = env.ctx;
+  ctx.currentTime = ctx.sources[0].startedAt + .125;
+  const hold = player.softPause();
+  ctx.currentTime += 2;
+  player.enqueueStreamChunk({...chunk, seq: 2});
+  player.finishStreamSegment({...chunk, audio_url: "/1.wav", pause_after_ms: 0}, false, 3);
+  assert.equal(ctx.sources.length, 2);
+  assert.ok(Math.abs(player.getPlaybackCutState().played_ratio - 1/6) < 1e-6);
+  player.resumeSoftPause(hold);
+  const [first, second, third] = ctx.sources.slice(2);
+  assert.ok(Math.abs(first.offset - .125) < 1e-6);
+  assert.ok(Math.abs(second.startedAt - ctx.currentTime - .125) < 1e-6);
+  assert.equal(third.startedAt, second.startedAt + .25);
+  env.advanceTimers(125);
+  assert.ok(Math.abs(events.clock.at(-1).position - .125) < 1e-6);
+  const stale = player.softPause();
+  player.abortAll();
+  player.enqueueStreamChunk({...chunk, turn_id: 34, seq: 0});
+  const fresh = player.softPause();
+  player.resumeSoftPause(stale);
+  assert.equal(ctx.sources.length, 6);
+  player.resumeSoftPause(fresh);
+  assert.equal(ctx.sources.length, 7);
+  player.dispose();
 });
 
 test("a lost last chunk cannot mark the sentence fully heard", t => {
@@ -506,6 +637,9 @@ test("test_stream_chunks_schedule_gaplessly_in_order", async (t) => {
   assert.ok(Math.abs(s1.buffer.getChannelData(0)[0] - -0.25) < 1e-6);
   assert.ok(Math.abs(s2.buffer.getChannelData(0)[0] - 0.5) < 1e-6);
 
+  assert.equal(events.speaking.length, 0, "PCM lead time is still silent");
+  env.ctx.currentTime = s0.startedAt;
+  env.advanceTimers(125);
   const trueSpeakingEvents = events.speaking.filter((e) => e.speaking === true);
   assert.equal(trueSpeakingEvents.length, 1, "onSpeakingStateChange(true) should fire once");
   const streamClockEvents = events.clock.filter((e) => e.clip !== null);
@@ -688,6 +822,8 @@ test("test_finish_before_last_node_ends_waits_then_goes_idle_when_queue_empty", 
     audio_url: "/api/audio/seg11.wav",
   });
   await env.flushMicrotasks();
+  env.ctx.currentTime = env.ctx.sources.at(-1).startedAt;
+  env.advanceTimers(125);
   assert.equal(events.speaking.at(-1)?.speaking, true, "must remain speaking while stream nodes are active");
 
   // First node finishes -> still speaking because second node is active
@@ -753,6 +889,8 @@ test("test_replay_abort_does_not_poison_future_stream_turn_id", async (t) => {
   });
 
   assert.equal(env.ctx.sources.length, 3, "backend stream with turn_id=1 must not be poisoned by prior non-stream replay abort");
+  env.ctx.currentTime = env.ctx.sources.at(-1).startedAt;
+  env.advanceTimers(125);
   assert.equal(events.speaking.at(-1)?.speaking, true);
   assert.equal(events.active.at(-1)?.message_id, "m_live");
 });
@@ -795,6 +933,8 @@ test("test_stream_start_preempts_active_whole_sentence_playback_cleanly", async 
   assert.equal(env.ctx.sources.length, 2, "stream chunk source must be scheduled");
   assert.ok(Math.abs(env.ctx.sources[1].startedAt - 1.12) < 1e-6);
 
+  env.ctx.currentTime = env.ctx.sources.at(-1).startedAt;
+  env.advanceTimers(125);
   // Ensure no premature speaking=false was emitted after stream took over
   const speakingAfterStream = events.speaking.slice(speakingBeforeStream);
   assert.equal(
@@ -992,6 +1132,8 @@ test("test_fail_stream_segment_unblocks_queued_seg2_and_recovers_idle_on_empty_q
   });
   assert.equal(events.clock.at(-1)?.clip, "/api/audio/stream_21_1.wav");
 
+  env.ctx.currentTime = env.ctx.sources.at(-1).startedAt;
+  env.advanceTimers(125);
   // Chunk 0 already ended before tts_error arrived
   env.ctx.sources[2].triggerEnded();
   await env.flushMicrotasks();
@@ -1006,4 +1148,61 @@ test("test_fail_stream_segment_unblocks_queued_seg2_and_recovers_idle_on_empty_q
   const clockCountAfterIdle = events.clock.length;
   env.advanceTimers(250);
   assert.equal(events.clock.length, clockCountAfterIdle, "playback clock interval must not leak after failStreamSegment");
+});
+
+test("a failed PCM start detaches its clip and cannot strand the next segment", async t => {
+  const env = createFakeAudioEnv(t);
+  const {callbacks, events} = createCallbacks();
+  const errors = [];
+  const player = new AudioQueuePlayer({...callbacks, onAudioError: error => errors.push(error)});
+  player.unlock();
+  const makeSource = env.ctx.createBufferSource.bind(env.ctx);
+  const failStart = () => Object.assign(makeSource(), {
+    start() { throw new Error("device unavailable"); },
+  });
+  env.ctx.createBufferSource = failStart;
+  const chunk = {turn_id:71, message_id:"m", swipe_id:"s", seg_idx:1, seq:0,
+    emotion:"calm", sample_rate:16000, pcm_b64:encodeFloat32Base64(new Float32Array(1600))};
+  player.enqueueStreamChunk(chunk);
+  assert.equal(errors.length, 1);
+  assert.equal(env.ctx.sources[0].disconnected, true);
+  assert.equal(env.ctx.sources[0].onended, null);
+  assert.equal(player.timeline.pending, false);
+  assert.equal(events.speaking.some(event => event.speaking), false);
+  env.ctx.createBufferSource = makeSource;
+  player.enqueueStreamChunk({...chunk, seg_idx:2});
+  player.enqueue({...chunk, seg_idx:3, audio_url:"/3.wav", pause_after_ms:0});
+  env.ctx.createBufferSource = failStart;
+  player.enqueueStreamChunk({...chunk, seg_idx:2, seq:1});
+  assert.equal(errors.length, 2);
+  assert.equal(env.ctx.sources[2].disconnected, true);
+  assert.equal(player.timeline.pending, true, "the earlier valid clip is still queued");
+  env.ctx.createBufferSource = makeSource;
+  player.finishStreamSegment({...chunk, seg_idx:2, audio_url:"/2.wav", pause_after_ms:0});
+  env.ctx.sources[1].triggerEnded();
+  await env.flushMicrotasks();
+  assert.equal(events.active.at(-1).seg_idx, 3);
+  player.dispose();
+});
+
+test("fetch and decode stay pending until a whole sentence starts", async t => {
+  const env = createFakeAudioEnv(t);
+  const {callbacks, events} = createCallbacks();
+  const player = new AudioQueuePlayer(callbacks);
+  const decoded = Promise.withResolvers();
+  player.unlock();
+  env.ctx.decodeAudioData = () => decoded.promise;
+  player.enqueue({turn_id:72, message_id:"m", swipe_id:"s", seg_idx:1,
+    emotion:"calm", audio_url:"/1.wav", pause_after_ms:0});
+  assert.deepEqual(events.speaking, []);
+  await env.flushMicrotasks();
+  assert.equal(player.pendingSpeech, true);
+  assert.deepEqual(events.active, []);
+  assert.deepEqual(events.speaking, []);
+  decoded.resolve(env.ctx.createBuffer(1, 1600, 16000));
+  await env.flushMicrotasks();
+  assert.equal(env.ctx.sources[0].startedAt, env.ctx.currentTime);
+  assert.equal(events.speaking.at(-1).speaking, true);
+  assert.equal(player.pendingSpeech, false);
+  player.dispose();
 });

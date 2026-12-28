@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import csv
 import hashlib
+from html.parser import HTMLParser
 import http.client
 import importlib.metadata
 import json
@@ -34,8 +35,8 @@ from backend.core.character_pack import (
     select_active_character_pack, resolve_pack_lora_dir,
 )
 from backend.core.instance import user_data_path
-from backend.core.paths import (asr_has_install_script, asr_model_candidates, cosyvoice_runtime_ready,
-                                discover_gsv_root, gsv_missing, resolve_engine_layout,
+from backend.core.paths import (asr_has_install_script, asr_model_candidates, bundled_asr_layout, cosyvoice_runtime_ready,
+                                discover_gsv_root, gsv_missing, nonempty_file, resolve_engine_layout,
                                 resolve_stage_player_exe)
 from tools.voice.prepare_asr import missing_files as missing_asr_files
 
@@ -323,6 +324,34 @@ def cosy_runtime(settings: dict) -> Path:
                     or ".runtime/voice")).resolve()
 
 
+class _WebEntry(HTMLParser):
+    """Inspect the current Vite build independently of the release's hashed filenames."""
+
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "script" and "src" in values:
+            self.scripts.append(values["src"] or "")
+        elif tag == "link" and {"stylesheet", "modulepreload"}.intersection((values.get("rel") or "").lower().split()):
+            self.links.append(values.get("href") or "")
+
+
+def frontend_ready() -> bool:
+    try:
+        entry = _WebEntry()
+        folder = Path("frontend_dist")
+        entry.feed(asset_path(folder / "index.html").read_text(encoding="utf-8-sig"))
+        entry.close()
+        files = [relative_path(url.split("?", 1)[0].removeprefix("/")) for url in entry.scripts + entry.links]
+        return bool(entry.scripts) and all(nonempty_file(asset_path(folder / file)) for file in files)
+    except (OSError, ValueError):
+        return False
+
+
 def diagnostics(rows: list[dict], issues: list[str]) -> dict:
     user = user_dir()
     try:
@@ -387,6 +416,8 @@ def diagnostics(rows: list[dict], issues: list[str]) -> dict:
                         "present_files": count, "expected_files": len(paths), "sha256_checked": verified,
                         "changed_files": changed})
     asr_roots = asr_model_candidates(gsv, app_root=ROOT)
+    asr_models_ready = any(not asr_has_install_script(path) and not missing_asr_files(path) for path in asr_roots)
+    asr_runtime = "venv" if dependencies["asr"]["ready"] else "gsv" if bundled_asr_layout(gsv) else None
     return {
         "python_version": platform.python_version(), "is_ascii_path": str(ROOT).isascii(), "gpu": gpu_info(),
         "issues": issues, "interrupted_install": (CACHE / "pending-install.json").is_file(),
@@ -394,8 +425,9 @@ def diagnostics(rows: list[dict], issues: list[str]) -> dict:
         "dependencies": dependencies,
         "packs": [{"id": pack.id, "display_name": pack.display_name, "source": pack.source,
                    "is_active": bool(active and pack.id == active.id)} for pack in packs],
-        "bundles": bundles, "asr_models_ready": any(not asr_has_install_script(path) and not missing_asr_files(path)
-                                                    for path in asr_roots),
+        "bundles": bundles, "frontend_ready": frontend_ready(),
+        "asr_runtime": asr_runtime, "asr_models_ready": asr_models_ready,
+        "asr_ready": bool(asr_runtime and asr_models_ready),
         "tts_engines": {
             "cosyvoice3": {"installed": cosyvoice_runtime_ready(cosy),
                            "lora_available": bool(lora and all((lora / n).is_file() for n in
@@ -1091,6 +1123,9 @@ def main(argv=None) -> int:
                 print(json.dumps(state, indent=2))
             else:
                 print(f"Python {state['python_version']}，轻量环境{'已就绪' if state['venv_ready'] else '尚未就绪'}。")
+                source = {"gsv": "GPT-SoVITS 整合包", "venv": "轻量环境"}.get(state["asr_runtime"], "")
+                asr = f"已就绪（{source}）" if state["asr_ready"] else "尚未就绪"
+                print(f"本机网页入口{'已就绪' if state['frontend_ready'] else '不完整'}，离线语音识别{asr}。")
                 print("角色包 " + "、".join(p["display_name"] or p["id"] for p in state["packs"]))
                 for row in state["bundles"]:
                     suffix = "，需要更新" if row["needs_update"] else ""

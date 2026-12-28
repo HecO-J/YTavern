@@ -3,10 +3,11 @@ import {requestJson} from "../../services/apiHttp";
 import type {ContextPreview} from "../../types/context";
 import type {MemoryAction,MemoryEntry,MemoryDetail as Details,MemoryReceipt} from "../../types/memoryLibrary";
 import {retrievalReasons} from "../PromptMemoryDiagnostics";
+import {memoryOrigin} from "../ChatMemoryDialog";
 import {UiIcon} from "../UiIcon";
 import {displayTime} from "./MemoryMaintenance";
 import type {MemoryTabProps} from "./LivingMemoryTab";
-import {changes,editable,editLabel,entryName,keyOf,labelOf,labels,scopes,sources,usage} from "./memoryPresentation";
+import {changes,editable,editLabel,errorText,entryName,keyOf,labelOf,labels,scopes,sources,usage} from "./memoryPresentation";
 
 export interface MemoryPrimary {character:string;id:string;branch:string;title:string;enabled:boolean;}
 interface Props {
@@ -23,7 +24,7 @@ interface Props {
   perform:(item:MemoryEntry,action:MemoryAction,history?:Details["history"][number])=>void;
   undo:()=>void;
 }
-function Preview({item,primary}:{item:MemoryEntry;primary:MemoryPrimary}) {
+function Preview({item,primary,question}:{item:MemoryEntry;primary:MemoryPrimary;question?:string}) {
   const [shown,setShown]=useState(false);
   const [text,setText]=useState("");
   const [result,setResult]=useState<ContextPreview>();
@@ -35,8 +36,8 @@ function Preview({item,primary}:{item:MemoryEntry;primary:MemoryPrimary}) {
   useEffect(()=>{if(result||error)report.current?.scrollIntoView({block:"nearest"});},[result,error]);
   if (!primary.enabled || !primary.branch || !primary.id || !primary.title)
     return <small>{primary.id && !primary.enabled?"主陪伴对话已关闭记忆。":"请先打开主陪伴对话，再试算这条记忆。"}</small>;
-  async function inspect(){
-    if(busy||!text.trim())return;
+  async function inspect(prompt=text){
+    if(busy||!prompt.trim())return;
     setBusy(true);setError("");setResult(undefined);
     const controller=new AbortController();
     job.current=controller;
@@ -45,7 +46,7 @@ function Preview({item,primary}:{item:MemoryEntry;primary:MemoryPrimary}) {
       const data=await requestJson<ContextPreview>("/api/chat/inspect",{
         method:"POST",signal:controller.signal,cache:"no-store",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({character_id:primary.character,session_id:primary.id,branch_id:primary.branch,
-          draft_text:text.trim(),attachments:[],context_draft:{}}),
+          draft_text:prompt.trim(),attachments:[],context_draft:{}}),
       });
       if(controller.signal.aborted)return;
       if(data.workbench?.redacted){
@@ -53,10 +54,13 @@ function Preview({item,primary}:{item:MemoryEntry;primary:MemoryPrimary}) {
         return;
       }
       if(data.workbench?.character_id!==primary.character||data.workbench.branch_id!==primary.branch)
-        throw Error("changed");
+        { setError("无法确认主陪伴对话，请切回主线再试。"); return; }
       setResult(data);
-    } catch {
-      if(!controller.signal.aborted)setError("无法确认主陪伴对话，请切回主线再试。");
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      const status = (reason as {status?:number})?.status;
+      setError(errorText(reason, status === 429 ? "试算过于频繁，请稍后再试。" :
+        status && status >= 500 ? "试算服务暂时不可用，请稍后再试。" : "试算失败，请检查连接后再试。"));
     } finally {if(!controller.signal.aborted)setBusy(false);}
   }
   const match=(row:{source_type:string;id:string})=>row.source_type===item.kind&&item.id===row.id;
@@ -68,6 +72,9 @@ function Preview({item,primary}:{item:MemoryEntry;primary:MemoryPrimary}) {
     selected.some(match)?"本次试算已选中这条记忆。":"本次试算未选中这条记忆。"+(reason&&retrievalReasons[reason]||""):
     found?"试算内容中有相同文字，也可能来自其他记录。":"试算中没有匹配到完整原文，可能被缩短或未带入。";
   return <div class="ml-verify">
+    {question&&<button type="button" disabled={busy} onClick={()=>{
+      setShown(true);setText(question);void inspect(question);
+    }}>用这次问题再试算</button>}
     <button aria-expanded={shown} onClick={()=>setShown(v=>!v)}><UiIcon name="play"/>在「{primary.title}」中试算</button>
     {shown&&<form class="ml-stack" onSubmit={e=>{e.preventDefault();void inspect();}}>
       <small>只试算下面这句话。跳过插件，不会发送消息，也不会读取聊天输入框。</small>
@@ -95,6 +102,8 @@ export function MemoryDetail({detail,primary,canEdit,canDelete,busy,canNotify,re
     {action==="favorite"&&<UiIcon name="bookmark"/>}{labelOf(m,action)}
   </button>;
   const same=receipt?.item?.version===m.version;
+  const origin=memoryOrigin(primary.character);
+  const matching=origin?.available && primaryOpen && origin.session===primary.id && origin.branch===primary.branch;
   const related=new Map([...(same?receipt.related:[]),...detail.related].map(row=>[keyOf(row),row]));
   related.delete(keyOf(m));
   const isDraft=m.kind==="suggestion";
@@ -104,6 +113,12 @@ export function MemoryDetail({detail,primary,canEdit,canDelete,busy,canNotify,re
       <p>{receipt.message}</p>
       {receipt.undo_id&&canEdit&&<button disabled={busy} onClick={undo}>撤销本条修改</button>}
     </div>}
+    {origin && (matching ? <div class="ml-row">
+      <button disabled={busy} onClick={()=>origin.back(()=>onOpenSource("chat"))}>返回原对话</button>
+      <small>{origin.question?"可用这条回复前的提问试算，不会重新发送。":"无法核对当时的提问，可手动输入试算。"}</small>
+    </div> : <small>原消息或分支已变化，无法准确返回。已归档、删除或切换的分支不能在这里定位。</small>)}
+    {matching && canEdit && !isDraft && !isWorking &&
+      <Preview key={m.version} item={m} primary={primary} question={origin.question}/>}
     <div class="ml-row ml-between">
       <span class="ml-tag">{entryName(m)}</span>
       {canEdit&&actionButton(m.favorite?"unfavorite":"favorite")}
@@ -149,6 +164,7 @@ export function MemoryDetail({detail,primary,canEdit,canDelete,busy,canNotify,re
       {canEdit&&detail.evidence.map((e,i)=><div class="ml-excerpt" key={i}>
         <small>{e.date}　{e.role==="user"?"我":"角色"}的原话</small><p>{e.text}</p>
       </div>)}
+      {canEdit&&detail.evidence.length>0&&<small>这些摘录没有消息编号，无法定位到具体楼层。{origin&&"返回原对话会回到你打开记忆时的消息。"}</small>}
       {canEdit&&!detail.evidence.length&&m.source==="auto"&&<p><small>当前主线没有可核对的原话。</small></p>}
       {canEdit&&m.source==="manual"&&!detail.evidence.length&&<p><small>手动写入或修正的内容，不沿用旧说法的证据。</small></p>}
     </section>
@@ -161,7 +177,7 @@ export function MemoryDetail({detail,primary,canEdit,canDelete,busy,canNotify,re
         {h.restorable&&can("restore")&&<button disabled={busy} onClick={()=>perform(m,"restore",h)}>恢复此版本</button>}
       </div>)}
     </details>}
-    {canEdit&&!isDraft&&!isWorking&&<Preview key={m.version} item={m} primary={primary}/>}
+    {!matching&&canEdit&&!isDraft&&!isWorking&&<Preview key={m.version} item={m} primary={primary}/>}
     {canEdit&&<details>
       <summary>还有哪些内容会影响回复？</summary>
       <p><small>近期原话、角色设定和你的人设独立保存。修改这条记忆不会同时改动它们。</small></p>

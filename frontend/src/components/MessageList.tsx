@@ -1,13 +1,17 @@
 import { Component, type FunctionComponent } from "preact";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ChatAttachment, MessageItem, SwipeItem } from "../types";
-import { MessageBubble as Bubble } from "./MessageBubble";
+import { MessageBubble as Bubble, type SaveMessageEdit, useMessageEditor } from "./MessageBubble";
 import type { MemoryAction } from "../state/memoryLink";
 import { TranscriptRows } from "./TranscriptRows";
-import { characterNickname, readingHistorySignal } from "../state/appStore";
+import { getActiveSwipe, HistoryPlaceholder, type HistoryState, useDraftViewer } from "./chat/messageActions";
+import { forgetDeletedDrafts } from "./chat/messageDraftStore";
+import { readAnchor, rememberAnchor, timelineKey, timelineOf, visibleAnchor } from "./chat/readingAnchor";
+import { readingHistorySignal } from "../state/appStore";
 import { safeUploadUrl } from "../utils/safeUrl";
 
-interface MessageListProps {
+interface MessageListProps extends HistoryState {
+  onQuote?: (text: string) => void;
   onMemoryAction?: (action: MemoryAction) => void;
   canManageHistory: boolean;
   messages: MessageItem[];
@@ -19,19 +23,14 @@ interface MessageListProps {
   onRegenerate: (msgId: string) => void;
   onSynthesize: (msgId: string, swipeId: string, segIdx?: number) => void;
   onReplayAudio: (msgId: string, swipeId: string, segIdx?: number) => void;
-  onEditSave: (msgId: string, rawContent: string, thoughtText: string) => void | Promise<boolean | void>;
+  onEditSave: SaveMessageEdit;
   onToggleHide: (msgId: string, hide: boolean) => void;
-  onDelete: (msgId: string, truncateAfter: boolean) => void;
+  onDelete: (msgId: string, truncateAfter: boolean) => Promise<boolean> | void;
   onBranchFrom: (msgId: string, isCheckpoint: boolean) => void;
   onExportMessageAudio: (msgId: string) => void;
 }
 
-function getActiveSwipe(msg: MessageItem): SwipeItem | undefined {
-  return msg.swipes.find((s) => s.swipe_index === msg.active_swipe_index) || msg.swipes[0];
-}
-
-// Keep native input/change semantics across the app. Importing preact/compat
-// just for memo would also convert range change handlers to input handlers.
+// Keep native input/change semantics across the app, including range controls.
 function withStableProps<P extends object>(View: FunctionComponent<P>) {
   return class extends Component<P> {
     shouldComponentUpdate(next: P) {
@@ -53,7 +52,10 @@ function anchorActions(scroll: HTMLElement, trigger: HTMLElement, panel: HTMLEle
   }
   panel.setAttribute("popover", "manual");
   panel.showPopover();
+  let frame = 0;
+  let size: {width: number; height: number} | undefined;
   const place = () => {
+    frame = 0;
     const view = scroll.getBoundingClientRect();
     const button = trigger.getBoundingClientRect();
     if (button.bottom <= view.top || button.top >= view.bottom || !button.width) {
@@ -67,22 +69,33 @@ function anchorActions(scroll: HTMLElement, trigger: HTMLElement, panel: HTMLEle
     const below = bottom - button.bottom - gap;
     // In a very short split view, allow at least one row of usable controls.
     const room = Math.min(bottom - top, Math.max(60, above, below));
-    panel.style.maxHeight = Math.max(0, room) + "px";
-    const y = above > below ? button.top - gap - panel.offsetHeight : button.bottom + gap;
-    panel.style.top = Math.max(top, Math.min(y, bottom - panel.offsetHeight)) + "px";
-    panel.style.left = Math.max(view.left + gap, Math.min(button.right - panel.offsetWidth,
-      view.right - panel.offsetWidth - gap)) + "px";
+    // Read the unconstrained content height before touching the inline style.
+    size ??= {width: panel.offsetWidth, height: panel.scrollHeight + panel.offsetHeight - panel.clientHeight};
+    const height = Math.min(size.height, Math.max(0, room));
+    const y = above > below ? button.top - gap - height : button.bottom + gap;
+    Object.assign(panel.style, {
+      maxHeight: Math.max(0, room) + "px",
+      top: Math.max(top, Math.min(y, bottom - height)) + "px",
+      left: Math.max(view.left + gap, Math.min(button.right - size.width, view.right - size.width - gap)) + "px",
+    });
+  };
+  const schedule = () => {
+    if (!frame) frame = requestAnimationFrame(place);
   };
   place();
-  const observer = new ResizeObserver(place);
+  const observer = new ResizeObserver(entries => {
+    if (entries.some(entry => entry.target === panel)) size = undefined;
+    schedule();
+  });
   observer.observe(scroll);
   observer.observe(panel);
   const floor = trigger.closest(".message-floor");
   if (floor) observer.observe(floor);
-  scroll.addEventListener("scroll", place);
+  scroll.addEventListener("scroll", schedule, {passive: true});
   return () => {
+    cancelAnimationFrame(frame);
     observer.disconnect();
-    scroll.removeEventListener("scroll", place);
+    scroll.removeEventListener("scroll", schedule);
   };
 }
 
@@ -91,19 +104,33 @@ export function MessageList(props: MessageListProps) {
   // without diffing every history row for each keystroke.
   const latest = useRef(props);
   latest.current = props;
+  const hasQuote = !!props.onQuote;
   const actions = useMemo(() => ({
+    onQuote: hasQuote ? (text: string) => latest.current.onQuote?.(text) : undefined,
     onSwipe: (id: string, delta: number) => latest.current.onSwipe(id, delta),
     onRegenerate: (id: string) => latest.current.onRegenerate(id),
     onSynthesize: (id: string, sw: string, seg?: number) => latest.current.onSynthesize(id, sw, seg),
     onReplayAudio: (id: string, sw: string, seg?: number) => latest.current.onReplayAudio(id, sw, seg),
-    onEditSave: (id: string, raw: string, thought: string) => latest.current.onEditSave(id, raw, thought),
+    onEditSave: (...args: Parameters<SaveMessageEdit>) => latest.current.onEditSave(...args),
     onToggleHide: (id: string, hide: boolean) => latest.current.onToggleHide(id, hide),
-    onDelete: (id: string, after: boolean) => latest.current.onDelete(id, after),
+    async onDelete(id: string, after: boolean) {
+      const {messages, onDelete} = latest.current;
+      const scope = timelineKey(timelineOf(messages[0]));
+      const index = messages.findIndex(message => message.id === id);
+      // The request can finish after navigation. Only touch the originating
+      // timeline and only when deletion actually succeeded.
+      const deleted = await onDelete(id, after);
+      if (deleted) {
+        const ids = after && index >= 0 ? messages.slice(index).map(message => message.id) : [id];
+        forgetDeletedDrafts(scope, new Set(ids));
+      }
+      return !!deleted;
+    },
     onBranchFrom: (id: string, checkpoint: boolean) => latest.current.onBranchFrom(id, checkpoint),
     onExportMessageAudio: (id: string) => latest.current.onExportMessageAudio(id),
     onMemoryAction: (action: MemoryAction) => latest.current.onMemoryAction?.(action),
-  }), []);
-  return <MessageTimeline {...props} {...actions} />;
+  }), [hasQuote]);
+  return <MessageTimeline key={timelineKey(timelineOf(props.messages[0]))} {...props} {...actions} />;
 }
 
 const MessageTimeline = withStableProps(function MessageTimeline(props: MessageListProps) {
@@ -112,9 +139,11 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
     onSwipe, onRegenerate, onSynthesize, onReplayAudio, onEditSave, onToggleHide, onDelete, onBranchFrom, onExportMessageAudio,
   } = props;
 
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editRaw, setEditRaw] = useState("");
-  const [editThought, setEditThought] = useState("");
+  const [scope] = useState(() => timelineOf(messages[0]));
+  const [saved] = useState(() => readAnchor(scope));
+  const key = timelineKey(scope);
+  const {editor, startEdit} = useMessageEditor(onEditSave, key, messages, !props.loading && !props.error);
+  const {view, viewer} = useDraftViewer();
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [userToggledThought, setUserToggledThought] = useState<Record<string, boolean>>({});
@@ -126,16 +155,18 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
   const trackRef = useRef<HTMLDivElement>(null);
   const lastTop = useRef(0);
   const reading = readingHistorySignal.value;
+  const latestId = useRef("");
+  latestId.current = messages.at(-1)?.id ?? "";
+  const restored = useRef(false);
+  const priority = !restored.current && saved && !saved.pinnedToBottom
+    ? messages.findIndex(m => m.id === saved.anchorMessageId) : -1;
   const rowActions = useMemo(() => ({
     onToggleThought: (sid: string, open: boolean) => setUserToggledThought(prev => ({ ...prev, [sid]: open })),
     onViewThought: (msgId: string, text: string) => setThoughtModal({ msgId, text }),
-    onStartEdit: (id: string, raw: string, thought: string) => {
-      setEditingId(id);
-      setEditRaw(raw);
-      setEditThought(thought);
+    onStartEdit: (id: string, swipe: SwipeItem) => {
+      startEdit(id, swipe);
       setOpenMenuId(null);
     },
-    onCancelEdit: () => setEditingId(null),
     onToggleMenu: (id: string) => {
       setConfirmDeleteKey(null);
       setOpenMenuId(prev => prev === id ? null : id);
@@ -144,7 +175,7 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
       setOpenMenuId(null);
       setConfirmDeleteKey(null);
     },
-  }), []);
+  }), [startEdit]);
 
   useLayoutEffect(() => {
     const dlg = lightboxRef.current;
@@ -160,9 +191,66 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
     if (!thoughtModal && dlg.open) dlg.close();
   }, [thoughtModal]);
 
+  useLayoutEffect(() => {
+    if (restored.current || !messages.length) return;
+    restored.current = true;
+    const el = scrollerRef.current;
+    const row = priority >= 0 && saved
+      ? trackRef.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(saved.anchorMessageId)}"]`) : null;
+    if (row && el && saved && row.getClientRects().length) {
+      readingHistorySignal.value = true;
+      el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offsetPx;
+      lastTop.current = el.scrollTop;
+    } else readingHistorySignal.value = false;
+  }, [messages.length, priority]);
+
+  const captureFrame = useRef(0);
+  const awaitingPage = useRef<MutationObserver | null>(null);
+  function cancelCapture() {
+    cancelAnimationFrame(captureFrame.current);
+    captureFrame.current = 0;
+    awaitingPage.current?.disconnect();
+    awaitingPage.current = null;
+  }
+  function scheduleCapture() {
+    if (captureFrame.current || !readingHistorySignal.peek()) return;
+    awaitingPage.current?.disconnect();
+    awaitingPage.current = null;
+    captureFrame.current = requestAnimationFrame(() => {
+      captureFrame.current = 0;
+      if (readingHistorySignal.peek()) captureReading();
+    });
+  }
+  function captureReading(retry = true) {
+    const el = scrollerRef.current;
+    const track = trackRef.current;
+    if (!el || !track || !latestId.current) return;
+    const anchor = visibleAnchor(el, track);
+    if (anchor?.id) rememberAnchor(scope, anchor.id, false, anchor.offset);
+    else if (retry && anchor?.placeholder) {
+      // A busy frame can leave the viewport entirely inside a spacer. Wait
+      // for that specific page to commit, without polling or measuring others.
+      const page = anchor.placeholder;
+      const observer = new MutationObserver(() => {
+        if (track.contains(page)) return;
+        observer.disconnect();
+        awaitingPage.current = null;
+        scheduleCapture();
+      });
+      awaitingPage.current = observer;
+      observer.observe(track, {childList: true});
+    }
+  }
+  useLayoutEffect(() => () => {
+    if (captureFrame.current) captureReading(false);
+    cancelCapture();
+  }, []);
+
   const followTail = () => {
     const el = scrollerRef.current;
     if (!el || readingHistorySignal.peek()) return;
+    cancelCapture();
+    rememberAnchor(scope, latestId.current, true);
     el.scrollTop = el.scrollHeight;
     lastTop.current = el.scrollTop;
   };
@@ -229,24 +317,29 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
         const el = e.currentTarget;
         const top = el.scrollTop;
         const gap = el.scrollHeight - top - el.clientHeight;
-        if (gap <= 3) readingHistorySignal.value = false;
-        else if (top < lastTop.current - 1) readingHistorySignal.value = true;
+        if (gap <= 3) {
+          readingHistorySignal.value = false;
+          cancelCapture();
+          rememberAnchor(scope, latestId.current, true);
+        } else {
+          if (top < lastTop.current - 1) readingHistorySignal.value = true;
+          scheduleCapture();
+        }
         lastTop.current = top;
       }}
     >
       <div ref={trackRef} class="chat-track">
         {messages.length === 0 && (
           <div class="empty-chat-stage">
-            <h2>和{characterNickname.value}聊聊</h2>
-            <p>写下第一句话，也可以拖入图片或文档。</p>
+            <HistoryPlaceholder loading={props.loading} error={props.error} onRetry={props.onRetry} />
           </div>
         )}
 
-        <TranscriptRows messages={messages}
+        <TranscriptRows messages={messages} priority={priority} canManageHistory={props.canManageHistory}
           autoCollapseThought={autoCollapseThought}
           showThoughtInline={showThoughtInline}
           thoughtOverrides={userToggledThought}
-          active={msg => msg.id === streamingMsgId || msg.id === openMenuId || msg.id === editingId ||
+          active={msg => msg.id === streamingMsgId || msg.id === openMenuId || msg.id === editor?.id ||
             msg.id === thoughtModal?.msgId ||
             (!!activeSegment && msg.swipes.some(s => s.id === activeSegment.swipeId))}
           renderRow={(msg) => {
@@ -257,6 +350,9 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
 
           return (
             <MessageBubble
+              scope={key}
+              onViewDraft={view}
+              onQuote={props.onQuote}
               onMemoryAction={props.onMemoryAction}
               canManageHistory={props.canManageHistory}
               key={msg.id}
@@ -269,22 +365,10 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
               autoCollapseThought={autoCollapseThought}
               showThoughtInline={showThoughtInline}
               thoughtOverride={userToggledThought[swipe.id]}
-              isEditing={props.canManageHistory && editingId === msg.id}
-              editRaw={editingId === msg.id ? editRaw : ""}
-              editThought={editingId === msg.id ? editThought : ""}
+              editor={props.canManageHistory && editor?.id === msg.id ? editor : undefined}
               menuOpen={openMenuId === msg.id}
               confirmDeleteKey={openMenuId === msg.id ? confirmDeleteKey : null}
               {...rowActions}
-              onSaveEdit={editingId !== msg.id ? undefined : async (id) => {
-                try {
-                  const ok = await onEditSave(id, editRaw, editThought);
-                  if (ok !== false) setEditingId(null);
-                } catch {
-                  // Keep edit box open so user edits are not lost on failure.
-                }
-              }}
-              onEditRawChange={setEditRaw}
-              onEditThoughtChange={setEditThought}
               onSetConfirmDeleteKey={setConfirmDeleteKey}
               onOpenLightbox={setLightboxAtt}
               onSwipe={onSwipe}
@@ -300,6 +384,7 @@ const MessageTimeline = withStableProps(function MessageTimeline(props: MessageL
         }} />
       </div>
 
+      {viewer}
       <dialog
         ref={lightboxRef}
         class="modal-dialog image-lightbox-dialog"

@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   activeCharacterSignal, activeSessionSignal, captureCharacterContext, isBusySignal,
-  isSpeakingSignal, streamingTurnIdSignal, switchingCharacterSignal, switchingVoiceEngine,
+  isSingingSignal, pendingSpeechSignal, speechActiveSignal, streamingTurnIdSignal, switchingCharacterSignal, switchingVoiceEngine,
 } from "../state/appStore";
+import { currentSong, pendingSong, songSettling } from "../services/singingControls";
 import { uiError } from "../utils/uiError";
 
 interface Controls {
@@ -13,12 +14,22 @@ interface Controls {
 
 type Preview = { key: string; pending: AbortController | null };
 
+function auditionBlocked(): string {
+  if (isSingingSignal.peek() || currentSong.peek() || pendingSong.peek() || songSettling.peek()) {
+    return "正在演唱或准备下一首，请先停止演唱再试听。";
+  }
+  if (isBusySignal.peek() || streamingTurnIdSignal.peek() !== null || pendingSpeechSignal.peek() || speechActiveSignal.peek()) {
+    return "正在回复或朗读，请等结束后再试听。";
+  }
+  return "";
+}
+
 /** The soundboard, single sentence and A/B player share one audio queue. */
-export function useVoiceAudition(controls: Controls, engine: string | null | undefined) {
+export function useVoiceAudition(controls: Controls, engine: string | null | undefined, active = true) {
   const owner = useRef<Preview | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const session = activeSessionSignal.value;
-  const speaking = isSpeakingSignal.value;
+  const speechActive = speechActiveSignal.value;
 
   const select = (value: Preview | null) => {
     owner.current = value;
@@ -33,19 +44,27 @@ export function useVoiceAudition(controls: Controls, engine: string | null | und
   };
 
   useLayoutEffect(() => stop, [
-    session?.id, session?.active_branch_id, activeCharacterSignal.value?.id,
+    active, session?.id, session?.active_branch_id, activeCharacterSignal.value?.id,
     engine, switchingVoiceEngine.value, switchingCharacterSignal.value,
     isBusySignal.value, streamingTurnIdSignal.value,
+    isSingingSignal.value, currentSong.value, pendingSong.value, songSettling.value,
   ]);
   useLayoutEffect(() => {
-    if (preview && !preview.pending && !speaking && owner.current === preview) select(null);
-  }, [speaking, preview]);
+    // Pending synthesis is ours only until play() takes over the queue.
+    // Once playing, the queue's own pending/active signals must not cancel it.
+    if (owner.current?.pending && speechActive) stop();
+    if (preview && !preview.pending && !speechActive && owner.current === preview) select(null);
+  }, [speechActive, preview]);
 
   const begin = (key: string) => {
     const toggleOff = key === owner.current?.key;
     stop();
-    if (toggleOff) controls.flashStatus("试听已取消");
-    return !toggleOff && !switchingCharacterSignal.peek() && !switchingVoiceEngine.peek();
+    if (!active) return false;
+    if (toggleOff) { controls.flashStatus("试听已取消"); return false; }
+    if (switchingCharacterSignal.peek() || switchingVoiceEngine.peek()) return false;
+    const blocked = auditionBlocked();
+    if (blocked) controls.flashStatus(blocked);
+    return !blocked;
   };
   const play = (key: string, action: () => void) => {
     if (!begin(key)) return;
@@ -64,7 +83,9 @@ export function useVoiceAudition(controls: Controls, engine: string | null | und
       controls.onPrepareAudition();
       controls.flashStatus(message);
       const result = await render(id, pending.signal);
-      if (pending.signal.aborted || !current()) return;
+      if (pending.signal.aborted || !current() || owner.current?.pending !== pending) return;
+      const blocked = auditionBlocked();
+      if (blocked) { controls.flashStatus(blocked); return; }
       select({ key, pending: null });
       action(result);
     } catch (err) {

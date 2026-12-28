@@ -1,12 +1,12 @@
 """Conversational phrasing for the Unity stage."""
 
 from bisect import bisect_left
-from math import cos, pi, sin
+from math import exp, pi, sin
 
 from backend.avatar.expression_profile import FACE_INDEX, bounded
 from backend.avatar.stage_protocol import STAGE_ACTIONS
 
-from backend.avatar.warudo_performance import TAIL_TILT_BASE_DEG, WarudoPerformance, _pulse
+from backend.avatar.warudo_performance import TAIL_TILT_BASE_DEG, WarudoPerformance, _ease, _pulse
 
 
 ACTION_SECONDS = {"greet": 1.8, "happy": 1.65, "think": 2.2, "shy": 2.0, "surprise": 1.4}
@@ -17,6 +17,24 @@ _BASE_EMOTION_FALLBACK = {
     "sad_vulnerable": "soft_empathy",
     "angry_pout": "playful_tease",
 }
+
+
+# Include partial returns on the same side. Every change of support has
+# a short hold, with time measured on the audio clock, never frame counts.
+_SHIFTS = ((2, .72), (6, -.94), (4, -.25), (8, .81), (4, -.62), (2, -.84), (6, .74), (8, .12))
+_SHIFT_BEATS = sum(length for length, _ in _SHIFTS)
+
+
+def _weight_shift(beat):
+    cursor = beat % _SHIFT_BEATS
+    previous = _SHIFTS[-1][1]
+    for index, (length, destination) in enumerate(_SHIFTS):
+        if cursor < length:
+            phase = cursor / length
+            blend = _ease((phase - .04) / (.79 if length < 6 else .85))
+            return previous + (destination - previous) * blend, phase, index
+        previous = destination
+        cursor -= length
 
 
 class StagePerformance(WarudoPerformance):
@@ -37,19 +55,32 @@ class StagePerformance(WarudoPerformance):
         self._singing_mode = None
         self._sing_music = None
         self._sing_entered = None
+        self._sing_phrase = None
+        self._sing_anchor = 0
         self._instrumental_since = None
+        self.singing_cue = None
+        self._neck_offset = self._neck_target = 0.
+        self._focus_start = None
+        self._touch_eye = None
+        self._return_start = None
+        self._think_variant = -1
+        self._automatic_thought = False
+        self._last_speech_at = self._auto_at = -float("inf")
+        self._continuation = False
+        self._transitions = {}
+        self._speech_at = self._overlay_at = -float("inf")
 
         self._preview = None
         self._clip_expression = ""
         self._clip_emotion = ""
         self._overlay = {}
-        self._idle_since = None
 
     def set_expression_profile(self, profile, *, idle_strength=1.0):
         self.expression_profile = profile
         self._idle_strength = bounded(idle_strength, 0, 1)
-        self._idle_since = self._preview = None
+        self._preview = None
         self._overlay = {}
+        self._transitions.clear()
 
     def trigger_expression(self, expr_id, now, *, duration_s=3.5, strength=1.0):
         profile = getattr(self, "expression_profile", None)
@@ -59,23 +90,50 @@ class StagePerformance(WarudoPerformance):
         return True
 
     def _expression_weights(self, state, now):
-        profile = getattr(self, "expression_profile", None)
-        if not profile or self.is_touch_active() or self._singing_mode:
+        previous_frame, self._overlay_at = self._overlay_at, now
+        if self.is_touch_active() or self._singing_mode:
+            self._transitions.clear()
             self._preview = None
+            return {}
+        target = self._expression_target(state, now)
+        result = {}
+        for key in self._transitions.keys() | target.keys():
+            value = target.get(key, 0)
+            origin, end, start, duration = self._transitions.get(key, (0, 0, now, .28))
+            if end != value:
+                origin = self._overlay.get(key, 0)
+                rising = abs(value) > abs(origin)
+                duration = .28 if rising else .48
+                start = now
+                if self._preview:
+                    start = self._preview[1] if rising else now
+                elif state == "speaking" and self._speech_at >= previous_frame:
+                    start = self._speech_at
+                elif not rising:
+                    start += .10  # Short afterglow between turns.
+                self._transitions[key] = origin, value, start, duration
+            weight = origin + (value - origin) * _ease((now - start) / duration)
+            if weight or value:
+                result[key] = weight
+            else:
+                self._transitions.pop(key, None)
+        return result
+
+    def _expression_target(self, state, now):
+        profile = getattr(self, "expression_profile", None)
+        if not profile:
             return {}
         if self._preview:
             name, start, duration, strength = self._preview
             age = now - start
-            if age < duration:
-                phase = max(0, min(1, age / 0.25, (duration - age) / 0.45))
-                return {k: v * strength * phase**2 * (3 - 2*phase) for k, v in profile.expressions[name].items()}
+            if age < duration - min(.48, duration * .45):
+                return {k: v * strength for k, v in profile.expressions[name].items()}
             self._preview = None
+            # Also handle a preview that expired while the stage was hidden.
+            for key in self._transitions:
+                self._transitions[key] = self._overlay.get(key, 0), 0, max(start, start + duration - .48), .48
         if state == "idle":
-            if self._idle_since is None:
-                self._idle_since = now
-            gain = self._idle_strength * min(1, max(0, now - self._idle_since) / 0.35)
-            return {k: v * gain for k, v in profile.idle_baseline.items()}
-        self._idle_since = None
+            return {k: v * self._idle_strength for k, v in profile.idle_baseline.items()}
         if state == "speaking":
             name, gain = profile.emotion_to_expression.get(self._clip_emotion, ("", 1))
             if self._clip_expression in profile.expressions:
@@ -88,7 +146,25 @@ class StagePerformance(WarudoPerformance):
         return {"blush": weight} if weight and not self.is_touch_active() and not self._singing_mode else {}
 
     def pose(self, state, now, dt, base_face, base, reduced, typing=None):
+        self.singing_cue = None
+        self._neck_target = 0.
         face, bones = super().pose(state, now, dt, base_face, base, reduced, typing)
+        if self.is_touch_active():
+            self._touch_eye, self._return_start = self.eye, None
+            self._neck_offset = 0.
+        else:
+            if self._touch_eye is not None:
+                if self._return_start is None:
+                    self._return_start = now
+                blend = _ease((now - self._return_start) / .38)
+                eye = tuple(a + (b - a) * blend for a, b in zip(self._touch_eye, self.eye))
+                bones = (*bones[:4], eye, eye, *bones[6:])
+                if blend >= 1:
+                    self._touch_eye = None
+            self._neck_offset += (self._neck_target - self._neck_offset) * (1 - exp(-max(0, dt) / .14))
+            if abs(self._neck_offset) > .0001:
+                yaw, roll, pitch = bones[1]
+                bones = (bones[0], (yaw, roll + self._neck_offset * (.44 if reduced else 1), pitch), *bones[2:])
         # Compose on the output so the core pose filters keep their exact touch and singing history.
         if self._overlay:
             face, bones = list(face), list(bones)
@@ -107,7 +183,8 @@ class StagePerformance(WarudoPerformance):
     def set_singing_mode(self, mode):
         self._singing_mode = mode if mode in ("sing_full", "sing_soft") else None
         if self._singing_mode is None:
-            self._sing_music = None
+            self._sing_music = self.singing_cue = None
+            self._sing_phrase = None
             self._sing_entered = self._instrumental_since = None
 
     def set_sing_music(self, music):
@@ -118,10 +195,12 @@ class StagePerformance(WarudoPerformance):
 
     def cancel_action(self):
         self._action = None
+        self._automatic_thought = False
 
     def trigger_action(self, action: str, now: float) -> bool:
         if action not in STAGE_ACTIONS or self.is_touch_active():
             return False
+        self._automatic_thought = False
         self._action, self._action_start = action, now
         return True
 
@@ -131,13 +210,114 @@ class StagePerformance(WarudoPerformance):
         name = self._action
         if not name:
             return None
-        phase = max(0.0, (now - self._action_start) / ACTION_SECONDS[name])
+        duration = ACTION_SECONDS[name]
+        if self._automatic_thought:
+            duration = (1.85, 2.45, 2.08)[self._think_variant]
+        phase = max(0.0, (now - self._action_start) / duration)
         if phase >= 1.0 or self.is_touch_active():
             self.cancel_action()
             return None
         # A shorter attack and longer release also give the wrists time to settle.
         ramp = min(1.0, phase / 0.24, (1.0 - phase) / 0.46)
-        return {"name": name, "weight": ramp * ramp * (3 - 2 * ramp), "phase": phase}
+        gain = (.86, .64, .75)[self._think_variant] if self._automatic_thought else 1.
+        return {"name": name, "weight": gain * _ease(ramp), "phase": phase}
+
+    def listen(self, now):
+        super().listen(now)
+        self.cancel_action()
+        self._think_variant = (self._think_variant + 1) % 3
+
+    def _focus(self, draft, now):
+        if self._focus_start is None:
+            self._focus_start = now
+        t = now - self._focus_start
+        # Short refixations separated by real holds. Both eyes use the same draft.
+        cycle, age = divmod(t, 3.71)
+        age -= .48 * sin(cycle * 2.17)
+        side = 1 if cycle % 2 else -1
+        dart = _pulse(age - .53, .083, .46 + .2 * sin(cycle * 2.4), .27)
+        draft.gx += side * (.34 + .10 * sin(cycle)) * dart
+        draft.gp += .21 * sin(1.7 * cycle + .9) * dart
+        reopen = now - self._blink_at - (.44 if self._blink_long else .17)
+        draft.gx -= side * .32 * _pulse(reopen, .075, .14, .21)
+        if self._typing:
+            age = t % 6.7 - 1.8
+            vertical, horizontal = 1.65, .52 * side
+        elif self._singing_mode:
+            age = self.position % 9.3 - 3.4
+            vertical, horizontal = -.44, 1.12 * side
+        elif self.state == "speaking" and not self.prosody:
+            age = t % 7.9 - 3.6
+            vertical, horizontal = .21, .74 * side
+        else:
+            return
+        eyes = _pulse(age, .095, .38, .32)
+        head = _pulse(age - .115, .23, .28, .48)
+        chest = _pulse(age - .245, .29, .22, .55)
+        draft.gx += horizontal * (eyes - .28 * head)
+        draft.gp += vertical * eyes
+        draft.yaw += horizontal * .46 * head
+        draft.pitch += vertical * .35 * head
+        draft.chest_yaw += horizontal * .19 * chest
+        draft.chest_pitch += vertical * .12 * chest
+
+    def _sing(self, draft, now):
+        music = self._sing_music or {}
+        beat_s = bounded(music.get("beat_s", .58), .35, .95)
+        beat = (self.position - music.get("phase_s", 0.)) / beat_s
+        phrase = int(music.get("phrase_id", 0))
+        if phrase != self._sing_phrase:
+            # Phrase age is frame-quantized. Round the entrance only once per phrase.
+            self._sing_phrase = phrase
+            self._sing_anchor = round(beat - music.get("phrase_age", 0.) / beat_s) if phrase else 0
+        if phrase:
+            beat += (0, 8, 20, 26)[(phrase - 1) % 4] - self._sing_anchor
+        energy = bounded(music.get("energy", .65), 0, 1)
+        base = bounded(music.get("energy_base", energy), 0, 1)
+        vocal = bounded(music.get("vocal_act", .65), 0, 1)
+        quiet = max(music.get("quiet", 0), 1 - _ease((min(base, vocal) - .12) / .46))
+        accent = music.get("phrase_accent", 0.)
+        swell = music.get("swell", 0.)
+        if self._sing_entered is None:
+            self._sing_entered = now
+        enter = _ease((now - self._sing_entered) / .55)
+        leave = _ease((self.duration - self.position) / .65) if self.duration else 1.
+        soft = self._singing_mode == "sing_soft"
+        amp = (.54 if soft else 1.) * min(enter, leave)
+        dyn = amp * (1 - .89 * quiet) * (.45 + .30 * base + .18 * energy + .12 * swell
+                                         + .08 * music.get("beat_confidence", .5))
+        chest, phase, index = _weight_shift(beat)
+        neck = _weight_shift(beat - .075 / beat_s)[0]
+        head = _weight_shift(beat - .145 / beat_s)[0]
+        shoulder = _weight_shift(beat - .235 / beat_s)[0]
+        breath = amp * (music.get("breath", 0.) - .58 * music.get("release", 0.))
+        direction = 1 if (phrase or index) % 2 else -1
+        draft.spine_roll += .76 * dyn * chest
+        draft.chest_roll += 1.61 * dyn * chest
+        draft.chest_yaw += .69 * dyn * chest
+        draft.chest_pitch -= .69 * breath + .24 * dyn * accent
+        self._neck_target = .42 * dyn * neck
+        draft.roll -= 1.12 * dyn * head
+        draft.yaw += .86 * dyn * head
+        draft.pitch += (.42 * amp if soft else 0.) - .81 * dyn * vocal - .26 * breath
+        draft.left_shoulder_roll += dyn * (.56 * shoulder + .18 * abs(shoulder)) + .27 * breath
+        draft.right_shoulder_roll += dyn * (.44 * shoulder - .21 * abs(shoulder)) - .22 * breath
+        draft.gx += direction * .94 * amp * accent
+        draft.gp -= .37 * dyn * swell
+        if vocal < .12:
+            if self._instrumental_since is None or self.position < self._instrumental_since:
+                self._instrumental_since = self.position
+            age = self.position - self._instrumental_since - 1.6
+            draft.gx += self._side * 2.1 * amp * _pulse(age, .27, .94, .88)
+            draft.yaw += self._side * 1.34 * amp * _pulse(age - .13, .53, .73, .94)
+            draft.chest_pitch += .44 * amp * _pulse(age - .25, .61, .68, 1.)
+        else:
+            self._instrumental_since = None
+        draft.brow_up += .10 * amp * vocal * energy
+        warm = .35 if self.emotion in ("soft_empathy", "sad_vulnerable", "whisper_soft") else 1.
+        draft.corner_up += .13 * warm * amp * (.45 + .55 * energy)
+        self.singing_cue = dict(phase=phase, sway=shoulder, intensity=min(1., dyn),
+                                accent=accent, side=direction, mode=self._singing_mode)
 
     def _apply_reaction(self, draft, state, now):
         super()._apply_reaction(draft, state, now)
@@ -151,58 +331,33 @@ class StagePerformance(WarudoPerformance):
             self._reading_glance = None
             self.cancel_action()
             return
-        if self._singing_mode and state == "speaking":
-            music = self._sing_music or {}
-            beat_s = max(0.35, min(0.95, float(music.get("beat_s", 0.58))))
-            phase_s = float(music.get("phase_s", 0.0))
-            e_val = max(0.0, min(1.0, float(music.get("energy", 0.65))))
-            v_val = max(0.0, min(1.0, float(music.get("vocal_act", 0.65))))
-            # A short excerpt can start minutes into a song. Ease in relative to
-            # this performance, while keeping beats on the original audio clock.
-            if self._sing_entered is None:
-                self._sing_entered = now
-            entrance = bounded((now - self._sing_entered) / .55, 0, 1)
-            release = bounded((self.duration - self.position) / .65, 0, 1) if self.duration else 1
-            amp = (1.0 if self._singing_mode == "sing_full" else 0.55) * min(entrance, release)
-            dyn = amp * (0.40 + 0.45 * e_val + 0.15 * v_val)
-
-            beat_pos = (self.position - phase_s) / beat_s
-            sway = sin(2.0 * pi * beat_pos / 4.0)
-            chest_lag = sin(2.0 * pi * beat_pos / 4.0 - 0.22)
-            beat_pulse = (0.5 - 0.5 * cos(2.0 * pi * beat_pos)) ** 1.35
-
-            draft.spine_roll += 0.85 * dyn * sway
-            draft.chest_roll += 1.50 * dyn * chest_lag
-            draft.chest_yaw += 0.75 * dyn * sway
-            draft.chest_pitch += 0.55 * dyn * (beat_pulse - 0.35)
-            draft.left_shoulder_roll += 0.65 * dyn * sway
-            draft.right_shoulder_roll += 0.65 * dyn * sway
-            draft.pitch += 1.35 * dyn * (beat_pulse - 0.38) * (0.50 + 0.50 * v_val)
-            draft.roll += -0.75 * dyn * sway + 0.55 * dyn * sin(2.0 * pi * beat_pos / 4.0 + 0.45)
-            draft.yaw += 0.95 * dyn * sin(2.0 * pi * beat_pos / 8.0)
-            if v_val < .12:
-                if self._instrumental_since is None:
-                    self._instrumental_since = now
-                # One quiet look away per long instrumental break, never on every rest.
-                age = now - self._instrumental_since
-                glance = amp * sin(pi * (age - 1.6) / 2.8) ** 2 if 1.6 < age < 4.4 else 0
-                draft.gx += self._side * 2.8 * glance
-                draft.yaw += self._side * 2.1 * glance
-                draft.chest_pitch += .55 * glance
-            else:
-                self._instrumental_since = None
-            lift = amp * v_val * e_val
-            draft.pitch -= .9 * lift
-            draft.brow_up += 0.10 * lift
-            warm = .35 if self.emotion in ("soft_empathy", "sad_vulnerable", "whisper_soft") else 1.0
-            draft.corner_up += .13 * warm * amp * (0.45 + 0.55 * e_val)
+        if self._automatic_thought and state != "thinking":
+            self.cancel_action()
+        if self.attention == "listening":
+            draft.brow_up += .04
             return
+        self._focus(draft, now)
+        if self._singing_mode and state == "speaking":
+            self._sing(draft, now)
+            return
+        if state == "thinking":
+            age = now - self.listen_until
+            side = (-1., 1., -.65)[self._think_variant]
+            if 0 <= age < 1.85 and not self._action and self._auto_at < self.listen_until:
+                self._automatic_thought = self.trigger_action("think", self.listen_until)
+                self._auto_at = now
+            drift = _ease((age - 3) / 3)
+            draft.roll += drift * side * (.8 + .54 * sin(.73 * age))
+            draft.spine_yaw -= drift * side * (.45 + .27 * sin(.5 * age))
+            draft.chest_pitch += .55 * drift
+        if state == "speaking" and self._continuation:
+            carry = _pulse(now - self._segment_at, .24, .34, .45)
+            draft.roll += .72 * self._side * carry
+            draft.chest_yaw += .34 * self._side * carry
         cue = self.gesture_cue(now)
         if entered and cue is None:
             automatic = None
-            if state == "thinking":
-                automatic = "think"
-            elif state == "speaking":
+            if state == "speaking" and now - self._auto_at > 3.2:
                 if self.intent == "amused" or self.emotion in ("bright_smile", "playful_laugh", "excited_hype"):
                     automatic = "happy"
                 elif self.intent in ("curious", "recall"):
@@ -210,9 +365,10 @@ class StagePerformance(WarudoPerformance):
                 elif self.emotion == "playful_tease":
                     automatic = "shy"
             if automatic:
+                self._auto_at = now
                 self.trigger_action(automatic, now)
                 cue = self.gesture_cue(now)
-        if self._typing or self.attention == "listening":
+        if self._typing:
             draft.pitch += 0.75
             draft.chest_pitch += 0.40
             draft.brow_up += 0.04
@@ -234,6 +390,13 @@ class StagePerformance(WarudoPerformance):
             draft.chest_roll += 1.1 * weight
             draft.nikori += 0.25 * weight
             draft.warai += 0.20 * weight
+        elif name == "think" and state == "thinking":
+            draft.gx += 1.72 * side * weight
+            draft.gp += (-.72, .45, -1.1)[self._think_variant] * weight
+            draft.yaw += 2.15 * side * weight
+            draft.roll += (1.8, 1.1, -1.65)[self._think_variant] * side * weight
+            draft.chest_yaw += .62 * side * weight
+            draft.brow_pinch += .07 * weight
         elif name == "think":
             draft.gx -= 2.7 * weight
             draft.gp -= 1.2 * weight
@@ -259,16 +422,22 @@ class StagePerformance(WarudoPerformance):
             draft.brow_up += 0.34 * weight
 
     def _apply_idle_attention(self, draft, glance, now, typing=False):
+        if self.state == "thinking":
+            # Avoid stacking the inherited wander on the initial thinking tilt.
+            super()._apply_idle_attention(draft, None, now, typing)
+            if glance and now - self.listen_until > 2.5:
+                draft.gx += 1.35 * glance.x * _pulse(now - glance.start, .14, .42, .58)
+            return
         super()._apply_idle_attention(draft, glance, now, typing)
         # While reading, the eyes find a point off camera, then the head and
         # collar follow. Keep ordinary brief glances eye-only.
-        if typing or self.reaction or self._action or self.attention not in ("front", "wander", "thinking"):
+        if typing or self.reaction or self._action or self.attention not in ("front", "wander"):
             self._reading_glance = None
             return
-        if glance and glance.kind in ("wander", "thinking"):
+        if glance and glance.kind == "wander":
             self._reading_glance = glance
         look = self._reading_glance
-        if not look or (look.kind == "thinking") != (self.state == "thinking"):
+        if not look:
             self._reading_glance = None
             return
         age = now - look.start
@@ -286,6 +455,10 @@ class StagePerformance(WarudoPerformance):
         draft.spine_yaw += look.x * 1.1 * chest
 
     def speech(self, clip, emotion, intent, now, duration=None, expression=""):
+        if (clip, emotion, expression) != (self.clip, self._clip_emotion, self._clip_expression):
+            self._speech_at = now
+        segment_gap = now - self._last_speech_at
+        self._last_speech_at = now
         self._clip_emotion = emotion if isinstance(emotion, str) else ""
         self._clip_expression = expression if isinstance(expression, str) else ""
         new_clip = self.clip != clip
@@ -294,6 +467,11 @@ class StagePerformance(WarudoPerformance):
         if not new_clip:
             return
         self._sing_entered = self._instrumental_since = None
+        self._sing_phrase = None
+        self._continuation = segment_gap < .8
+        self._segment_at = now
+        if self._automatic_thought:
+            self.cancel_action()
         # Authored intent already contributes a nod, glance or smile of its own.
         choices = ["hold", "hold", "nod", "glance", "settle", "incline"]
         if self.intent in ("invite", "amused", "empathy"):
@@ -303,7 +481,8 @@ class StagePerformance(WarudoPerformance):
         available = [name for name in choices if name not in self._recent_endings]
         self._ending = self._rng.choice(available)
         self._recent_endings = (*self._recent_endings[-1:], self._ending)
-        self._side = self._rng.choice((-1.0, 1.0))
+        side = self._rng.choice((-1.0, 1.0))
+        self._side = -self._side if self._continuation else side
         self._strength = self._rng.uniform(0.76, 1.08)
         self._gesture = self._rng.choice([g for g in ("turn", "lean", "shift") if g != self._gesture])
         self._beat_fraction = self._rng.uniform(0.27, 0.52)
@@ -401,6 +580,8 @@ class StagePerformance(WarudoPerformance):
         return pause
 
     def end_speech(self, now=None, position=0.0):
+        if now is not None:
+            self._last_speech_at = now
         super().end_speech(now, position)
         if now is not None and self.curious_until > now:
             # Continue from the actual delivery into the listening hold.

@@ -1,26 +1,39 @@
 # -*- coding: utf-8 -*-
-"""YousaStage semantic expression protocol, dual-root outfit loader, and WS event validation."""
+"""Stage protocol, quality presets, outfit tuning and WebSocket event validation."""
 
 from __future__ import annotations
 
-import base64
+import base64 as base64
 import copy
-import io
+import io as io
 import json
 import math
 import secrets
-import struct
+import struct as struct
 import threading
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from PIL import Image
+from PIL import Image as Image
 
-try:
-    import qoi as _native_qoi
-except ImportError:  # pragma: no cover - optional C acceleration
-    _native_qoi = None
-
+from backend.avatar.qoi_codec import (
+    _MAX_QOI_PIXELS as _MAX_QOI_PIXELS,
+    decode_qoi_rgba as decode_qoi_rgba,
+)
+from backend.avatar.stage_thumbnails import (
+    _MAX_THUMB_SOURCE_PIXELS as _MAX_THUMB_SOURCE_PIXELS,
+    crop_thumbnail_rgba_256 as crop_thumbnail_rgba_256,
+    extract_cropped_thumbnail_png as extract_cropped_thumbnail_png,
+)
+from backend.avatar.vrm_metadata import (
+    DEFAULT_OUTFIT_TUNING as DEFAULT_OUTFIT_TUNING,
+    _GLB_BIN_CHUNK as _GLB_BIN_CHUNK,
+    _GLB_JSON_CHUNK as _GLB_JSON_CHUNK,
+    _GLB_MAGIC as _GLB_MAGIC,
+    _REQUIRED_OUTFIT_KEYS as _REQUIRED_OUTFIT_KEYS,
+    discover_outfits as _discover_outfits,
+    parse_vrm_glb_metadata as parse_vrm_glb_metadata,
+)
 from backend.avatar.warudo_performance import EXPRESSIONS
 from backend.core.character_pack import list_character_packs
 
@@ -30,12 +43,6 @@ DEFAULT_STAGE_OUTFIT_ID = _default_pack.default_stage_outfit_id if _default_pack
 DEFAULT_M1_OUTFIT_ID = _default_pack.reference_stage_outfit_id if _default_pack else ""
 MAX_CLIENT_EVENT_BYTES = 4096
 MAX_VRM_UPLOAD_BYTES = 120 * 1024 * 1024
-
-_GLB_MAGIC = 0x46546C67
-_GLB_JSON_CHUNK = 0x4E4F534A
-_GLB_BIN_CHUNK = 0x004E4942
-_MAX_QOI_PIXELS = 16_000_000
-_MAX_THUMB_SOURCE_PIXELS = 64_000_000
 
 _ALLOWED_CAMERA_PRESETS = frozenset({"stream_bust", "bust", "full"})
 _ALLOWED_PHYSICS_MODES = frozenset({"full", "lite", "off"})
@@ -67,15 +74,6 @@ UNITY_TUNING_WHITELIST: frozenset[str] = frozenset(
         "physics_stiffness",
     }
 )
-DEFAULT_OUTFIT_TUNING: dict[str, Any] = {
-    "camera_preset": "stream_bust",
-    "offset_x_pct": 22.0,
-    "offset_y_pct": 0.0,
-    "zoom_scale": 1.0,
-    "light_intensity": 1.0,
-    "physics_mode": "full",
-    "physics_stiffness": 1.0,
-}
 
 _OVERRIDES_LOCK = threading.RLock()
 
@@ -95,6 +93,7 @@ def compute_locked_16_9_viewport(display_height_px: int, quality_preset: str = "
     height = steps * 72
     return {"width": steps * 128, "height": height, "fps": fps,
             "msaa": 8 if quality_preset == "hd60" and height <= 720 else 4}
+
 
 STAGE_ACTIONS = ("greet", "happy", "think", "shy", "surprise")
 
@@ -139,8 +138,6 @@ LEGACY_TO_SEMANTIC: dict[str, str] = dict(zip(EXPRESSIONS, SEMANTIC_EXPRESSIONS)
 assert len(SEMANTIC_EXPRESSIONS) == 17
 assert len(LEGACY_TO_SEMANTIC) == 17
 assert len(set(LEGACY_TO_SEMANTIC.values())) == 17
-
-_REQUIRED_OUTFIT_KEYS = ("id", "name", "format", "asset_file")
 
 
 def face_vector_to_semantic(face: Sequence[float]) -> dict[str, float]:
@@ -264,348 +261,6 @@ def resolve_default_outfit_id(outfits: Sequence[dict[str, Any]]) -> str:
     return DEFAULT_M1_OUTFIT_ID
 
 
-def crop_thumbnail_rgba_256(
-    rgba_img: Image.Image,
-    size: int = 256,
-    top_pad_ratio: float = 0.08,
-) -> Image.Image:
-    """Crop an opaque embedded thumbnail or transparent QOI capture into a 256x256 RGBA image."""
-    if size <= 0:
-        raise ValueError(f"size must be positive, got {size}")
-
-    rgba = rgba_img if rgba_img.mode == "RGBA" else rgba_img.convert("RGBA")
-    w, h = rgba.size
-    if w <= 0 or h <= 0:
-        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
-
-    alpha_min, alpha_max = rgba.getchannel("A").getextrema()
-    if alpha_max <= 16:
-        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
-
-    # Opaque embedded VRM thumbnails: center-crop to square and resize without adding transparent borders.
-    if alpha_min > 16:
-        side = min(w, h)
-        left = (w - side) // 2
-        upper = (h - side) // 2
-        square = rgba if (w == h) else rgba.crop((left, upper, left + side, upper + side))
-        if square.size != (size, size):
-            return square.resize((size, size), Image.Resampling.LANCZOS)
-        return square.copy()
-
-    # Transparent stage capture: head-and-shoulders framing using alpha > 16 foreground bounds.
-    bbox = rgba.getchannel("A").point(lambda a: 255 if a > 16 else 0).getbbox()
-    if bbox is None:
-        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
-
-    x0, y0, x1, y1 = bbox
-    cx = (x0 + x1) / 2.0
-    raw_side = max((x1 - x0) * 1.18, (y1 - y0) * 0.62)
-    min_dim = float(min(w, h))
-    side_f = max(min(240.0, min_dim), min(raw_side, min_dim))
-    top = y0 - side_f * top_pad_ratio
-
-    side_px = max(1, int(round(side_f)))
-    left = int(round(cx - side_f / 2.0))
-    upper = int(round(top))
-    right = left + side_px
-    lower = upper + side_px
-
-    canvas = Image.new("RGBA", (side_px, side_px), (0, 0, 0, 0))
-    ix0, iy0 = max(0, left), max(0, upper)
-    ix1, iy1 = min(w, right), min(h, lower)
-    if ix1 > ix0 and iy1 > iy0:
-        patch = rgba.crop((ix0, iy0, ix1, iy1))
-        canvas.paste(patch, (ix0 - left, iy0 - upper))
-
-    if side_px == size:
-        return canvas
-    return canvas.resize((size, size), Image.Resampling.LANCZOS)
-
-
-def extract_cropped_thumbnail_png(image_bytes: bytes, size: int = 256) -> Optional[bytes]:
-    """Decode embedded thumbnail image bytes and encode a cropped 256x256 RGBA PNG."""
-    if not image_bytes:
-        return None
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            if img.width <= 0 or img.height <= 0 or img.width * img.height > _MAX_THUMB_SOURCE_PIXELS:
-                return None
-            cropped = crop_thumbnail_rgba_256(img, size=size)
-        out = io.BytesIO()
-        cropped.save(out, format="PNG")
-        return out.getvalue()
-    except Exception:
-        return None
-
-
-def decode_qoi_rgba(data: bytes) -> Image.Image:
-    """Decode a QOI RGBA binary frame into a Pillow RGBA Image (native C when available)."""
-    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 22 or bytes(data[:4]) != b"qoif":
-        raise ValueError("Invalid QOI header")
-    w = int.from_bytes(data[4:8], "big")
-    h = int.from_bytes(data[8:12], "big")
-    channels = data[12]
-    if w <= 0 or h <= 0 or w * h > _MAX_QOI_PIXELS or channels not in (3, 4):
-        raise ValueError(f"Unsupported QOI dimensions/channels: {w}x{h}x{channels}")
-
-    if _native_qoi is not None:
-        try:
-            arr = _native_qoi.decode(bytes(data))
-            if arr.ndim == 3 and arr.shape[0] == h and arr.shape[1] == w:
-                if arr.shape[2] == 4:
-                    return Image.fromarray(arr, mode="RGBA")
-                if arr.shape[2] == 3:
-                    return Image.fromarray(arr, mode="RGB").convert("RGBA")
-        except Exception:
-            pass
-
-    total = w * h
-    out = bytearray(total * 4)
-    index = [[0, 0, 0, 0] for _ in range(64)]
-    r = g = b = 0
-    a = 255
-    pos = 14
-    end = len(data) - 8
-    px = 0
-
-    while px < total and pos < end:
-        b1 = data[pos]
-        pos += 1
-        if b1 == 0xFE:
-            if pos + 3 > end:
-                break
-            r, g, b = data[pos], data[pos + 1], data[pos + 2]
-            pos += 3
-        elif b1 == 0xFF:
-            if pos + 4 > end:
-                break
-            r, g, b, a = data[pos], data[pos + 1], data[pos + 2], data[pos + 3]
-            pos += 4
-        else:
-            tag = b1 & 0xC0
-            if tag == 0x00:
-                r, g, b, a = index[b1 & 0x3F]
-            elif tag == 0x40:
-                r = (r + ((b1 >> 4) & 0x03) - 2) & 0xFF
-                g = (g + ((b1 >> 2) & 0x03) - 2) & 0xFF
-                b = (b + (b1 & 0x03) - 2) & 0xFF
-            elif tag == 0x80:
-                if pos >= end:
-                    break
-                vg = (b1 & 0x3F) - 32
-                b2 = data[pos]
-                pos += 1
-                r = (r + vg - 8 + ((b2 >> 4) & 0x0F)) & 0xFF
-                g = (g + vg) & 0xFF
-                b = (b + vg - 8 + (b2 & 0x0F)) & 0xFF
-            else:
-                run = (b1 & 0x3F) + 1
-                for _ in range(run):
-                    if px >= total:
-                        break
-                    off = px * 4
-                    out[off] = r
-                    out[off + 1] = g
-                    out[off + 2] = b
-                    out[off + 3] = a
-                    px += 1
-                continue
-
-        idx = (r * 3 + g * 5 + b * 7 + a * 11) & 63
-        index[idx] = [r, g, b, a]
-        off = px * 4
-        out[off] = r
-        out[off + 1] = g
-        out[off + 2] = b
-        out[off + 3] = a
-        px += 1
-
-    return Image.frombytes("RGBA", (w, h), bytes(out))
-
-
-def _extract_gltf_image_bytes(
-    gltf: dict[str, Any],
-    bin_chunk: Optional[memoryview],
-    image_index: Any,
-) -> Optional[bytes]:
-    """Extract embedded PNG/JPEG bytes referenced by a glTF image index via bufferView or data URI."""
-    if isinstance(image_index, bool) or not isinstance(image_index, int):
-        return None
-    images = gltf.get("images")
-    if not isinstance(images, list) or not (0 <= image_index < len(images)):
-        return None
-    img_obj = images[image_index]
-    if not isinstance(img_obj, dict):
-        return None
-
-    bv_idx = img_obj.get("bufferView")
-    if not isinstance(bv_idx, bool) and isinstance(bv_idx, int):
-        buffer_views = gltf.get("bufferViews")
-        if bin_chunk is None or not isinstance(buffer_views, list) or not (0 <= bv_idx < len(buffer_views)):
-            return None
-        bv = buffer_views[bv_idx]
-        if not isinstance(bv, dict) or bv.get("buffer", 0) != 0:
-            return None
-        byte_offset = bv.get("byteOffset", 0)
-        byte_length = bv.get("byteLength")
-        if (
-            isinstance(byte_offset, bool)
-            or not isinstance(byte_offset, int)
-            or isinstance(byte_length, bool)
-            or not isinstance(byte_length, int)
-            or byte_offset < 0
-            or byte_length <= 0
-            or byte_offset + byte_length > len(bin_chunk)
-        ):
-            return None
-        return bytes(bin_chunk[byte_offset : byte_offset + byte_length])
-
-    uri = img_obj.get("uri")
-    if isinstance(uri, str) and uri.startswith("data:") and "," in uri:
-        header, payload = uri.split(",", 1)
-        if ";base64" not in header.lower():
-            return None
-        try:
-            return base64.b64decode(payload, validate=True)
-        except Exception:
-            return None
-
-    return None
-
-
-def parse_vrm_glb_metadata(raw: bytes) -> dict[str, Any]:
-    """Validate GLB magic/chunks and extract VRM 0.x / 1.0 title and optional embedded thumbnail."""
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise ValueError("VRM payload must be bytes")
-    view = memoryview(raw)
-    if len(view) < 20:
-        raise ValueError("文件过小，不是合法的 GLB/VRM 文件")
-
-    magic, version, total_length = struct.unpack_from("<III", view, 0)
-    if magic != _GLB_MAGIC:
-        raise ValueError("非法文件头：不是标准 GLB (glTF) 格式")
-    if version != 2:
-        raise ValueError(f"不支持的 GLB 版本: {version}")
-    if total_length < 20 or total_length > len(view):
-        raise ValueError("GLB 文件长度损坏或已截断")
-
-    chunk0_len, chunk0_type = struct.unpack_from("<II", view, 12)
-    if chunk0_type != _GLB_JSON_CHUNK or chunk0_len == 0 or 20 + chunk0_len > total_length:
-        raise ValueError("缺少合法的 GLB JSON Chunk")
-
-    try:
-        json_text = bytes(view[20 : 20 + chunk0_len]).decode("utf-8").rstrip("\x00 \t\r\n")
-        gltf = json.loads(json_text)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ValueError("GLB JSON Chunk 解析失败") from exc
-    if not isinstance(gltf, dict):
-        raise ValueError("GLB JSON 根节点必须为对象")
-
-    bin_chunk: Optional[memoryview] = None
-    offset = 20 + chunk0_len
-    while offset + 8 <= total_length:
-        c_len, c_type = struct.unpack_from("<II", view, offset)
-        if offset + 8 + c_len > total_length:
-            raise ValueError("GLB BIN Chunk 已截断")
-        if c_type == _GLB_BIN_CHUNK and bin_chunk is None:
-            bin_chunk = view[offset + 8 : offset + 8 + c_len]
-        offset += 8 + c_len
-
-    extensions = gltf.get("extensions")
-    if not isinstance(extensions, dict):
-        raise ValueError("该 GLB 文件不包含 VRM 0.x 或 VRM 1.0 扩展头")
-
-    vrm1_ext = extensions.get("VRMC_vrm")
-    vrm0_ext = extensions.get("VRM")
-    if isinstance(vrm1_ext, dict):
-        spec = "vrm1"
-        vrm_version = "1.0"
-        meta = vrm1_ext.get("meta") if isinstance(vrm1_ext.get("meta"), dict) else {}
-        title = str(meta.get("name") or "").strip()
-        thumb_img_idx = meta.get("thumbnailImage")
-    elif isinstance(vrm0_ext, dict):
-        spec = "vrm0"
-        vrm_version = "0.x"
-        meta = vrm0_ext.get("meta") if isinstance(vrm0_ext.get("meta"), dict) else {}
-        title = str(meta.get("title") or "").strip()
-        thumb_img_idx = None
-        tex_idx = meta.get("texture")
-        textures = gltf.get("textures")
-        if (
-            not isinstance(tex_idx, bool)
-            and isinstance(tex_idx, int)
-            and isinstance(textures, list)
-            and 0 <= tex_idx < len(textures)
-            and isinstance(textures[tex_idx], dict)
-        ):
-            thumb_img_idx = textures[tex_idx].get("source")
-    else:
-        raise ValueError("该 GLB 文件不包含 VRM 0.x (VRM) 或 VRM 1.0 (VRMC_vrm) 扩展头")
-
-    thumb_bytes = _extract_gltf_image_bytes(gltf, bin_chunk, thumb_img_idx)
-    return {
-        "spec": spec,
-        "vrm_version": vrm_version,
-        "title": title,
-        "thumbnail_bytes": thumb_bytes,
-    }
-
-
-def _load_outfit_manifest(outfit_dir: Path, source: str) -> Optional[dict[str, Any]]:
-    """Read and validate one outfit folder manifest without mutating on-disk JSON."""
-    manifest_path = outfit_dir / "outfit.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        return None
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-
-    for key in _REQUIRED_OUTFIT_KEYS:
-        val = raw.get(key)
-        if not isinstance(val, str) or not val.strip():
-            return None
-
-    asset_file = raw["asset_file"].strip()
-    if Path(asset_file).is_absolute():
-        return None
-
-    resolved_dir = outfit_dir.resolve()
-    resolved_asset = (resolved_dir / asset_file).resolve()
-    try:
-        resolved_asset.relative_to(resolved_dir)
-    except ValueError:
-        return None
-    if not resolved_asset.is_file():
-        return None
-
-    entry = copy.deepcopy(raw)
-    oid = raw["id"].strip()
-    entry["id"] = oid
-    entry["name"] = raw["name"].strip()
-    entry["series"] = str(raw.get("series") or "").strip()
-    entry["format"] = raw["format"].strip()
-    entry["body_type"] = str(raw.get("body_type") or "standard").strip() or "standard"
-    entry["default_stance"] = str(raw.get("default_stance") or "seated").strip() or "seated"
-    entry["asset_file"] = asset_file
-    entry["asset_path"] = str(resolved_asset)
-    entry["outfit_dir"] = str(resolved_dir)
-    entry["source"] = source
-    entry["thumb_url"] = f"/api/stage/outfits/{oid}/thumb" if (resolved_dir / "thumb.png").is_file() else ""
-    entry["has_override"] = False
-
-    raw_tuning = dict(raw["tuning"]) if isinstance(raw.get("tuning"), dict) else {}
-    default_tuning = {**DEFAULT_OUTFIT_TUNING, **raw_tuning}
-    for key, default_val in DEFAULT_OUTFIT_TUNING.items():
-        if default_tuning.get(key) is None:
-            default_tuning[key] = default_val
-    entry["default_tuning"] = default_tuning
-    entry["tuning"] = copy.deepcopy(default_tuning)
-    return entry
-
-
 def _load_overrides_map(overrides_file: Path) -> dict[str, Any]:
     """Load per-outfit tuning overrides; return empty dict if missing or corrupted."""
     if not overrides_file or not overrides_file.is_file():
@@ -616,18 +271,6 @@ def _load_overrides_map(overrides_file: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
-
-
-def _outfit_sort_key(entry: dict[str, Any], preferred: str, reference: str) -> tuple[int, str, str]:
-    """List the preferred outfit first and the reference outfit last."""
-    oid = entry["id"]
-    if oid == preferred:
-        return (0, "", oid)
-    if oid == reference:
-        return (3, "", oid)
-    if entry.get("source") == "builtin":
-        return (1, str(entry.get("series") or ""), oid)
-    return (2, str(entry.get("series") or ""), oid)
 
 
 def load_merged_outfits(
@@ -641,28 +284,18 @@ def load_merged_outfits(
     reference_id: str = DEFAULT_M1_OUTFIT_ID,
 ) -> list[dict[str, Any]]:
     """Merge read-only built-in outfits with writable user outfits and tuning overrides."""
-    merged_by_id: dict[str, dict[str, Any]] = {}
-
-    for root_dir, source in ((builtin_dir, "builtin"), (legacy_user_dir, "user"), (user_dir, "user")):
-        if not root_dir or not root_dir.is_dir():
-            continue
-        for sub in sorted((p for p in root_dir.iterdir() if p.is_dir()), key=lambda p: p.name):
-            if sub.resolve().parent != root_dir.resolve() or sub.is_symlink():
-                continue
-            entry = _load_outfit_manifest(sub, source)
-            if entry is not None:
-                merged_by_id[entry["id"]] = entry
-
+    preferred = DEFAULT_STAGE_OUTFIT_ID if preferred_id is None else preferred_id
+    ordered = _discover_outfits(
+        builtin_dir, user_dir, legacy_user_dir, preferred=preferred, reference=reference_id,
+    )
     overrides = _load_overrides_map(legacy_overrides) if legacy_overrides else {}
     overrides.update(_load_overrides_map(overrides_file))
-    for outfit_id, entry in merged_by_id.items():
-        patch = _extract_override_patch(overrides.get(outfit_id))
+    for entry in ordered:
+        patch = _extract_override_patch(overrides.get(entry["id"]))
         if patch:
             entry["tuning"] = {**entry["default_tuning"], **copy.deepcopy(patch)}
             entry["has_override"] = True
 
-    preferred = DEFAULT_STAGE_OUTFIT_ID if preferred_id is None else preferred_id
-    ordered = sorted(merged_by_id.values(), key=lambda item: _outfit_sort_key(item, preferred, reference_id))
     ids = [item["id"] for item in ordered]
     recommended_id = (resolve_default_outfit_id(ordered) if preferred_id is None
                       else preferred_id if preferred_id in ids else next(iter(ids), ""))

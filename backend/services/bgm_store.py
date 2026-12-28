@@ -115,11 +115,11 @@ def add_song_track(
         raise ValueError("只能将纯伴奏或原曲加入背景音乐")
     from backend.services import song_store
 
-    song = song_store.get_song(character_id, song_id)
-    # Ensure the referenced audio file actually exists on disk before adding.
-    song_store.resolve_audio_path(character_id, song_id, track)
     bgm_dir = character_bgm_dir(character_id)
     with _lock:
+        # Serialize validation and insertion with remove_song_references.
+        song = song_store.get_song(character_id, song_id)
+        song_store.resolve_audio_path(character_id, song_id, track)
         tracks = list_tracks(bgm_dir)
         for existing in tracks:
             if existing.get("source") == "song" and existing.get("song_id") == song_id and existing.get("song_track") == track:

@@ -1,39 +1,19 @@
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import { TERM_GLOSSARY, type TermGlossaryId } from "./settings/termGlossary";
+import { isPopoverOpen, positionFallback, registerPopoverEscape, supportsNativePopover } from "../hooks/usePopoverMenu";
 
-let hintFallbackInstalled = false;
-let supportsNativeHint: boolean | null = null;
+let hintMode: "hint" | "auto" | undefined;
+let fallbackHint: { element: HTMLDivElement; close: () => void } | undefined;
 
-function ensureHintFallback() {
-  if (hintFallbackInstalled || typeof document === "undefined") return;
-  hintFallbackInstalled = true;
-  try {
-    const probe = document.createElement("div") as HTMLDivElement & { popover?: string };
-    probe.popover = "hint";
-    supportsNativeHint = probe.popover === "hint";
-  } catch {
-    supportsNativeHint = false;
+function nativeHintMode(): "hint" | "auto" {
+  if (!hintMode) {
+    const probe = document.createElement("div");
+    probe.setAttribute("popover", "hint");
+    hintMode = probe.popover === "hint" ? "hint" : "auto";
   }
-  if (!supportsNativeHint) {
-    document.addEventListener(
-      "beforetoggle",
-      (event: Event) => {
-        const target = event.target as (HTMLElement & { popover?: string }) | null;
-        const nextState = (event as Event & { newState?: string }).newState;
-        if (nextState === "open" && target?.dataset?.termTip === "1" && target.getAttribute("popover") === "hint") {
-          target.popover = "auto";
-        }
-      },
-      true,
-    );
-  }
+  return hintMode;
 }
-
-type PopoverDiv = HTMLDivElement & {
-  showPopover?: (opts?: { source?: HTMLElement }) => void;
-  hidePopover?: () => void;
-};
 
 interface TermTipProps {
   id: TermGlossaryId;
@@ -47,7 +27,7 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const popoverId = `term-tip-${id}-${uid}`;
   const triggerRef = useRef<HTMLSpanElement>(null);
-  const popoverRef = useRef<PopoverDiv | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const titleRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLParagraphElement | null>(null);
   const [open, setOpen] = useState(false);
@@ -71,29 +51,34 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
 
   const openPopover = () => {
     const el = popoverRef.current;
-    if (!el) return;
+    const trigger = triggerRef.current;
+    if (!el || !trigger || isPopoverOpen(el)) return;
+    if (!supportsNativePopover()) {
+      // Tabbing to another term can outrun the previous hint's hide delay.
+      fallbackHint?.close();
+      fallbackHint = { element: el, close: closePopover };
+      el.classList.add("is-open");
+      positionFallback(el, trigger);
+      setOpen(true);
+      return;
+    }
     try {
-      if (!el.matches(":popover-open")) {
-        const src = triggerRef.current || undefined;
-        try {
-          el.showPopover?.(src ? { source: src } : undefined);
-        } catch {
-          el.showPopover?.();
-        }
-      }
+      (el as HTMLElement & { showPopover(opts: { source: HTMLElement }): void }).showPopover({ source: trigger });
     } catch {
-      // Ignore if unsupported in a minimal DOM environment.
+      // Earlier implementations do not accept a source option.
+      if (el.isConnected && !isPopoverOpen(el)) el.showPopover();
     }
   };
 
   const closePopover = () => {
     const el = popoverRef.current;
-    if (!el) return;
-    try {
-      if (el.matches(":popover-open")) el.hidePopover?.();
-    } catch {
-      // Ignore if already closed.
+    if (!el || !isPopoverOpen(el)) return;
+    if (supportsNativePopover()) el.hidePopover();
+    else {
+      if (fallbackHint?.element === el) fallbackHint = undefined;
+      el.classList.remove("is-open");
     }
+    setOpen(false);
   };
 
   const scheduleShow = (delayMs = 150) => {
@@ -107,13 +92,12 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
   };
 
   useEffect(() => {
-    ensureHintFallback();
     if (typeof document === "undefined") return;
     const host = triggerRef.current?.closest("dialog") || document.body;
-    const el = document.createElement("div") as PopoverDiv;
+    const el = document.createElement("div");
     el.id = popoverId;
     el.setAttribute("role", "tooltip");
-    el.setAttribute("popover", "hint");
+    if (supportsNativePopover()) el.setAttribute("popover", nativeHintMode());
     el.dataset.termTip = "1";
     el.className = "term-tip-popover";
 
@@ -131,10 +115,14 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
     titleRef.current = titleEl;
     bodyRef.current = bodyEl;
 
-    const onToggle = (e: Event) => {
-      const next = (e as Event & { newState?: string }).newState;
-      setOpen(next === "open");
-    };
+    const unregister = registerPopoverEscape(el, () => {
+      clearTimers();
+      closePopover();
+      triggerRef.current?.focus({ preventScroll: true });
+      // Restoring focus to a hover-opened term schedules a new show.
+      clearTimers();
+    });
+    const onToggle = () => setOpen(isPopoverOpen(el));
     const onEnter = () => clearTimers();
     const onLeave = () => scheduleHide();
 
@@ -147,11 +135,8 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
       el.removeEventListener("toggle", onToggle);
       el.removeEventListener("mouseenter", onEnter);
       el.removeEventListener("mouseleave", onLeave);
-      try {
-        if (el.matches(":popover-open")) el.hidePopover?.();
-      } catch {
-        // Ignore cleanup errors.
-      }
+      unregister();
+      if (fallbackHint?.element === el) fallbackHint = undefined;
       el.remove();
       popoverRef.current = null;
       titleRef.current = null;
@@ -186,8 +171,8 @@ export function TermTip({ id, children, title, text }: TermTipProps) {
           clearTimers();
           openPopover();
         } else if (e.key === "Escape") {
+          // An unopened hover timer must not consume the dialog's Escape.
           clearTimers();
-          closePopover();
         }
       }}
       onMouseEnter={() => scheduleShow(150)}

@@ -20,6 +20,7 @@ from backend.core.paths import AUDIO_CACHE_DIR
 from backend.llm.stream_parser import DirectorSegment, clean_for_tts, prepare_spoken_text
 from backend.services.prompt_service import _load_domain_json, strip_director_tags_for_display
 from backend.services.runtime import AppRuntime
+from backend.storage.history import visible_swipe
 from backend.storage.repositories.session_repo import require_active_writable_branch
 from backend.voice.speech_pipeline import can_render_segment, resolve_voice_runtime_flags
 from backend.voice.transition_matrix import resolve_transition_smoothing
@@ -66,23 +67,19 @@ def enqueue_swipe_synthesis(
     with rt.db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         msg = conn.execute(
-            """SELECT m.branch_id, m.active_swipe_index, s.preset_id FROM messages m
+            """SELECT m.branch_id, s.preset_id FROM messages m
                JOIN sessions s ON s.id=m.session_id WHERE m.id=? AND m.session_id=?""", (message_id, session_id),
         ).fetchone()
         if not msg:
             raise KeyError(f"消息不存在: {message_id}")
         branch_id = str(msg["branch_id"])
         require_active_writable_branch(conn, session_id, branch_id, expected_character_id=getattr(pack, "id", None))
-        if swipe_id:
-            sw = conn.execute("SELECT * FROM swipes WHERE id = ? AND message_id = ?", (swipe_id, message_id)).fetchone()
-        else:
-            sw = conn.execute(
-                "SELECT * FROM swipes WHERE message_id = ? AND swipe_index = ?",
-                (message_id, int(msg["active_swipe_index"])),
-            ).fetchone()
+        sw = visible_swipe(conn, message_id)
         if not sw:
             raise KeyError("找不到对应的 Swipe 版本")
-        if sw["swipe_index"] != msg["active_swipe_index"]:
+        if swipe_id and swipe_id != sw["id"]:
+            if not conn.execute("SELECT 1 FROM swipes WHERE id=? AND message_id=?", (swipe_id, message_id)).fetchone():
+                raise KeyError("找不到对应的 Swipe 版本")
             raise ReadingConflict("回复版本已切换，请从当前版本重新朗读。")
         sw_id = str(sw["id"])
 

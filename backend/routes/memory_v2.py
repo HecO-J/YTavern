@@ -15,6 +15,7 @@ from backend.memory.seed_memory import read_seed_items
 from backend.services.prompt_service import session_allows_memory
 from backend.storage.backup import SNAPSHOT_PATTERN
 from backend.storage.repositories.memory_item_views import browse_items, item_history
+from backend.storage.repositories.memory_library import Library, hidden_record_ids, library_transaction
 
 
 router = APIRouter(prefix="/memory/v2", tags=["memory"])
@@ -134,6 +135,8 @@ class LibraryQuery(Input):
     activity: Literal["new","changed","disabled","automatic"] | None = None
     date_from: str = Field(default="",max_length=10)
     date_to: str = Field(default="",max_length=10)
+    date_from_offset: int | None = Field(default=None,ge=-840,le=840)
+    date_to_offset: int | None = Field(default=None,ge=-840,le=840)
     cursor: str = Field(default="",max_length=100)
     limit: int = Field(default=50, ge=1,le=100)
 
@@ -189,7 +192,6 @@ def _local(request):
 
 
 def _library(request, response, pack, payload):
-    from backend.storage.repositories.memory_library import Library
     from backend.storage.repositories.library_edits import change
     response.headers["Cache-Control"]="private, no-store"
     rt=request.app.state.rt
@@ -208,8 +210,7 @@ def _library(request, response, pack, payload):
         if rt.active_pack.id!=pack.id or db.maintenance.restore_revision!=revision:
             raise HTTPException(409,"角色或备份已切换，请刷新后重试")
     with db.maintenance.connection():
-        with db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        with library_transaction(db,write=write) as conn:
             check()
             lib=Library(conn,db,pack,access)
             if write:
@@ -278,9 +279,7 @@ def list_slots(request: Request, pack: Pack, status: SlotStatus | None = None):
 def _legacy_visible(request,pack,kind,rows):
     if _access(request)!="chat_only":
         return rows
-    with request.app.state.rt.db.connect() as conn:
-        blocked={r[0] for r in conn.execute("""SELECT record_id FROM memory_control
-                    WHERE character_id=? AND kind=? AND (disabled=1 OR historical=2)""",(pack.id,kind))}
+    blocked=hidden_record_ids(request.app.state.rt.db,pack.id,kind)
     private={"evidence_refs_json","evidence_dates_json","source_msg_id"}
     return [{k:v for k,v in dict(row).items() if k not in private} for row in rows if row["id"] not in blocked]
 
@@ -424,8 +423,11 @@ def manual_backup(request: Request, pack: Pack):
 
 @router.post("/backups/restore")
 def restore(request: Request, pack: Pack, body: Restore):
-    request.app.state.rt.restore_memory_backup(body.name)
-    return {"ok": True}
+    result = request.app.state.rt.restore_memory_backup(body.name) or {}
+    warnings = result.get("cleanup_warnings")
+    if warnings is None:
+        warnings = [result["cleanup_warning"]] if result.get("cleanup_warning") else []
+    return {"ok": True, "cleanup_warnings": warnings}
 
 
 @router.post("/migrate_legacy")

@@ -10,7 +10,13 @@ import type {
 import { LIVE2D_WEB_ADAPTER, Live2DStageAdapter } from "./Live2DStageAdapter";
 import { UNITY_STAGE_ADAPTER, UnityStageAdapter } from "./UnityStageAdapter";
 
+export type ListeningState = "idle" | "listening" | "transcribing" | "waiting_first_audio";
+
 export interface AvatarStageStatus {
+  desiredAdapterId?: string;
+  actualAdapterId?: string;
+  fallbackReason?: string;
+  retryLoad?: () => void;
   loading: boolean;
   loadedName: string;
   fps: number;
@@ -51,6 +57,10 @@ export interface AvatarMountOptions {
 
 export interface AvatarAdapter {
   readonly id: string;
+  readonly actualAdapterId?: string;
+  readonly fallbackReason?: string;
+  retryLoad?(): void;
+  setListeningState?(state: ListeningState): void;
   mount(container: HTMLElement, options: AvatarMountOptions): void;
   onStateEvent(evt: AvatarStateEventData): void;
   onAwaitingReply?(waiting: boolean): void;

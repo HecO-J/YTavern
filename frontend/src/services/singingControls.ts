@@ -1,12 +1,13 @@
-import {effect,signal} from "@preact/signals";
+import {computed,effect,signal} from "@preact/signals";
 import {activeCharacterSignal,activeSessionSignal,characterGeneration,configSignal,isBusySignal,isSingingSignal,
-  isSpeakingSignal,pendingSpeechSignal,statusNoticeSignal,switchingCharacterSignal} from "../state/appStore";
+  isSpeakingSignal,speechActiveSignal,statusNoticeSignal,switchingCharacterSignal} from "../state/appStore";
 import {composerDraft} from "../state/conversationDraft";
 import type {AvatarAudioSink} from "../hooks/useTavernAudio";
-import {apiSongs,type SongCuePayload,type SongEntry,type SongMode,type SongTrackKind,type LrcLine,type SongOutcome} from "./apiSongs";
+import {apiSongs,type SongCuePayload,type SongEntry,type SongMode,type SongTrackKind,type LrcLine,type SongOutcome,type VocalMouth} from "./apiSongs";
 import {playbackClient} from "./api";
-import {findActiveLrcState, SongIntroQueue,SongPlayer} from "./songPlayer";
+import {findActiveLrcState, SongIntroQueue,SongPlayer, vocalFrameAt} from "./songPlayer";
 import {classifySongRemark, previousLyricStart, songPreparationMs} from "./singingInteraction";
+import {playNextQueuedSong, songQueue, songRound, type QueueAdvance} from "./songGames";
 import {prepareSongAside} from "./songAside";
 
 interface SongGameOptions {
@@ -32,9 +33,24 @@ export const previewTrackKind = signal<SongTrackKind | "">("");
 export const songLyrics = signal<LrcLine[]>([]);
 let bookRequest = 0, manualRequest = 0;
 let player: SongPlayer | undefined;
-let stopSpeech: (()=>void) | undefined;
+export const singingStatus = computed(() => {
+  if (songPaused.value) return "已暂停";
+  if (pendingSong.value) return songPreparing.value ? "准备开唱" : "等待报幕";
+  if (currentSong.value) return songBuffering.value ? "缓冲中" : "播放中";
+  return songSettling.value && songQueue.value.length ? "等待下一首" : "";
+});
+
+export interface SingingHooks {
+  stopSpeech?: (options: {stopSpeechOnly: true}) => void;
+  hasVoiceInput?: () => boolean;
+}
+
+let stopSpeech: SingingHooks["stopSpeech"];
+let stoppingSpeech = false;
+let requesting: {song: SongEntry; mode: SongMode} | undefined;
 let avatar: (() => AvatarAudioSink | null) | undefined;
 let cancelOutro: (() => void) | undefined;
+let autoAdvance: QueueAdvance | undefined;
 let game: {cue: SongCuePayload; options: SongGameOptions} | undefined;
 
 function songEmotion(cue?: SongCuePayload | null) {
@@ -72,7 +88,7 @@ function belongs(cue: SongCuePayload) {
     && session?.id === cue.session_id && session?.active_branch_id === cue.branch_id
     && cue.playback_client === playbackClient;
 }
-export const songIntro = new SongIntroQueue(()=>isSpeakingSignal.peek(), cue=>{
+export const songIntro = new SongIntroQueue(()=>speechActiveSignal.peek(), cue=>{
   if (belongs(cue)) void player?.playCue(cue);
   else player?.cancelPreload();
 }, cue => {
@@ -116,9 +132,41 @@ export function seekSong(timeS: number) {
   player?.seek(timeS);
 }
 
-export function stopSinging(reason: "stopped"|"barge_in"|"switch" = "stopped") {
+type StopReason = "stopped" | "barge_in" | "switch";
+
+export function stopSpeechOnly() {
+  // Legacy abortAll synchronously calls onAbort -> stopSinging(). Suppress
+  // only that echo. Explicit interruptions and session switches still win.
+  if (stoppingSpeech) return;
+  stoppingSpeech = true;
+  try { stopSpeech?.({stopSpeechOnly: true}); }
+  finally { stoppingSpeech = false; }
+}
+
+export function stopSinging(reason: StopReason = "stopped") {
+  if (!stoppingSpeech || reason !== "stopped") stopSingingOnly(reason);
+}
+
+export function stopDeletedSongs(character: string, removed: ReadonlySet<string>, track?: "vocal" | "instrumental") {
+  const matches = (id: string, mode: SongMode) => removed.has(id) &&
+    (!track || (track === "vocal" && mode !== "full"));
+  const playing = currentSong.peek(), pending = pendingSong.peek();
+  if ((playing?.character_id === character && (matches(playing.song_id, playing.mode) ||
+        (removed.has(playing.song_id) && track === "instrumental" && previewTrackKind.peek() === track))) ||
+      (pending?.character_id === character && matches(pending.song_id, pending.mode))) {
+    stopSinging();
+  } else if (requesting?.song.character_id === character && matches(requesting.song.id, requesting.mode)) {
+    ++manualRequest;
+    requesting = undefined;
+    cancelOutro?.();
+  }
+}
+
+export function stopSingingOnly(reason: StopReason = "stopped") {
+  requesting = undefined;
   clearPauseNotice();
   ++manualRequest;
+  if (reason === "switch" && songQueue.peek().length) songQueue.value = [];
   cancelOutro?.();
   songIntro.clear();
   previewTrackKind.value = "";
@@ -169,14 +217,42 @@ export function handleSingingInterjection(text: string): boolean {
   return true;
 }
 
-export async function requestSong(song: SongEntry,mode: SongMode) {
+export async function requestSong(song: SongEntry, mode: SongMode, advance?: QueueAdvance) {
   const session = activeSessionSignal.peek();
-  if (!session || isBusySignal.peek() || switchingCharacterSignal.peek() || activeCharacterSignal.peek()?.id !== song.character_id) return;
-  stopSpeech?.();
-  previewTrackKind.value = "";
+  const owner = player;
+  if (!owner || !session || isBusySignal.peek() || switchingCharacterSignal.peek() ||
+      activeCharacterSignal.peek()?.id !== song.character_id || (advance && !advance.valid())) return false;
+  if (!advance?.automatic) cancelOutro?.();
   const revision = ++manualRequest;
-  const cue = await apiSongs.cue(song.character_id,song.id,mode,session.id,session.active_branch_id,playbackClient);
-  if (revision === manualRequest && belongs(cue)) await player?.playCue(cue);
+  const request = requesting = {song, mode};
+  try {
+    const cue = await apiSongs.cue(song.character_id, song.id, mode, session.id, session.active_branch_id, playbackClient);
+    const valid = () => owner === player && revision === manualRequest && belongs(cue) && !isBusySignal.peek()
+      && (!advance || advance.valid());
+    // The backend resolves a request to hum a full recording to its vocal clip.
+    const resolved = mode === "hum" && song.kind === "song" ? "acapella" : mode;
+    if (!cue || !valid() || !cue.cue_id || cue.song_id !== song.id || (cue.mode !== resolved && cue.mode !== mode)
+        || typeof cue.audio_url !== "string" || !cue.audio_url.trim() || typeof cue.vocal_clip_key !== "string"
+        || !Number.isFinite(cue.start_s) || !Number.isFinite(cue.end_s) || cue.start_s < 0 || cue.end_s <= cue.start_s) {
+      return false;
+    }
+    const commit = () => {
+      if (!advance?.automatic) stopSpeechOnly();
+      if (!valid()) return;
+      songIntro.clear();
+      previewTrackKind.value = "";
+    };
+    if (currentSong.peek() || pendingSong.peek() || advance) {
+      await owner.switchCue(cue, valid, commit);
+    } else {
+      commit();
+      if (!valid()) return false;
+      await owner.playCue(cue);
+    }
+    return revision === manualRequest && belongs(cue) && currentSong.peek() === cue;
+  } finally {
+    if (requesting === request) requesting = undefined;
+  }
 }
 
 /** Game clips are local previews. They cannot generate a completion turn or write performance history. */
@@ -200,10 +276,11 @@ export async function playSongGame(song: SongEntry, options: SongGameOptions) {
     audio_url: apiSongs.audio(song.character_id, song.id, track),
     gain_db: track === "vocal" ? song.vocal_gain_db : undefined,
     vocal_clip_key: track === "instrumental" ? "" : `song:${song.character_id}:${song.id}:${song.vocal_audio ? "vocal" : "full"}`,
+    vocal_audio:song.vocal_audio, vocal_revision:song.vocal_revision, vocal_offset_ms:song.vocal_offset_ms,
     intro_seg_indices: [], has_lrc: options.mode !== "guess" && !!song.lrc_file,
   };
-  stopSpeech?.();
-  stopSinging();
+  stopSpeechOnly();
+  stopSingingOnly();
   game = {cue, options};
   songGameMode.value = options.mode;
   const instrumental = song.instrumental_audio ? apiSongs.audio(song.character_id, song.id, "instrumental") : undefined;
@@ -212,7 +289,8 @@ export async function playSongGame(song: SongEntry, options: SongGameOptions) {
 
 export function previewTrack(song: SongEntry, track: SongTrackKind, start = 0, end?: number) {
   if (song.character_id !== activeCharacterSignal.peek()?.id || switchingCharacterSignal.peek() || isBusySignal.peek()) return;
-  stopSpeech?.();
+  stopSpeechOnly();
+  stopSingingOnly();
   const isVocalTrack = track === "vocal" || track === "vocal_raw";
   const maxDur = isVocalTrack ? (song.vocal_duration_s || song.duration_s)
     : track === "instrumental" ? (song.instrumental_duration_s || song.duration_s)
@@ -227,7 +305,8 @@ export function previewTrack(song: SongEntry, track: SongTrackKind, start = 0, e
     start_s: Math.max(0, start), end_s: Math.max(0.1, clipEnd),
     audio_url: apiSongs.audio(song.character_id, song.id, track),
     vocal_clip_key: track === "instrumental" ? "" : `song:${song.character_id}:${song.id}:${mouthTrack}`,
-    intro_seg_indices: [], has_lrc: false,
+    vocal_audio:song.vocal_audio, vocal_revision:song.vocal_revision, vocal_offset_ms:song.vocal_offset_ms,
+    intro_seg_indices: [], has_lrc: track === "full" && !!song.lrc_file,
   });
 }
 
@@ -249,27 +328,65 @@ function acknowledge(cue: SongCuePayload, outcome: SongOutcome, played: number, 
   };
   // The event must still be acknowledged exactly once if a new turn starts
   // during the breath after a song. Only its optional follow-up is suppressed.
-  if (outcome !== "completed" || cue.mode === "hum" || cue.spontaneous || hasInput()) {
+  const revision = manualRequest;
+  if (outcome !== "completed" || cue.spontaneous || requesting || hasInput()
+      || (cue.mode === "hum" && !songQueue.peek().length)) {
     send(false);
     return;
   }
+  const head = songQueue.peek()[0];
   songSettling.value = true;
   const finish = (allow: boolean) => {
     clearTimeout(timer);
     cancelOutro = undefined;
-    songSettling.value = false;
-    send(allow && belongs(cue) && !hasInput() && !pendingSong.peek() && !currentSong.peek());
+    const free = allow && revision === manualRequest && belongs(cue) && !hasInput()
+      && !pendingSong.peek() && !currentSong.peek();
+    // Keep the end acknowledgement, but never start an outro over the next request.
+    const next = free && songQueue.peek()[0] === head ? head : undefined;
+    send(free && !head && !songQueue.peek().length && cue.mode !== "hum");
+    if (!next) {
+      songSettling.value = false;
+      return;
+    }
+    const advance: QueueAdvance = {
+      automatic: true,
+      valid: () => autoAdvance === advance && belongs(cue) && songQueue.peek()[0] === next &&
+        !hasInput() && !songRound.peek() && !pendingSong.peek() && !currentSong.peek(),
+    };
+    autoAdvance = advance;
+    const release = () => {
+      if (autoAdvance !== advance) return;
+      autoAdvance = undefined;
+      cancelOutro = undefined;
+      songSettling.value = false;
+    };
+    cancelOutro = release;
+    void playNextQueuedSong(advance).then(started => {
+      if (!started && advance.valid()) statusNoticeSignal.value = "下一首未能播放，已保留在点歌队列中。";
+    }).catch(() => {
+      if (advance === autoAdvance && advance.valid() && belongs(cue)) {
+        statusNoticeSignal.value = "下一首未能播放，已保留在点歌队列中。";
+      }
+    }).finally(release);
   };
   const timer = setTimeout(() => finish(true), 850);
   cancelOutro = () => finish(false);
 }
 
+// Older servers may omit is_meta. Keep these rows as boundaries so the
+// previous lyric cannot extend into a timestamped rest.
+function isLyricRest(line: LrcLine) {
+  const text = line.text?.trim();
+  return !text || /^(前奏|间奏|尾奏|纯音乐|伴奏|纯伴奏|过门|音乐|intro|interlude|outro|instrumental(?:break)?|music|solo|主歌|副歌|verse|chorus|refrain|bridge)$/i
+    .test(text.replace(/[^\p{L}\p{N}]/gu, ""));
+}
+
 // Search by end time rather than advancing a cursor: replay, seek and resume
 // can jump in either direction. A missing analysis falls back to timed lyrics.
-export function songVocalWindow(cue: SongCuePayload | null, time: number, lyrics: LrcLine[]) {
+export function songVocalWindow(cue: SongCuePayload | null, time: number, lyrics: LrcLine[],
+    phrases: VocalMouth["vocal_phrases"] = cue?.vocal_phrases) {
   if (!cue?.vocal_clip_key) return {active: false, longRest: false};
   if (cue.mode !== "full") return {active: true, longRest: false};
-  const phrases = cue.vocal_phrases;
   if (phrases) {
     let lo = 0, hi = phrases.length;
     while (lo < hi) {
@@ -280,54 +397,213 @@ export function songVocalWindow(cue: SongCuePayload | null, time: number, lyrics
     const next = phrases[lo];
     return {active: !!next && next[0] <= time, longRest: (next?.[0] ?? cue.end_s) - time > 1};
   }
+  if (!lyrics.length && cue.has_lrc === false) return {active:true, longRest:false};
   const {current, next} = findActiveLrcState(lyrics, time);
-  const active = !!current && !current.is_meta && time < (current.end_s ?? current.time_s + 4);
+  const active = !!current && !current.is_meta && !isLyricRest(current) && time < (current.end_s ?? current.time_s + 4);
   return {active, longRest: !active && !!lyrics.length && (next?.time_s ?? cue.end_s) - time > 1};
 }
 
-export function connectSinging(sink:()=>AvatarAudioSink|null,abortSpeech:()=>void,hasVoiceInput?:()=>boolean) {
-  stopSpeech = abortSpeech;
+const silentVocal = {rms:0, peak:0, vocalLevel:0};
+
+function validPhrases(phrases: VocalMouth["vocal_phrases"]) {
+  return phrases == null || (Array.isArray(phrases) && phrases.every(p =>
+    Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) && p[0] <= p[1]));
+}
+
+// Keep the original cue immutable. Only the playback clock moves when an
+// offset is saved. Preview timing is raw stem time, cue/curve spans are mix time.
+function prepareVocalMouth(cue: SongCuePayload, introEdit?: SongEntry) {
+  const baseline = cue.vocal_offset_ms;
+  let offset = baseline;
+  let savedOffset = false;
+  let file = cue.vocal_audio;
+  let revision = cue.vocal_revision;
+  let hasStem = cue.vocal_clip_key.endsWith(":vocal");
+  let cuePhrases = cue.vocal_phrases;
+  let controller: AbortController | undefined;
+  let data: VocalMouth | undefined;
+  let rawPhrases: VocalMouth["vocal_phrases"];
+  let curvePending = false, timingPending = false, timingRetryNeeded = false;
+
+  function loadTiming(signal: AbortSignal) {
+    if (rawPhrases) return;
+    if (timingPending) {
+      timingRetryNeeded = true;
+      return;
+    }
+    timingPending = true;
+    timingRetryNeeded = false;
+    void apiSongs.vocalTiming(cue.character_id, cue.song_id, signal).then(result => {
+      if (signal.aborted || !validPhrases(result.stem_phrases) || !Number.isFinite(result.offset_ms)) return;
+      if (timingRetryNeeded && result.offset_ms !== offset) return;
+      rawPhrases = result.stem_phrases;
+      if (!savedOffset && !data) offset = result.offset_ms;
+    }).catch(()=>{ /* Only a saved edit can request another attempt. */ })
+      .finally(()=>{
+        if (signal.aborted) return;
+        timingPending = false;
+        if (timingRetryNeeded && !rawPhrases) loadTiming(signal);
+      });
+  }
+
+  function load(target: AvatarAudioSink | null) {
+    if (!hasStem || controller || target?.id !== "live2d_web") return;
+    controller = new AbortController();
+    const {signal} = controller;
+    curvePending = true;
+    // A nonzero cue offset may have clipped a boundary phrase out of the
+    // server's mix-time spans. Keep its original endpoints for later tuning.
+    if (!cuePhrases || baseline || offset !== baseline) loadTiming(signal);
+    void apiSongs.vocalMouth(cue.character_id, cue.song_id, signal).then(result => {
+      if (signal.aborted || !Number.isFinite(result.offset_ms) ||
+          !Number.isFinite(result.fps) || result.fps <= 0 || !Array.isArray(result.levels) ||
+          !result.levels.every(v => Number.isFinite(v) && v >= 0 && v <= 255) ||
+          !validPhrases(result.vocal_phrases)) return;
+      data = result;
+      if (!savedOffset) offset = result.offset_ms;
+    }).catch(()=>{ /* Timed Web Audio fallback on failure or timeout. */ })
+      .finally(()=>{ if (!signal.aborted) curvePending = false; });
+  }
+
+  function refresh(next: SongEntry, target: AvatarAudioSink | null) {
+    const replaced = !!next.vocal_audio !== hasStem || (file != null && file !== next.vocal_audio)
+      || (revision != null && next.vocal_revision != null && revision !== next.vocal_revision);
+    const changedOffset = offset !== next.vocal_offset_ms && next.vocal_offset_ms != null;
+    file = next.vocal_audio;
+    revision = next.vocal_revision;
+    hasStem = !!file;
+    if (changedOffset) savedOffset = true;
+    offset = next.vocal_offset_ms ?? offset;
+    if (replaced || (changedOffset && curvePending)) {
+      controller?.abort();
+      controller = undefined;
+      curvePending = timingPending = false;
+      data = undefined;
+      if (replaced) cuePhrases = rawPhrases = undefined;
+      load(target);
+    } else if (changedOffset && controller) {
+      loadTiming(controller.signal);
+    }
+  }
+
+  function windowAt(time: number, lyrics: LrcLine[]) {
+    const curveSpans = !cuePhrases || data?.offset_ms === offset ? data?.vocal_phrases : null;
+    const phrases = rawPhrases ?? curveSpans ?? cuePhrases ?? null;
+    const alignedAt = rawPhrases ? 0 : curveSpans ? data?.offset_ms : baseline ?? data?.offset_ms;
+    // Mix-time spans may have lost the beginning or end of a phrase at
+    // the previous offset. The stem still contains the original samples.
+    if (!rawPhrases && phrases && alignedAt !== offset && data?.levels.length) {
+      return {active:!!vocalFrameAt(data, time, offset)?.vocalLevel, longRest:false, indexed:true};
+    }
+    const delta = phrases ? ((offset ?? 0) - (alignedAt ?? offset ?? 0)) / 1000 : 0;
+    return {...songVocalWindow(cue, time + delta, lyrics, phrases), indexed:!!phrases};
+  }
+
+  if (introEdit) refresh(introEdit, null);
+  return {
+    load, refresh, windowAt,
+    get unityClip() { return cue.vocal_clip_key.replace(/:(full|vocal)$/, hasStem ? ":vocal" : ":full"); },
+    sample(time: number, lyrics: LrcLine[], useLyricTiming: boolean) {
+      // A failed curve must not release the mix before the timing deadline.
+      if (curvePending || (timingPending && !data?.levels.length)) return silentVocal;
+      const frame = vocalFrameAt(data, time, offset);
+      const {active, indexed} = windowAt(time, lyrics);
+      if (!active && (indexed || (!frame && useLyricTiming))) return silentVocal;
+      return frame;
+    },
+    dispose() { controller?.abort(); },
+  };
+}
+
+export function connectSinging(sink: () => AvatarAudioSink | null, hooks?: SingingHooks | SingingHooks["stopSpeech"],
+    voiceInput?: () => boolean) {
+  stopSpeech = typeof hooks === "function" ? hooks : hooks?.stopSpeech;
+  const hasVoiceInput = typeof hooks === "function" ? voiceInput : hooks?.hasVoiceInput ?? voiceInput;
   avatar = sink;
   const hasInput = () => {
     const draft = composerDraft.peek();
     return !!(draft.text.trim() || draft.attachments.length || hasVoiceInput?.() || isBusySignal.peek()
-      || isSpeakingSignal.peek() || pendingSpeechSignal.peek());
+      || speechActiveSignal.peek() || isSpeakingSignal.peek());
   };
   let gesture: "gap" | "sing" | "idle" = "idle";
-  let mouthActive = false;
+  let gestureTarget: AvatarAudioSink | null = null;
+  let gestureAdapterId: string | undefined;
+  let mouth: ReturnType<typeof prepareVocalMouth> | undefined;
+  let lyricsRequest: AbortController | undefined;
+  let useLyricTiming = false;
   let aside: ReturnType<typeof prepareSongAside>;
+  function activeEntry(cue: SongCuePayload, entries: SongEntry[]) {
+    return entries.find(s => s.id === cue.song_id && s.character_id === cue.character_id);
+  }
+  const introEdits = new WeakMap<SongCuePayload, SongEntry>();
+  let previousBook = songbook.peek();
+  const unbindBook = songbook.subscribe(entries => {
+    const previous = previousBook;
+    previousBook = entries;
+    // A cue may already know about a newly separated stem. A list reload
+    // with unchanged vocal metadata is not an edit to that cue.
+    function vocalEdit(cue: SongCuePayload) {
+      const before = activeEntry(cue, previous), after = activeEntry(cue, entries);
+      if (!after || (!before?.vocal_audio && !after.vocal_audio)) return;
+      if (!before || before.vocal_audio !== after.vocal_audio || before.vocal_revision !== after.vocal_revision
+          || before.vocal_offset_ms !== after.vocal_offset_ms) return after;
+    }
+    const pending = pendingSong.peek();
+    if (pending) {
+      const edit = vocalEdit(pending);
+      if (edit?.vocal_audio) introEdits.set(pending, edit);
+      else if (edit) introEdits.delete(pending);
+    }
+    const cue = currentSong.peek();
+    const entry = cue && vocalEdit(cue);
+    if (entry) mouth?.refresh(entry, sink());
+  });
+  function sampleSong() {
+    const cue = currentSong.peek();
+    if (!cue || !player?.isActivelyPlaying || isSpeakingSignal.peek()) return null;
+    const time = player.currentTime;
+    if (time >= cue.end_s) return null;
+    // Null releases control on transport stops. A vocal rest is a real zero
+    // target so the adapter eases down from the preceding vowel or live frame.
+    return mouth?.sample(time, songLyrics.peek(), useLyricTiming) ?? player.sampleAudio();
+  }
   player = new SongPlayer({
     onClock(cue,time) {
       songTime.value = time;
       const target = sink();
-      const {active: vocal, longRest: gap} = songVocalWindow(cue, time, songLyrics.peek());
-      if (aside && cue && aside.tick(time, vocal || hasInput(), player?.playbackGain ?? 0, target)) {
-        mouthActive = false;
-        return;
-      }
-      if (!cue) aside?.stop();
+      if (cue) mouth?.load(target);
+      const {active: vocal, longRest: gap} = cue && mouth ? mouth.windowAt(time, songLyrics.peek())
+        : songVocalWindow(cue, time, songLyrics.peek());
+      if (gestureTarget !== target) gestureTarget?.onPlaybackClock?.(null, 0, 0);
       const nextGesture = !cue || !cue.vocal_clip_key ? "idle" : gap ? "gap" : "sing";
-      if (nextGesture !== gesture) {
+      if (nextGesture !== gesture || target !== gestureTarget || target?.id !== gestureAdapterId) {
+        gestureTarget = target;
+        gestureAdapterId = target?.id;
         gesture = nextGesture;
         pose(cue, gesture);
       }
-      // Unity has a dedicated vocal mouth cache. For Live2D, only feed a
-      // mixed track during timed vocals so the intro does not move the mouth.
-      if (!vocal && mouthActive) target?.onAudioTick(0, 0);
-      mouthActive = vocal;
-      target?.onPlaybackClock?.(cue?.vocal_clip_key || null,time,0,cue ? {
+      if (!cue || !player?.isActivelyPlaying) {
+        aside?.stop();
+        if (cue && target?.id === "unity_stage") return;
+      } else if (aside?.tick(time, vocal || hasInput(), player.playbackGain, target)) return;
+      const clip = cue && mouth && target?.id === "unity_stage" ? mouth.unityClip : cue?.vocal_clip_key;
+      target?.onPlaybackClock?.(clip || null,time,0,cue ? {
         performance_mode:cue.mode === "full" ? "sing_full":"sing_soft",
-        emotion:songEmotion(cue),duration:cue.end_s,
+        emotion:songEmotion(cue),duration:cue.end_s,songAudio:sampleSong,
       } : undefined);
     },
-    onAudio(rms, peak, bins, rate) {
-      if (mouthActive) sink()?.onAudioTick(rms, peak, bins, rate);
-    },
     onState(cue) {
+      mouth?.dispose();
+      mouth = cue?.mode === "full" && cue.vocal_clip_key ? prepareVocalMouth(cue, introEdits.get(cue)) : undefined;
+      mouth?.load(sink());
+      lyricsRequest?.abort();
+      lyricsRequest = undefined;
+      useLyricTiming = !!cue?.has_lrc;
       aside?.dispose();
       aside = cue?.aside ? prepareSongAside(cue) : undefined;
       if (cue) cancelOutro?.();
       isSingingSignal.value = !!cue;
+      if (cue) songTime.value = cue.start_s;
       currentSong.value = cue;
       if (!cue) {
         clearPauseNotice();
@@ -337,25 +613,39 @@ export function connectSinging(sink:()=>AvatarAudioSink|null,abortSpeech:()=>voi
       }
       songLyrics.value = [];
       if (cue?.has_lrc) {
-        void apiSongs.lyrics(cue.character_id,cue.song_id).then(result=>{
-          if (currentSong.peek() !== cue) return;
-          const song = songbook.peek().find(song => song.id === cue.song_id);
+        lyricsRequest = new AbortController();
+        const {signal} = lyricsRequest;
+        void apiSongs.lyrics(cue.character_id,cue.song_id,signal).then(result=>{
+          if (signal.aborted || currentSong.peek() !== cue) return;
+          const song = activeEntry(cue, songbook.peek());
           const offset = cue.mode === "acapella" && song?.vocal_source === "manual" ? (song.vocal_offset_ms || 0) / 1000 : 0;
-          const lines = !offset ? result.lyrics : result.lyrics.map(line => ({
+          const lines = !offset ? result.lyrics ?? [] : result.lyrics.map(line => ({
             ...line, time_s: line.time_s + offset, end_s: line.end_s !== undefined ? line.end_s + offset : undefined,
             words: line.words?.map(w => ({...w, start_s: w.start_s + offset, end_s: w.end_s + offset})),
           }));
           songLyrics.value = game?.cue === cue && game.options.mode === "relay"
             ? lines.filter(line => !line.is_meta && line.text.trim() && line.time_s >= cue.start_s && line.time_s < cue.end_s)
             : lines;
-        }).catch(()=>{ if (currentSong.peek() === cue) statusNoticeSignal.value = "歌词未能读取，演唱将继续。"; });
+        }).catch(()=>{ if (!signal.aborted && currentSong.peek() === cue) statusNoticeSignal.value = "歌词未能读取，演唱将继续。"; })
+          .finally(()=>{
+            if (!signal.aborted && currentSong.peek() === cue) {
+              useLyricTiming = songLyrics.peek().some(line => !line.is_meta || isLyricRest(line));
+            }
+          });
       }
     },
     onPauseChange(paused) {
       songPaused.value = paused;
     },
     onBufferingChange(buffering) {
-      if (buffering) aside?.stop();
+      if (buffering) {
+        aside?.stop();
+        // Unity extrapolates each playback clock until an explicit stop.
+        const target = sink();
+        if (!songBuffering.peek() && currentSong.peek() && target?.id === "unity_stage") {
+          target.onPlaybackClock?.(null, 0, 0);
+        }
+      }
       songBuffering.value = buffering;
     },
     onEnd(cue,outcome,played) {
@@ -385,9 +675,18 @@ export function connectSinging(sink:()=>AvatarAudioSink|null,abortSpeech:()=>voi
     const ss = configSignal.value?.singing_settings;
     player?.setVolumes(ss?.volume ?? 0.72, ss?.acapella_volume ?? 0.55);
   });
-  const idle = isSpeakingSignal.subscribe(speaking => songIntro.speechChanged(speaking));
+  const stopOnSpeech = isSpeakingSignal.subscribe(speaking => {
+    if (speaking && (currentSong.peek() || songSettling.peek())) stopSinging("barge_in");
+  });
+  // The first edit cancels both the outro timer and an in-flight advance.
+  // Clearing the composer later must not revive that request.
+  const cancelOnInput = composerDraft.subscribe(draft => {
+    if (draft.text || draft.attachments.length) cancelOutro?.();
+  });
+  const unbindIntro = speechActiveSignal.subscribe(active => songIntro.speechChanged(active));
   return ()=>{
-    idle(); unbind(); unbindVolume(); stopSinging("switch"); player?.dispose(); player = undefined; stopSpeech = undefined;
+    cancelOnInput();
+    unbindIntro(); stopOnSpeech(); unbind(); unbindVolume(); unbindBook(); stopSinging("switch"); player?.dispose(); player = undefined; stopSpeech = undefined;
     avatar = undefined;
     ++bookRequest; songbook.value = [];
   };

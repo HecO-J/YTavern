@@ -925,26 +925,9 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
   transition: transform 160ms var(--ease-calm);
 }
 .song-more-details[open] > summary::before { transform: rotate(0deg); }
-.song-more-details::details-content {
-  overflow: clip;
-  contain: layout;
-  opacity: 1;
-}
-.song-more-details:not([open])::details-content {
-  block-size: 0;
-  opacity: 0;
-}
 @media (prefers-reduced-motion: no-preference) {
-  .song-more-details::details-content {
-    transition-property: block-size, opacity, content-visibility;
-    transition-duration: var(--dur-base, 210ms);
-    transition-timing-function: var(--ease-calm);
-    transition-behavior: allow-discrete;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .song-more-details::details-content {
-    transition: none;
+  .song-more-details[open]::details-content {
+    animation: floorEnter var(--dur-fast) var(--ease-calm);
   }
 }
 .song-more-body { padding-top:8px; }
@@ -1112,14 +1095,22 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
 
 /* Top-center adaptive Dynamic Island capsule docked cleanly below TopBar */
 .singing-bar[data-anchor="top_center"] {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 8px);
+  top:calc(var(--stage-safe-top) + 8px);
   left:50%;
   transform:translateX(-50%);
   width:min(calc(100vw - 24px), 448px);
   min-height:40px;
   padding:6px 12px 7px;
   border-radius:999px;
-  transition:width 240ms var(--ease-calm), border-radius 220ms var(--ease-calm), padding 200ms var(--ease-calm);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .singing-bar[data-anchor="top_center"].is-expanded .singing-bar-layout {
+    animation: popoverEnterDown var(--dur-base) var(--ease-calm);
+  }
+  /* Fading the layout would trap the buttons below the rail's hit area. */
+  .singing-bar[data-anchor="top_center"].is-compact-island :is(.singing-vinyl-wrap, .singing-bar-meta) {
+    animation: surfaceFadeIn var(--dur-fast) var(--ease-calm);
+  }
 }
 .singing-bar[data-anchor="top_center"].is-compact-island .singing-bar-layout {
   gap:9px;
@@ -1146,24 +1137,77 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
 }
 
 .singing-bar[data-anchor="top_left"] {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 10px);
+  top:calc(var(--stage-safe-top) + 10px);
   left:max(14px, env(safe-area-inset-left, 0px));
   width:min(calc(100vw - 28px), 372px);
 }
 .singing-bar[data-anchor="top_right"] {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 10px);
+  top:calc(var(--stage-safe-top) + 10px);
   right:max(14px, env(safe-area-inset-right, 0px));
   width:min(calc(100vw - 28px), 372px);
 }
 .singing-bar[data-anchor="bottom_left"] {
-  bottom:calc(var(--visible-bottom, 0px) + max(16px, env(safe-area-inset-bottom, 0px)));
+  bottom:max(calc(var(--visible-bottom, 0px) + 16px), var(--stage-safe-bottom));
   left:max(14px, env(safe-area-inset-left, 0px));
   width:min(calc(100vw - 28px), 372px);
 }
 .singing-bar[data-anchor="bottom_right"] {
-  bottom:calc(var(--visible-bottom, 0px) + max(64px, calc(54px + env(safe-area-inset-bottom, 0px))));
+  bottom:max(calc(var(--visible-bottom, 0px) + 64px), calc(var(--stage-safe-bottom) + 54px));
   right:max(14px, env(safe-area-inset-right, 0px));
   width:min(calc(100vw - 28px), 372px);
+}
+
+/* On narrow screens use real grid rows for growing drafts, keyboards and multiline
+   lyrics. Keep the centered transform used by the six-anchor drag handler. */
+@media (max-width: 1024px) {
+  .chat-stage-full:has(> .singing-bar[data-anchor^="top_"]) {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .chat-stage-full:has(> .singing-bar[data-anchor^="top_"]):has(> .top-banner-warn) {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+  .chat-stage-full:has(> .singing-bar[data-anchor^="bottom_"]) {
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+  .chat-stage-full:has(> .singing-bar[data-anchor^="bottom_"]):has(> .top-banner-warn) {
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+  }
+  .chat-stage-full > .singing-bar:not([data-anchor="composer"]) {
+    position: relative;
+    inset-block: auto;
+    margin-block: 8px;
+    justify-self: start;
+  }
+  .singing-bar[data-anchor^="top_"] { order: -1; }
+  .chat-stage-full > .singing-bar[data-anchor$="_right"] { justify-self: end; }
+
+  /* Reserve the composer's intrinsic height first. Allow every nested grid
+     down to the lyrics to shrink when only the visual viewport resizes. */
+  .chat-stage-full > .singing-bar:has(> .singing-bar-layout):not(.is-compact-island) {
+    align-self: stretch;
+    min-height: 0;
+  }
+  /* Keep a whole lyric line below the controls on a short portrait stage. */
+  .app-shell[data-stage-mode="3d"] .chat-stage-full > .singing-bar:has(.singing-bar-lyrics) {
+    --player-gap: clamp(0px, var(--visible-height, 100dvh) - 24rem, 6px);
+    margin-top: var(--player-gap);
+    padding-top: calc(2px + var(--player-gap));
+  }
+  .singing-bar-layout {
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .singing-bar-body:has(> .singing-bar-lyrics) {
+    align-self: stretch;
+    min-height: 0;
+  }
+  .singing-bar-lyrics {
+    max-height: calc(var(--visible-height, 100dvh) * .16);
+    grid-auto-rows: max-content;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
 }
 
 /* Drag magnetic snap ghost overlay */
@@ -1187,7 +1231,7 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
   font-size:12px;
   font-weight:600;
   opacity:0.82;
-  transition:opacity 140ms var(--ease-calm), transform 220ms var(--ease-spring-snappy), border-color 140ms var(--ease-calm), background 140ms var(--ease-calm);
+  transition:opacity 140ms var(--ease-calm), transform 220ms var(--ease-spring-snappy);
 }
 .singing-snap-zone.is-target {
   opacity:1;
@@ -1198,7 +1242,7 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
   transform:scale(1.04);
 }
 .singing-snap-zone.zone-top_center {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 8px);
+  top:calc(var(--stage-safe-top) + 8px);
   left:50%;
   transform:translateX(-50%);
   width:min(340px, 46vw);
@@ -1207,31 +1251,31 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
 }
 .singing-snap-zone.zone-top_center.is-target { transform:translateX(-50%) scale(1.04); }
 .singing-snap-zone.zone-top_left {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 10px);
+  top:calc(var(--stage-safe-top) + 10px);
   left:14px;
   width:min(220px, 34vw);
   height:48px;
 }
 .singing-snap-zone.zone-top_right {
-  top:calc(var(--visible-top, 0px) + var(--top-bar-height, 60px) + 10px);
+  top:calc(var(--stage-safe-top) + 10px);
   right:14px;
   width:min(220px, 34vw);
   height:48px;
 }
 .singing-snap-zone.zone-bottom_left {
-  bottom:calc(var(--visible-bottom, 0px) + 18px);
+  bottom:calc(var(--stage-safe-bottom) + 18px);
   left:14px;
   width:min(220px, 34vw);
   height:48px;
 }
 .singing-snap-zone.zone-bottom_right {
-  bottom:calc(var(--visible-bottom, 0px) + 64px);
+  bottom:calc(var(--stage-safe-bottom) + 64px);
   right:14px;
   width:min(220px, 34vw);
   height:48px;
 }
 .singing-snap-zone.zone-composer {
-  bottom:calc(var(--visible-bottom, 0px) + 116px);
+  bottom:calc(var(--stage-safe-bottom) + 116px);
   left:50%;
   transform:translateX(-50%);
   width:min(420px, 56vw);
@@ -1288,6 +1332,8 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
   margin-right:3px; font-variant-numeric:tabular-nums; white-space:nowrap;
 }
 .singing-bar-btn {
+  position: relative;
+  z-index: 3;
   padding:3px 9px; min-height:26px; font-size:11.5px; border-radius:999px;
   flex-shrink:0;
   border:1px solid var(--border-hairline);
@@ -1325,7 +1371,24 @@ html[data-desktop-mode="mini"] .app-shell:has(> .avatar-quick-dock) .chat-track 
 .singing-bar .ktv-countdown { display:inline-flex; align-items:center; gap:3px; margin-left:4px; vertical-align:middle; overflow:visible; flex-shrink:0; }
 .singing-bar .ktv-dot { display:inline-block; width:5px; height:5px; border-radius:50%; background:var(--border-strong); }
 .singing-bar .ktv-dot.active { background:var(--accent-primary); }
+/* Keep the 2.5–4px track and let its transparent hit area extend past the
+   rounded edge. Controls retain priority wherever the two targets overlap. */
+.singing-bar:has(> .singing-bar-rail) {
+  overflow: clip;
+  overflow-clip-margin: 12px;
+}
+.singing-bar[data-anchor="composer"]:has(> .singing-bar-rail) { margin-bottom: 10px; }
+.singing-bar-rail::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  min-height: 24px;
+}
 .singing-bar-rail {
+  z-index: 1;
+  touch-action: none;
   position:absolute; left:12px; right:12px; bottom:5px; height:4px;
   border-radius:999px;
   background:var(--border-hairline); cursor:pointer;

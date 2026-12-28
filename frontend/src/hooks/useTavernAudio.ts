@@ -1,17 +1,30 @@
+import { computed } from "@preact/signals";
 import { useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import { AudioQueuePlayer } from "../services/audioQueue";
 import { playbackClient } from "../services/api";
 import { requestJson } from "../services/apiHttp";
 import { stopSinging } from "../services/singingControls";
-import { activeCharacterSignal, activeSegmentSignal, isSpeakingSignal, mascotStateHintSignal,
+import { activeCharacterSignal, activeSegmentSignal, avatarManifestsSignal, configSignal, isSpeakingSignal, mascotStateHintSignal,
   pendingSpeechSignal, speechGapSignal, statusNoticeSignal } from "../state/appStore";
 import type { AvatarStateEventData, SpeechPerformance } from "../types/avatar";
 
 export interface AvatarAudioSink {
+  readonly id?: string;
+  readonly actualAdapterId?: string;
   onStateEvent: (evt: AvatarStateEventData) => void;
   onAudioTick: (rms: number, peak: number, freqBins?: Uint8Array, sampleRate?: number) => void;
   onPlaybackClock?: (clip: string | null, time: number, rms: number, delivery?: SpeechPerformance) => void;
 }
+
+// Match the stage's remembered / recommended / first available model. The
+// catalog is consulted only when it or the theme changes, never per frame.
+const needsSpeechSpectrum = computed(() => {
+  const theme = configSignal.value?.theme_settings;
+  const id = theme?.live2d_manifest_id || theme?.avatar_manifest_id;
+  const models = avatarManifestsSignal.value.filter(m => m.available && m.adapter_id === "live2d_web");
+  const selected = models.find(m => m.id === id) ?? models.find(m => m.recommended) ?? models[0];
+  return !!selected?.live2d_meta?.speech_spectrum;
+});
 
 let presenceSequence = 0;
 
@@ -48,6 +61,15 @@ export function useTavernAudio() {
     () =>
       new AudioQueuePlayer({
         onAbort: () => stopSinging(),
+        meterMode: () => {
+          const adapter = avatarAdapterHookRef.current.current;
+          if ((adapter?.actualAdapterId ?? adapter?.id) === "live2d_web") {
+            return needsSpeechSpectrum.peek() ? "spectrum" : "rms";
+          }
+          return mascotImgRef.current ? "rms" : "off";
+        },
+        // Unity consumes RMS on its 125 ms clock. Its RAF audio tick is a no-op.
+        needsClockRms: () => avatarAdapterHookRef.current.current?.id === "unity_stage",
         onPendingSpeechChange: (waiting, played) => {
           speechGapSignal.value = waiting && !!played;
           pendingSpeechSignal.value = waiting;
@@ -94,5 +116,10 @@ export function useTavernAudio() {
 
   useEffect(() => () => audioPlayer.dispose(), [audioPlayer]);
 
-  return { audioPlayer, mascotImgRef, avatarAdapterHookRef };
+  const stops = useMemo(() => ({
+    stopSpeechOnly: () => audioPlayer.stopSpeechOnly(),
+    stopAudition: () => audioPlayer.stopAudition(),
+    stopAllMedia: () => audioPlayer.stopAllMedia(),
+  }), [audioPlayer]);
+  return { audioPlayer, mascotImgRef, avatarAdapterHookRef, ...stops };
 }

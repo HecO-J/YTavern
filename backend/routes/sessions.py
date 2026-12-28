@@ -16,14 +16,14 @@ from backend.services.prompt_service import (
     create_session_with_greeting,
     strip_director_tags_for_display,
 )
-from backend.services.runtime import AppRuntime
+from backend.services.runtime import AppRuntime, character_snapshot
 from backend.storage.audio_export import AudioExportError
 from backend.storage.export_api import (
     export_audio_and_srt,
     export_session_jsonl,
     export_session_markdown,
 )
-from backend.storage.repositories.session_repo import BranchNotFound, CheckpointReadOnly, LibraryConflict
+from backend.storage.repositories.session_repo import ActiveBranchChanged, BranchNotFound, CheckpointReadOnly, LibraryConflict
 from backend.storage.repositories.primary_timeline import PrimaryTimelineConflict
 
 router = APIRouter(prefix="/api", tags=["sessions"])
@@ -39,7 +39,7 @@ def branch_write_errors():
         yield
     except BranchNotFound as exc:
         raise HTTPException(status_code=404, detail=exc.args[0]) from exc
-    except (CheckpointReadOnly, PrimaryTimelineConflict, LibraryConflict) as exc:
+    except (ActiveBranchChanged, CheckpointReadOnly, PrimaryTimelineConflict, LibraryConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -84,19 +84,28 @@ class PatchMessageReq(BaseModel):
     raw_content: Optional[str] = None
     thought_text: Optional[str] = None
     is_hidden: Optional[bool] = None
+    expected_swipe_id: Optional[str] = None
+    expected_text: Optional[str] = None
+    expected_thought: Optional[str] = None
 
 
 @router.get("/sessions")
-def list_sessions(request: Request, ensure_default: int = 1, character_id: Optional[str] = None) -> Dict[str, Any]:
+def list_sessions(request: Request, ensure_default: int = 1, character_id: Optional[str] = None,
+                  all_characters: Optional[bool] = None) -> Dict[str, Any]:
     rt = _rt(request)
-    selected = rt.active_pack.id if character_id is None else character_id
-    rows = rt.sessions.list_sessions(None if selected == "all" else selected)
-    if selected != rt.active_pack.id:
+    pack, epoch = character_snapshot(rt)
+    selected = pack.id if character_id is None else character_id
+    # Keep the old explicit sentinel for clients without the flag. An installed
+    # legacy pack called "all" must never expand its own default query.
+    across = all_characters if all_characters is not None else character_id == "all" and pack.id != "all"
+    rows = rt.sessions.list_sessions(None if across else selected)
+    if across or selected != pack.id:
         from backend.core.character_pack import list_character_packs
         visible = {pack.id for pack in list_character_packs()}
-        rows = [row for row in rows if (row.get("character_id") or rt.active_pack.id) in visible]
-    if not rows and ensure_default and selected == rt.active_pack.id:
-        create_session_with_greeting(rt, character_id=selected, ensure_default=True)
+        rows = [row for row in rows if (row.get("character_id") or pack.id) in visible]
+    if not rows and ensure_default and not across and selected == pack.id:
+        create_session_with_greeting(rt, character_id=selected, ensure_default=True, expected_pack=pack,
+                                     expected_character_epoch=epoch)
         rows = rt.sessions.list_sessions(selected)
     return {"sessions": rows}
 
@@ -104,16 +113,20 @@ def list_sessions(request: Request, ensure_default: int = 1, character_id: Optio
 @router.post("/sessions")
 def create_session(request: Request, body: CreateSessionReq) -> Dict[str, Any]:
     rt = _rt(request)
-    if body.character_id and body.character_id != rt.active_pack.id:
+    pack, epoch = character_snapshot(rt)
+    if body.character_id and body.character_id != pack.id:
         raise HTTPException(status_code=409, detail="请先切换到对应的角色包")
-    created = create_session_with_greeting(
-        rt,
-        title=body.title,
-        character_id=body.character_id,
-        persona_id=body.persona_id,
-        preset_id=body.preset_id,
-        profile_id=body.profile_id,
-    )
+    with branch_write_errors():
+        created = create_session_with_greeting(
+            rt,
+            title=body.title,
+            character_id=body.character_id,
+            persona_id=body.persona_id,
+            preset_id=body.preset_id,
+            profile_id=body.profile_id,
+            expected_pack=pack,
+            expected_character_epoch=epoch,
+        )
     return get_session_detail(request, created["session_id"])
 
 
@@ -290,11 +303,14 @@ def edit_message(request: Request, message_id: str, body: PatchMessageReq) -> Di
             raw_content=body.raw_content,
             thought_text=body.thought_text,
             is_hidden=body.is_hidden,
+            expected_swipe_id=body.expected_swipe_id,
+            expected_text=body.expected_text,
+            expected_thought=body.expected_thought,
             strip_fn=lambda t: strip_director_tags_for_display(t, strip_stage_actions=False)[0],
         )
     if sid is None:
         raise HTTPException(status_code=404, detail="消息不存在")
-    if body.model_dump(exclude_none=True):
+    if any(value is not None for value in (body.raw_content, body.thought_text, body.is_hidden)):
         rt.memory.invalidate_sticky_cache(sid)
     return {"ok": True}
 
@@ -341,14 +357,16 @@ def export_session_route(
     fmt = format.lower().strip()
     name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id)[:96]
     if fmt == "jsonl":
-        content = export_session_jsonl(rt.db, session_id, target_br)
+        with branch_write_errors():
+            content = export_session_jsonl(rt.db, session_id, target_br)
         return Response(
             content=content.encode("utf-8"),
             media_type="application/x-ndjson; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="YTavern_{name}.jsonl"'},
         )
     if fmt in ("md", "markdown"):
-        content = export_session_markdown(rt.db, session_id, target_br)
+        with branch_write_errors():
+            content = export_session_markdown(rt.db, session_id, target_br)
         return Response(
             content=content.encode("utf-8"),
             media_type="text/markdown; charset=utf-8",
@@ -356,7 +374,8 @@ def export_session_route(
         )
     if fmt in _AUDIO_FORMATS:
         try:
-            result = export_audio_and_srt(rt.db, session_id, target_br, message_id=message_id, cancel=cancel)
+            with branch_write_errors():
+                result = export_audio_and_srt(rt.db, session_id, target_br, message_id=message_id, cancel=cancel)
             if request.scope.get("tavern_remote_listener") or request.scope.get("tavern_remote_device") is not None:
                 result.pop("wav_path", None)
                 result.pop("srt_path", None)

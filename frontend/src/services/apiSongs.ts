@@ -14,6 +14,7 @@ export interface SongEntry {
   kind: "song" | "hum_clip";
   full_audio: string;
   vocal_audio: string;
+  vocal_revision?: string;
   vocal_source?: "none" | "separated" | "manual";
   vocal_offset_ms?: number;
   vocal_dereverbed?: boolean;
@@ -22,6 +23,7 @@ export interface SongEntry {
   instrumental_duration_s?: number;
   separator_model?: string;
   lrc_file: string;
+  plain_draft?: boolean;
   lyrics_mode?: "none" | "line" | "word";
   lyrics_source?: "none" | "imported" | "asr" | "aligned" | "edited";
   mouth_cache?: string;
@@ -41,12 +43,31 @@ export interface SongCuePayload {
   aside?: {text:string; start_s:number; end_s:number};
   /** Non-overlapping voiced intervals on the full song clock, already aligned by the server. */
   vocal_phrases?: [number, number][];
+  vocal_offset_ms?: number;
+  vocal_audio?: string;
+  vocal_revision?: string;
   spontaneous?: boolean;
   emotion?: string;
   gain_db?: number;
   cue_id: string; character_id: string; session_id: string; branch_id: string; playback_client: string;
   song_id: string; title: string; mode: SongMode; audio_url: string; vocal_clip_key: string;
   start_s: number; end_s: number; has_lrc: boolean; turn_id: number; intro_seg_indices: number[];
+}
+
+export interface VocalMouth {
+  /** Unsigned 8-bit jaw levels on the original vocal timeline. */
+  levels: number[];
+  /** Signed, interleaved form / pucker / tongue samples, three per jaw level. */
+  shapes?: Int8Array;
+  fps: number;
+  offset_ms: number;
+  /** Already aligned to the mix, including for local previews. */
+  vocal_phrases?: [number,number][] | null;
+}
+
+export interface VocalTiming {
+  offset_ms: number;
+  stem_phrases?: [number,number][] | null;
 }
 
 export interface LrcWord {
@@ -69,6 +90,22 @@ export interface LyricsPayload {
   raw_text?: string;
   lyrics_mode?: "none" | "line" | "word";
   has_backup?: boolean;
+}
+
+export interface AlignmentResult {
+  align_queued?: boolean;
+  align_error?: string;
+  error?: string;
+}
+
+export function alignmentFailure(result: AlignmentResult) {
+  return result.align_error || result.error || (result.align_queued === true ? "" : "对轴任务未被接受，请稍后重试。");
+}
+
+export interface LyricsSaveResult extends AlignmentResult {
+  song: SongEntry;
+  queued_align: boolean;
+  lyrics_saved?: boolean;
 }
 
 export interface InstallStatus {
@@ -125,6 +162,46 @@ function json<T>(character: string, path: string, method: string, data: unknown,
   return requestJson<T>(url(character, path), {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(data), signal});
 }
 
+// A deadline covers both response headers and body decoding, even on a bridge
+// that ignores fetch cancellation. Track changes cancel the same operation.
+async function playbackJson<T>(path: string, parent: AbortSignal, timeoutMs: number) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const cancelled = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(new Error("播放数据请求已取消或超时")), {once:true});
+  });
+  parent.addEventListener("abort", cancel, {once:true});
+  if (parent.aborted) cancel();
+  const timer = setTimeout(cancel, timeoutMs);
+  try {
+    return await Promise.race([cancelled, requestJson<T>(path, {signal:controller.signal, cache:"no-store"})]);
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", cancel);
+  }
+}
+
+async function fetchSongMouthCurve(character: string, id: string, signal: AbortSignal): Promise<VocalMouth> {
+  const path = url(character, songPath(id) + "/vocal-mouth");
+  const {shapes_b64, ...curve} = await playbackJson<VocalMouth & {shapes_b64?:string}>(path, signal, 5000);
+  if (shapes_b64 && shapes_b64.length === curve.levels?.length * 4) {
+    try {
+      const bytes = atob(shapes_b64);
+      if (bytes.length === curve.levels.length * 3) curve.shapes = Int8Array.from(bytes, c => c.charCodeAt(0));
+    } catch { /* An older or malformed shape channel can still use the jaw. */ }
+  }
+  return curve;
+}
+
+async function installStatus(tool: "separation" | "lyrics", signal?: AbortSignal): Promise<InstallStatus> {
+  try {
+    return await requestJson<InstallStatus>(`/api/songs/${tool}/install`, {signal, headers: {"X-Tavern-Install": "1"}});
+  } catch (error) {
+    if ((error as {status?: number})?.status === 403) return {state: "local_required"};
+    throw error;
+  }
+}
+
 export const apiSongs = {
   list: (character: string) => requestJson<{songs: SongEntry[]}>(url(character, "")),
   upload: (character: string, file: File, kind: SongEntry["kind"]) => {
@@ -133,10 +210,10 @@ export const apiSongs = {
     body.append("kind", kind);
     return requestJson<SongEntry>(url(character, "/upload"), {method: "POST", body});
   },
-  batchUpload: (character: string, files: File[], kind: SongEntry["kind"] = "song", overwriteLrc = false) => {
+  batchUpload: (character: string, files: File[], kind: SongEntry["kind"] = "song", overwriteLrc?: boolean) => {
     const body = new FormData();
     body.append("kind", kind);
-    if (overwriteLrc) body.append("overwrite_lrc", "true");
+    if (overwriteLrc !== undefined) body.append("overwrite_lrc", String(overwriteLrc));
     for (const f of files) body.append("files", f);
     return requestJson<BatchUploadResult>(url(character, "/batch_upload"), {method: "POST", body});
   },
@@ -164,20 +241,26 @@ export const apiSongs = {
     requestJson<SongEntry & {confidence: number}>(url(character, songPath(id) + "/align_vocal_offset"), {method: "POST"}),
   edit: (character: string, id: string, patch: SongEdit) => json<SongEntry>(character, songPath(id), "PATCH", patch),
   remove: (character: string, id: string) => requestJson<{ok: boolean}>(url(character, songPath(id)), {method: "DELETE"}),
-  lyrics: (character: string, id: string) => requestJson<LyricsPayload>(url(character, songPath(id) + "/lyrics")),
+  lyrics: (character: string, id: string, signal?: AbortSignal) => {
+    const path = url(character, songPath(id) + "/lyrics");
+    return signal ? playbackJson<LyricsPayload>(path, signal, 1500) : requestJson<LyricsPayload>(path);
+  },
+  vocalMouth: fetchSongMouthCurve,
+  vocalTiming: (character: string, id: string, signal: AbortSignal) =>
+    playbackJson<VocalTiming>(url(character, songPath(id) + "/vocal-mouth") + "&timing_only=true", signal, 1500),
   editLyrics: (character: string, id: string, payload: {
     text: string;
     align?: boolean;
     prefer_cpu?: boolean;
     pause_tts_for_gpu?: boolean;
     audio_source?: "auto" | "vocal" | "full";
-  }) => json<{song: SongEntry; queued_align: boolean}>(character, songPath(id) + "/lyrics/edit", "POST", payload),
+  }) => json<LyricsSaveResult>(character, songPath(id) + "/lyrics/edit", "POST", payload),
   restoreLyrics: (character: string, id: string) =>
     requestJson<SongEntry>(url(character, songPath(id) + "/lyrics/restore"), {method: "POST"}),
   transcribe: (character: string, id: string, opts: {prefer_cpu?: boolean; pause_tts_for_gpu?: boolean; audio_source?: "auto" | "vocal" | "full"} = {}) =>
     json<Omit<SeparationStatus, "installation">>(character, songPath(id) + "/transcribe", "POST", opts),
   alignLyrics: (character: string, id: string, opts: {prefer_cpu?: boolean; pause_tts_for_gpu?: boolean; audio_source?: "auto" | "vocal" | "full"} = {}) =>
-    json<Omit<SeparationStatus, "installation">>(character, songPath(id) + "/align", "POST", opts),
+    json<AlignmentResult>(character, songPath(id) + "/align", "POST", opts),
   dereverb: (character: string, id: string, opts: {prefer_cpu?: boolean; overwrite?: boolean; pause_tts_for_gpu?: boolean} = {}) =>
     json<Omit<SeparationStatus, "installation">>(character, songPath(id) + "/dereverb", "POST", opts),
   restoreVocal: (character: string, id: string) =>
@@ -192,11 +275,7 @@ export const apiSongs = {
     let latest = status;
     if (!status.runtime_installed || status.upgrade_available || status.dereverb_installed === false) {
       if (local) {
-        try {
-          installation = await requestJson<InstallStatus>("/api/songs/separation/install", {signal, headers: {"X-Tavern-Install": "1"}});
-        } catch {
-          installation = {state: "local_required"};
-        }
+        installation = await installStatus("separation", signal);
       } else {
         installation = {state: "local_required"};
       }
@@ -206,11 +285,7 @@ export const apiSongs = {
     }
     let lyrics_installation: InstallStatus = latest.lyrics_installed ? {state: "ready"} : {state: local ? "idle" : "local_required"};
     if (latest.lyrics_installed === false && local) {
-      try {
-        lyrics_installation = await requestJson<InstallStatus>("/api/songs/lyrics/install", {signal, headers: {"X-Tavern-Install": "1"}});
-      } catch {
-        lyrics_installation = {state: "local_required"};
-      }
+      lyrics_installation = await installStatus("lyrics", signal);
     }
     return {...latest, installation, lyrics_installation};
   },

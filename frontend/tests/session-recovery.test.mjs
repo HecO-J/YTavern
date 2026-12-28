@@ -44,6 +44,9 @@ test("only explicitly selected temporary chats can enter the bin, then be restor
     }
   }});
   assert.match(await page.getByRole("button",{name:"切换对话"}).innerText(), /主陪伴/);
+  const key = 'ytavern.draft.["sample","trial"]';
+  const draft = JSON.stringify({text:"待发草稿", attachments:[{id:"file", kind:"text", name:"笔记.txt"}]});
+  await page.evaluate(([key,draft])=>localStorage.setItem(key,draft), [key,draft]);
   await page.locator(".top-settings").click();
   await selectSettingsTab(page,"sessions");
   const area = page.locator(".session-library");
@@ -54,10 +57,41 @@ test("only explicitly selected temporary chats can enter the bin, then be restor
   assert.deepEqual(writes,[]);
   await btn("确认移入").click();
   await area.getByRole("checkbox").waitFor({state:"detached"});
+  assert.equal(await page.evaluate(key=>localStorage.getItem(key), key), draft);
   await btn("回收站").click();
   await btn("恢复").click();
   await t.waitFor(()=>assert.deepEqual(writes,[
     ["DELETE","/api/sessions/test/batch",{character_id:"sample", session_ids:["trial"]}],
     ["POST","/api/sessions/test/restore",{character_id:"sample",session_id:trial.id}],
   ]));
+  await btn("全部 (3)").waitFor();
+  assert.equal(await page.evaluate(key=>localStorage.getItem(key), key), draft);
+});
+
+test("a draft in the bin survives a failed purge and is cleared after permanent deletion", async t => {
+  let attempts = 0;
+  const page = await openApp(t, {api(url, req) {
+    if (url.pathname === "/api/sessions") return {json:{sessions:[main]}};
+    if (url.pathname === "/api/sessions/first") return {json:{session:main,messages:[],branches:[]}};
+    if (url.pathname === "/api/sessions/test/trash") {
+      if (req.method() === "DELETE") return ++attempts === 1 ? {status:409,json:{}} : {json:{ok:true}};
+      return {json:{sessions:attempts < 2 ? [trial] : []}};
+    }
+  }});
+  const key = 'ytavern.draft.["sample","trial"]';
+  await page.evaluate(key=>localStorage.setItem(key, JSON.stringify({text:"草稿", attachments:[]})), key);
+  await page.locator(".top-settings").click();
+  await selectSettingsTab(page, "sessions");
+  const btn = name => page.locator(".session-library").getByRole("button", {name,exact:true});
+  await btn("回收站").click();
+  for (const i of [1,2]) {
+    await btn("永久删除").click();
+    await btn("确认删除").click();
+    await t.waitFor(()=>assert.equal(attempts, i));
+    if (i === 1) {
+      await btn("永久删除").waitFor();
+      assert.ok(await page.evaluate(key=>localStorage.getItem(key), key));
+    }
+  }
+  await t.waitFor(async () => assert.equal(await page.evaluate(key=>localStorage.getItem(key), key), null));
 });

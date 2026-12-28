@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from backend.storage.repositories.playback import has_pending_playback
 from backend.storage.repositories.library_schema import library_revision
-from backend.storage.repositories.promise_delivery import PRIMARY_PROMISE_SCOPE
+from backend.storage.repositories.promise_delivery import PRIMARY_PROMISE_SCOPE, consolidate_promises
 from backend.storage.repositories.memory_v2_repo import validate_protected_profile
 from backend.storage.repositories.recall_turns import signature
 
@@ -397,19 +397,16 @@ class SleepRepository:
                 else:
                     self._insert(c, "core_profile_slots", dict(slot, character_id=char, created_at=now, updated_at=now))
             validate_protected_profile(c, char)
-            for promise in plan["promises"]:
-                if not c.execute("SELECT 1 FROM open_promises WHERE character_id=? AND session_id=? "
-                                 "AND content=? AND julianday(trigger_at)=julianday(?)",
-                                 (char,snap.session,promise["content"],promise["trigger_at"])).fetchone():
-                    self._insert(c, "open_promises", dict(promise, character_id=char, session_id=snap.session,
-                                                         created_at=now, updated_at=now))
-            for rid in plan["resolved"]:
-                c.execute("UPDATE open_promises SET status='resolved',updated_at=? WHERE id=? AND character_id=? "
-                          "AND session_id IN ('',?) AND status IN ('pending','notified')", (now,rid,char,snap.session))
+            consolidate_promises(c, snap, plan, now)
             archived = c.execute("""UPDATE memory_items SET is_archived_dormant=1,updated_at=? WHERE character_id=?
                 AND source_type='live' AND category='one_off_event' AND importance<=2 AND recall_count=0
                 AND user_locked=0 AND is_archived_dormant=0 AND julianday(COALESCE(NULLIF(source_date,''),created_at))
-                < julianday(?) RETURNING id""", (now,char,archive_before))
+                < julianday(?) AND NOT EXISTS (
+                    SELECT 1 FROM memory_edits e WHERE e.character_id=memory_items.character_id
+                    AND e.kind='live' AND e.record_id=memory_items.id
+                    AND julianday(e.created_at)>julianday(?,'-14 days')
+                    AND json_extract(e.before_json,'$.restored_dormant')=1)
+                RETURNING id""", (now,char,archive_before,now))
             changed_ids.update(r[0] for r in archived)
             snap.guards.commit(c, char, now, snap.session, snap.branch)
             fields = plan["state"].copy()

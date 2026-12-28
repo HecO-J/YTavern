@@ -32,6 +32,32 @@ function uploaded(name) {
   return {json:{id:name, name, kind:"text", mime:"text/plain", size:6, url:"/api/uploads/" + name}};
 }
 
+test("saving a scene note locks only that conversation and releases the editor on failure", async t => {
+  const {page, select} = await openConversations(t);
+  const pending = Promise.withResolvers();
+  t.after(() => pending.resolve());
+  await page.route("**/api/sessions/one", async route => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    await pending.promise;
+    await route.fulfill({status:503, json:{}});
+  });
+  await page.locator("#composer-fn-trigger").click();
+  await page.getByRole("menuitemcheckbox", {name:/场景导演便签/}).click();
+  const note = page.locator(".author-note-bar input");
+  const save = page.locator(".author-note-bar button");
+  await note.fill("保留的文本");
+  const saving = page.waitForRequest(r => r.method() === "PATCH" && r.url().endsWith("/sessions/one"));
+  await save.click();
+  await saving;
+  assert.equal(await note.isEditable(), false);
+  assert.equal(await save.isEnabled(), false);
+  pending.resolve();
+  await t.waitFor(async () => assert.ok(await note.isEditable() && await save.isEnabled()));
+  assert.equal(await note.inputValue(), "保留的文本");
+  await select("第二段");
+  assert.equal(await note.inputValue(), "");
+});
+
 test("an existing profile can resume and clear its old draft without resurrecting it on reload", async t => {
   const {page, input} = await openConversations(t, {init: () => {
     if (sessionStorage.getItem("seeded")) return;
@@ -41,7 +67,8 @@ test("an existing profile can resume and clear its old draft without resurrectin
   }});
   await t.waitFor(async () => assert.equal(await input.inputValue(), "原来的草稿"));
   await input.fill("更新后的草稿");
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ytavern.draft.["sample","two"]'))?.text), "更新后的草稿");
+  await t.waitFor(async () => assert.equal(await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('ytavern.draft.["sample","two"]'))?.text), "更新后的草稿"));
   await input.fill("");
   await page.reload();
   await t.waitFor(async () => assert.equal(await page.getByRole("button", {name:"切换对话"}).innerText(), "第二段"));

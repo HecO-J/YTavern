@@ -2,14 +2,18 @@ import { uiError } from "../../utils/uiError";
 import type { AssetWrite } from "../../hooks/useAssetDraft";
 import type { CharacterCard, WorldInfoEntry } from "../../types";
 import { api } from "../../services/api";
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import { activeCharacterSignal, captureCharacterContext, characterDisplayName, charactersSignal, switchingCharacterSignal } from "../../state/appStore";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { activeCharacterSignal, activeSessionSignal, captureCharacterContext, characterDisplayName, charactersSignal, switchingCharacterSignal } from "../../state/appStore";
+import { DeferredRows } from "../DeferredRows";
 import { UnsavedChanges, type PendingChange } from "./UnsavedChanges";
 
 interface CardTabProps {
   readOnly?: boolean;
   card: CharacterCard | null;
-  savedCard: CharacterCard | null;
+  dirtyCard: boolean;
+  saveCardDraft: () => Promise<boolean>;
+  conflict: CharacterCard | null;
+  resolveConflict: (keepLocal: boolean) => void;
   voiceLoading?: boolean;
   setCard: (next: CharacterCard) => void;
   discardDraft: () => void;
@@ -18,6 +22,7 @@ interface CardTabProps {
   replacing: boolean;
   flashStatus: (msg: string) => void;
   onSwitchCharacter: (id: string) => Promise<void>;
+  onStartChat?: () => void;
   switchNotice?: string;
 }
 
@@ -26,21 +31,29 @@ export function CardTab(props: CardTabProps) {
   const busy = switchingCharacterSignal.value;
   const [switchError, setSwitchError] = useState("");
   const [pending, setPending] = useState<PendingChange | null>(null);
-  function requestSwitch(id: string) {
+  function requestSwitch(id: string, createdName?: string) {
     if (busy || props.cardBusy || !active || id === active.id) return;
     const card = props.card;
-    const target = charactersSignal.peek().find(pack => pack.id === id);
-    if (!target) return;
+    const name = createdName || charactersSignal.peek().find(pack => pack.id === id)?.display_name;
+    if (!name) return;
     setSwitchError("");
     const proceed = () => {
-      void props.onSwitchCharacter(id).catch(error =>
+      void props.onSwitchCharacter(id).then(() => {
+        if (!createdName || activeCharacterSignal.peek()?.id !== id || activeSessionSignal.peek()?.character_id !== id) return;
+        requestAnimationFrame(() => {
+          if (activeCharacterSignal.peek()?.id !== id || switchingCharacterSignal.peek()) return;
+          if (props.onStartChat) props.onStartChat();
+          else document.querySelector("dialog.apple-settings-dialog[open]")?.dispatchEvent(new Event("cancel", {cancelable:true}));
+          requestAnimationFrame(() => document.getElementById("chat-composer-input")?.focus());
+        });
+      }).catch(error =>
         setSwitchError(uiError(`切换失败，当前仍为${active.display_name}。`, error)));
     };
-    if (!props.readOnly && card && card !== props.savedCard && JSON.stringify(card.data) !== JSON.stringify(props.savedCard?.data)) {
+    if (!props.readOnly && card && props.dirtyCard) {
       setPending({
-        message: `即将切换到「${target.display_name}」。要保存对「${active.display_name}」角色档案的修改吗？`,
+        message: `即将切换到「${name}」。要保存对「${active.display_name}」角色档案的修改吗？`,
         saveLabel: "保存并切换",
-        save: () => props.writeCard(() => api.saveCharacter(card, active.id), "角色档案已保存", "保存角色档案失败，请重试。"),
+        save: props.saveCardDraft,
         discard: props.discardDraft,
         proceed,
       });
@@ -69,7 +82,7 @@ export function CardTab(props: CardTabProps) {
         <div class="remote-locked-notice" role="status">
           当前设备可切换角色。编辑、导入或导出角色档案请在电脑端操作。
         </div>
-      ) : props.card?.data && <CardEditor {...props} />}
+      ) : props.card?.data && <CardEditor {...props} startChat={requestSwitch} />}
       {!props.readOnly && pending && <UnsavedChanges change={pending} close={() => setPending(null)} />}
     </>
   );
@@ -107,13 +120,14 @@ function ReplaceDialog({action, dirty, close, replace, create}: {
 
 function EmbeddedBook({book, change}: {book: NonNullable<CharacterCard["data"]["character_book"]>; change: (value: typeof book) => void}) {
   const entries = book.entries;
-  if (!entries || typeof entries !== "object") return null;
-  const rows = Object.entries(entries).filter(([, e]) => e && typeof e === "object") as [string, WorldInfoEntry][];
-  if (!rows.length) return null;
-  return <details>
+  const [expanded, setExpanded] = useState(false);
+  const rows = useMemo(() => !entries || typeof entries !== "object" ? [] :
+    Object.entries(entries).filter(([, e]) => e && typeof e === "object") as [string, WorldInfoEntry][], [entries]);
+  if (!rows.length || !entries || typeof entries !== "object") return null;
+  return <details onToggle={e => setExpanded(e.currentTarget.open)}>
     <summary>档案内的世界书（{rows.length}）</summary>
     <p class="panel-note">这些条目和「世界设定」页的内容分别匹配。可在提示词预览中核对本轮命中。</p>
-    {rows.map(([key, entry], index) => {
+    {expanded && <div style={{"--record-height": "176px"}}><DeferredRows rows={rows} render={([key, entry], index) => {
       const update = (patch: Partial<WorldInfoEntry>) => {
         const next = {...entry, ...patch};
         change({...book, entries: Array.isArray(entries)
@@ -127,15 +141,53 @@ function EmbeddedBook({book, change}: {book: NonNullable<CharacterCard["data"]["
           <textarea rows={3} value={String(entry.content ?? "")} onInput={e => update({content: e.currentTarget.value})} />
         </label>
       </div>;
-    })}
+    }} /></div>}
   </details>;
 }
 
-function CardEditor(props: CardTabProps) {
+type CreatedCharacter = {id:string; display_name:string; png:boolean; greeting?:string};
+
+function CharacterCheck({created}:{created:CreatedCharacter}) {
+  const pack = charactersSignal.value.find(row=>row.id===created.id);
+  return <details>
+    <summary>快速检查（可跳过）</summary>
+    <p>立绘沿用模板。{created.png ? "导入的 PNG 用作封面。" : "切换后可在角色外观中调整。"}</p>
+    <p>{pack?.has_lora || pack?.has_gsv ? "已找到角色音色，可到语音设置试听。" :
+      pack ? "尚未发现专属音色，可先用文字聊天。" : "声音待核对，切换后可到语音设置试听。"}</p>
+    <p>开场白　{created.greeting === undefined ? "切换后可在角色档案中核对。" :
+      created.greeting || "文件中没有开场白，切换后可在角色档案中补充。"}</p>
+  </details>;
+}
+
+function ConflictComparison({card, server}: {card: CharacterCard; server: CharacterCard}) {
+  const fields = Array.from(new Set([...Object.keys(card.data), ...Object.keys(server.data)]));
+  const [selected, select] = useState(() => fields.find(key => card.data[key] !== server.data[key]) ?? fields[0]);
+  const field = fields.includes(selected) ? selected : fields[0];
+  const localValue = card.data[field], remoteValue = server.data[field];
+  const format = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? "（无此字段）";
+  const local = useMemo(() => format(localValue), [localValue]);
+  const remote = useMemo(() => format(remoteValue), [remoteValue]);
+  return <>
+    <label class="field-label">比较档案字段
+      <select value={field} onChange={e => select(e.currentTarget.value)}>
+        {fields.map(key => <option key={key} value={key}>{key}</option>)}
+      </select>
+    </label>
+    <div class="form-grid">
+      <label class="field-label">本地草稿<textarea readOnly rows={7} value={local} /></label>
+      <label class="field-label">服务器版本<textarea readOnly rows={7} value={remote} /></label>
+    </div>
+  </>;
+}
+
+function CardEditor(props: CardTabProps & {startChat:(id:string, name:string)=>void}) {
   const { card, setCard, writeCard, cardBusy, flashStatus } = props;
   const [checkingPng, setCheckingPng] = useState(false);
   const [replacement, setReplacement] = useState<Replacement | null>(null);
-  const [created, setCreated] = useState("");
+  const [created, setCreated] = useState<CreatedCharacter>();
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const createPicker = useRef<HTMLInputElement>(null);
   const currentPack = captureCharacterContext();
   if (!card) return null;
   const active = activeCharacterSignal.value;
@@ -159,7 +211,7 @@ function CardEditor(props: CardTabProps) {
 
   const altGreetings = card.data.alternate_greetings || [];
   const revision = card._meta?.revision;
-  const dirty = card !== props.savedCard && JSON.stringify(card.data) !== JSON.stringify(props.savedCard?.data);
+  const dirty = props.dirtyCard;
   async function replaceCurrent() {
     if (!replacement || (dirty && replacement !== "reload") || !currentPack()) return;
     setReplacement(null);
@@ -171,27 +223,85 @@ function CardEditor(props: CardTabProps) {
     }, "已载入角色档案。", "未能载入档案，请检查文件和可用空间。", true);
     if (done) await refreshCover();
   }
-  async function createCharacter() {
-    if (!replacement || typeof replacement === "string" || !currentPack()) return;
-    setReplacement(null);
-    setCheckingPng(true);
+  async function refreshCharacters(id:string) {
+    if (!currentPack()) return;
+    setCreating(true);
     try {
-      const result = await api.importSeparateCharacter(replacement, active?.id);
-      if (!currentPack()) return;
-      setCreated("已新建「" + result.display_name + "」，请选择上方的角色包切换。");
       const list = await api.listCharacters();
-      if (currentPack()) charactersSignal.value = list.characters;
+      if (!currentPack()) return;
+      if (!list.characters.some(row => row.id === id)) throw Error();
+      charactersSignal.value = list.characters;
+      setRefreshFailed(false);
+    } catch {
+      if (currentPack()) setRefreshFailed(true);
+    } finally { if (currentPack()) setCreating(false); }
+  }
+  async function createCharacter(file: File) {
+    if (creating || !currentPack()) return;
+    setReplacement(null);
+    setCreating(true);
+    setRefreshFailed(false);
+    let result: Awaited<ReturnType<typeof api.importSeparateCharacter>>;
+    try {
+      result = await api.importSeparateCharacter(file, active?.id);
     } catch (error) {
-      if (currentPack()) flashStatus(uiError("新建或刷新角色列表失败，请检查文件并重新打开页面。", error));
-    } finally { if (currentPack()) setCheckingPng(false); }
+      if (currentPack()) {
+        setCreating(false);
+        flashStatus(uiError("未能确认新建结果，请先核对角色列表再决定是否重试。", error));
+      }
+      return;
+    }
+    if (!currentPack()) return;
+    const png = /\.png$/i.test(file.name);
+    setCreated({...result, png});
+    // An inactive pack cannot be read via /api/character. A local JSON
+    // excerpt is optional and must never turn a committed import into a failure.
+    if (!png) void file.text().then(text=>{
+      const data=JSON.parse(text);
+      const greeting=String(data?.data?.first_mes ?? data?.first_mes ?? "").trim();
+      if (currentPack()) setCreated(prev=>prev?.id===result.id
+        ? {...prev,greeting:greeting.length>120 ? greeting.slice(0,120)+"…" : greeting} : prev);
+    }).catch(()=>{ /* The original card remains available after switching. */ });
+    await refreshCharacters(result.id);
   }
   const updateData = (patch: Partial<CharacterCard["data"]>) => setCard({ ...card, data: { ...card.data, ...patch } });
 
   return (
     <section class="settings-group" inert={props.replacing}>
       {replacement && <ReplaceDialog action={replacement} dirty={dirty} close={() => setReplacement(null)}
-        replace={replaceCurrent} create={createCharacter} />}
-      {created && <p role="status" class="panel-note">{created}</p>}
+        replace={replaceCurrent} create={()=>{ if (typeof replacement!=="string") void createCharacter(replacement); }} />}
+      <div class="bgm-row-actions">
+        {!replacement && <button type="button" disabled={cardBusy || checkingPng || creating || !!created}
+          onClick={()=>createPicker.current?.click()}>新建独立角色</button>}
+        <input ref={createPicker} hidden type="file" accept=".json,.png" onChange={e=>{
+          const file=e.currentTarget.files?.[0];
+          e.currentTarget.value="";
+          if (file) void createCharacter(file);
+        }}/>
+        <small>选择 PNG 或 JSON，使用独立的对话和记忆，保留当前角色。</small>
+      </div>
+      {creating && !created && <p role="status">正在新建角色…</p>}
+      {created && <div class="panel-note">
+        <p role="status">已新建「{created.display_name}」。{creating && "正在刷新角色列表…"}</p>
+        {refreshFailed && <p role="alert">角色列表未能刷新，无需重新导入。
+          <button type="button" disabled={creating} onClick={()=>void refreshCharacters(created.id)}>重试刷新列表</button>
+        </p>}
+        <CharacterCheck created={created}/>
+        <div class="bgm-row-actions">
+          <button class="primary-btn" type="button" disabled={cardBusy || switchingCharacterSignal.value}
+            onClick={()=>props.startChat(created.id, created.display_name)}>立即切换并开始聊天</button>
+          <button type="button" disabled={creating} onClick={()=>setCreated(undefined)}>稍后再说</button>
+        </div>
+      </div>}
+      {props.conflict && <section class="settings-group" role="alert">
+        <strong>服务器档案已更新，本地草稿仍保留。请比较两份内容。</strong>
+        <ConflictComparison card={card} server={props.conflict} />
+        <p class="panel-note">保留本地草稿后再次保存，会覆盖上方服务器版本。也可以先复制需要的内容，再放弃本地草稿。</p>
+        <div class="bgm-row-actions">
+          <button disabled={cardBusy} onClick={() => props.resolveConflict(true)}>保留本地草稿并继续编辑</button>
+          <button disabled={cardBusy} onClick={() => setReplacement("reload")}>放弃本地草稿并重读服务器版本</button>
+        </div>
+      </section>}
       {dirty && <p role="status" class="panel-note">角色档案有未保存的修改，导出只包含已保存的内容。</p>}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
         <h3 class="section-heading">{characterDisplayName.value}的角色档案</h3>
@@ -200,7 +310,7 @@ function CardEditor(props: CardTabProps) {
             导入 PNG / JSON
             <input
               type="file"
-              disabled={cardBusy || checkingPng}
+              disabled={cardBusy || checkingPng || creating || !!created}
               accept=".png,.json"
               class="visually-hidden"
               onChange={(e) => {
@@ -319,7 +429,7 @@ function CardEditor(props: CardTabProps) {
           type="button"
           class="primary-btn"
           disabled={cardBusy}
-          onClick={() => void writeCard(() => api.saveCharacter(card, active?.id), "角色档案已保存", "保存角色档案失败，请重试。")}
+          onClick={() => void props.saveCardDraft()}
         >
           保存角色档案
         </button>

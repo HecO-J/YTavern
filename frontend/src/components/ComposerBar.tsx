@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { ASR_QUEUE_FULL_HINT, type TranscriptionHint } from "../hooks/useAsrRecorder";
 import { api } from "../services/api";
-import { draftStillReferences } from "../state/conversationDraft";
+import { composerDraft, dismissFailedSend, draftStillReferences } from "../state/conversationDraft";
 import type { AudioDownloads } from "../hooks/useAudioExport";
 import { AudioDownloadLinks } from "./AudioDownloadLinks";
 import { activeCharacterSignal, activeSessionSignal, captureCharacterContext, characterNickname, failedReplySignal,
+  admissionPendingSignal, clearReplyFailure, draftAcceptedSignal, failedSendSignal, stoppingSignal,
   messagesSignal, openingSessionSignal, readingHistorySignal, reconnectingSignal, speechGapSignal, timelineGeneration } from "../state/appStore";
 import type { ChatAttachment, QuickReplyItem } from "../types";
 import { ComposerFunctionMenu, ComposerPlusMenu } from "./ComposerPopoverMenus";
@@ -23,9 +25,12 @@ interface FileBatch {
 }
 
 interface ComposerBarProps {
+  draft?: string;
+  draftText?: string;
+  attachments?: ChatAttachment[];
   canManageHistory?: boolean;
-  draftText: string;
-  attachments: ChatAttachment[];
+  onRetrySend: () => void;
+  onRestoreSend: () => void;
   quickReplies: QuickReplyItem[];
   activeModelId: string;
   needsModelKey?: boolean;
@@ -44,7 +49,8 @@ interface ComposerBarProps {
   onDismissNotice?: () => void;
   asrEnabled?: boolean;
   isRecordingAsr?: boolean;
-  recordingHint?: string;
+  asrQueueFull?: boolean;
+  recordingHint?: string | TranscriptionHint;
   onAsrPointerDown?: (pointer: number) => void;
   onAsrPointerUp?: (pointer: number) => void;
   onAsrCancel?: (pointer: number) => void;
@@ -53,7 +59,7 @@ interface ComposerBarProps {
   onSend: (textOverride?: string) => void;
   onAbort: () => void;
   onAuthorNoteDraftChange: (v: string) => void;
-  onSaveAuthorNote: () => void;
+  onSaveAuthorNote: () => Promise<void>;
   onToggleAuthorNote: () => void;
   onOpenInspector: () => void;
   onToggleAutoPlayTts: (nextVal: boolean) => void;
@@ -86,16 +92,31 @@ export function bindComposerTyping(
 
 export function ComposerBar(props: ComposerBarProps) {
   const {
-    canManageHistory = true, draftText, attachments, quickReplies, activeModelId, authorNoteOpen, authorNoteDraft, hasAuthorNote, autoPlayTts,
+    canManageHistory = true, quickReplies, activeModelId, authorNoteOpen, authorNoteDraft, hasAuthorNote, autoPlayTts,
     isBusy, isSpeaking, hasActiveSession, statusNotice, asrEnabled = false, isRecordingAsr = false,
     onAsrPointerDown, onAsrPointerUp, onDraftChange, onAttachmentsChange, onSend, onAbort,
     onAuthorNoteDraftChange, onSaveAuthorNote, onToggleAuthorNote, onOpenInspector, onToggleAutoPlayTts,
     onQuickCreateBranch, onOpenSettingsTab, onUploadError, onTypingActivity,
   } = props;
 
+  const draftText = props.draft ?? props.draftText ?? composerDraft.value.text;
+  const attachments = props.attachments ?? composerDraft.value.attachments;
+  const stopping = stoppingSignal.value;
+  const admitting = admissionPendingSignal.value;
+  const busy = stopping || isBusy || admitting;
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    if (!waiting) return;
+    if (!busy) { setWaiting(false); return; }
+    const timer = window.setTimeout(() => setWaiting(false), 2200);
+    return () => window.clearTimeout(timer);
+  }, [waiting, busy]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastFill = useRef<{ text: string; value: string; time: number }>();
   const [quickPreview, setQuickPreview] = useState<QuickReplyItem | null>(null);
+  const [savingNoteFor, setSavingNoteFor] = useState<number | null>(null);
+  const timeline = timelineGeneration.value;
+  const savingNote = savingNoteFor === timeline;
   const growMirrorRef = useRef<HTMLDivElement>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -112,6 +133,10 @@ export function ComposerBar(props: ComposerBarProps) {
   latestAttachments.current = attachments;
   const [dragOver, setDragOver] = useState(false);
   const [customHeightPx, setCustomHeightPx] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    setCustomHeightPx(null);
+    if (textareaRef.current) textareaRef.current.style.height = "";
+  }, [draftAcceptedSignal.value]);
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
   const onTypingActivityRef = useRef(onTypingActivity);
   onTypingActivityRef.current = onTypingActivity;
@@ -247,19 +272,20 @@ export function ComposerBar(props: ComposerBarProps) {
   }
 
   function submitCurrent() {
-    if (batchRef.current || uploading || isBusy || openingSessionSignal.peek() || !hasActiveSession ||
+    if (busy) { setWaiting(true); return; }
+    if (batchRef.current || uploading || openingSessionSignal.peek() || !hasActiveSession ||
         (!draftText.trim() && attachments.length === 0)) return;
     onTypingActivityRef.current?.(false);
-    setCustomHeightPx(null);
-    if (textareaRef.current) textareaRef.current.style.height = "";
+    const returnFocus = document.activeElement?.matches(".send-circle-btn");
     onSend();
+    if (returnFocus && document.activeElement?.matches(".send-circle-btn")) textareaRef.current?.focus();
   }
 
   const round = songRound.value;
   const lyricInput = round?.kind === "relay" && round.phase !== "playing";
   const answerInput = round?.kind === "guess";
   const visibleQuick = lyricInput || answerInput ? [] : quickReplies.filter((qr) => qr.enabled !== false);
-  const quickDisabled = !!(openingSessionSignal.value || isBusy || uploading || !hasActiveSession);
+  const quickDisabled = !!(openingSessionSignal.value || busy || uploading || !hasActiveSession);
   useLayoutEffect(() => {
     setQuickPreview(null);
     lastFill.current = undefined;
@@ -275,30 +301,54 @@ export function ComposerBar(props: ComposerBarProps) {
     textareaRef.current?.focus();
   }
   const failure = failedReplySignal.value;
-  const here = failure && failure.notice === statusNotice;
-  const modelSettings = here && ["key_missing", "credential", "billing", "model", "format", "request", "connection", "vision"].includes(failure.code);
+  const rejected = failedSendSignal.value;
+  const modelSettings = failure && ["key_missing", "credential", "billing", "model", "format", "request", "connection", "vision"].includes(failure.code);
   const opening = !!openingSessionSignal.value;
-  const activity = props.recordingHint || (opening ? "切换中…" : reconnectingSignal.value ? "重连中…" :
+  const transcription = typeof props.recordingHint === "object" ? props.recordingHint : undefined;
+  const queueFull = props.asrQueueFull ?? transcription?.full ?? props.recordingHint === ASR_QUEUE_FULL_HINT;
+  const activity = stopping ? "正在停止…" : admitting ? "发送中…" : (typeof props.recordingHint === "string" ? props.recordingHint : transcription?.label) || (opening ? "切换中…" : reconnectingSignal.value ? "重连中…" :
     isSpeaking ? "语音中…" : isBusy ? "回复中…" : props.pendingSpeech ? (speechGapSignal.value ? "等下一句…" : "准备朗读…") : "");
-  const canRetry = canManageHistory && here && !isBusy && !opening && messagesSignal.value.some(m => m.id === failure.messageId &&
+  const canRetry = canManageHistory && failure && !busy && !opening && messagesSignal.value.some(m => m.id === failure.messageId &&
     m.role === "assistant" && m.swipes.some(sw => sw.swipe_index === m.active_swipe_index && sw.id === failure.swipeId));
-  const diagnostics = here || /失败|没能|无法|请检查|请稍后|请重试|麦克风/.test(statusNotice);
-  const canSend = !opening && !isBusy && !uploading && hasActiveSession && (draftText.trim().length > 0 || attachments.length > 0);
+  const diagnostics = /失败|没能|无法|请检查|请稍后|请重试|麦克风/.test(statusNotice);
+  const canSend = !opening && !busy && !uploading && hasActiveSession && (draftText.trim().length > 0 || attachments.length > 0);
 
   return (
     <>
       <div class="composer-dock-floating">
         <div class="composer-inner">
           <div class="composer-context">
-            {statusNotice && <div class="badge-warn composer-notice" role="status">
+            {waiting && busy && <div class="composer-notice" role="status">请稍候，当前输入已保留。完成后按 Enter 发送。</div>}
+            {rejected && <div class="badge-warn composer-notice" role="alert">
+              <span class="notice-text">{rejected.notice}{rejected.restored ? "已放回草稿。" : rejected.draft.text.slice(0, 64)}</span>
+              <div class="notice-actions">
+                <button type="button" disabled={busy || opening} onClick={props.onRetrySend}>重试发送</button>
+                {!rejected.restored && <button type="button" disabled={opening} onClick={props.onRestoreSend}>放回草稿</button>}
+              </div>
+              <button type="button" class="notice-dismiss" aria-label="关闭发送提示"
+                onClick={dismissFailedSend}><UiIcon name="close" /></button>
+            </div>}
+            {failure && <div class="badge-warn composer-notice" role="alert">
+              <span class="notice-text">{failure.notice}</span>
+              <div class="notice-actions">
+                {canManageHistory && modelSettings && <button type="button" onClick={() => onOpenSettingsTab("model")}>模型设置</button>}
+                {canManageHistory && failure.code === "preset_rule" && <button type="button" onClick={() => onOpenSettingsTab("preset")}>查看预设</button>}
+                {canManageHistory && failure.code === "world_rule" && <button type="button" onClick={() => onOpenSettingsTab("world_info")}>查看世界设定</button>}
+                {canRetry && <button type="button" onClick={() => props.onRetryReply(failure.messageId)}>重试回复</button>}
+                {canManageHistory
+                  ? <button type="button" onClick={openDiagnostics}>查看日志</button>
+                  : <button type="button" onClick={() => textareaRef.current?.focus()}>返回输入框</button>}
+              </div>
+              <button type="button" class="notice-dismiss" aria-label={statusNotice && statusNotice !== failure.notice ? "关闭回复提示" : "关闭提示"}
+                onClick={clearReplyFailure}><UiIcon name="close" /></button>
+            </div>}
+            {statusNotice && statusNotice !== failure?.notice && <div class="badge-warn composer-notice" role="status">
               <span class="notice-text">{statusNotice}</span>
               <div class="notice-actions">
                 {props.downloads && <AudioDownloadLinks files={props.downloads} />}
-                {modelSettings && <button type="button" onClick={() => onOpenSettingsTab("model")}>模型设置</button>}
-                {here && failure.code === "preset_rule" && <button type="button" onClick={() => onOpenSettingsTab("preset")}>查看预设</button>}
-                {here && failure.code === "world_rule" && <button type="button" onClick={() => onOpenSettingsTab("world_info")}>查看世界设定</button>}
-                {canRetry && <button type="button" onClick={() => props.onRetryReply(failure.messageId)}>重试回复</button>}
-                {diagnostics && <button type="button" onClick={openDiagnostics}>查看日志</button>}
+                {diagnostics && !failure && (canManageHistory
+                  ? <button type="button" onClick={openDiagnostics}>查看日志</button>
+                  : <button type="button" onClick={() => textareaRef.current?.focus()}>返回输入框</button>)}
               </div>
               {props.onDismissNotice && <button type="button" class="notice-dismiss" aria-label="关闭提示"
                 onClick={props.onDismissNotice}><UiIcon name="close" /></button>}
@@ -340,9 +390,14 @@ export function ComposerBar(props: ComposerBarProps) {
                   type="text"
                   placeholder="写下这次对话的场景或提醒"
                   value={authorNoteDraft}
+                  readOnly={savingNote}
                   onInput={(e) => onAuthorNoteDraftChange(e.currentTarget.value)}
                 />
-                <button type="button" class="primary-btn" onClick={onSaveAuthorNote}>保存便签</button>
+                <button type="button" class="primary-btn" disabled={savingNote} onClick={async () => {
+                  setSavingNoteFor(timeline);
+                  try { await onSaveAuthorNote(); }
+                  finally { setSavingNoteFor(current => current === timeline ? null : current); }
+                }}>{savingNote ? "保存中…" : "保存便签"}</button>
               </div>
             )}
           </div>
@@ -466,6 +521,11 @@ export function ComposerBar(props: ComposerBarProps) {
                   const items = e.clipboardData?.files;
                   if (items && items.length > 0) {
                     e.preventDefault();
+                    const text = e.clipboardData?.getData("text/plain");
+                    if (text && hasActiveSession) {
+                      e.currentTarget.setRangeText(text, e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "end");
+                      e.currentTarget.dispatchEvent(new Event("input", {bubbles: true}));
+                    }
                     void processFiles(items);
                   }
                 }}
@@ -514,13 +574,18 @@ export function ComposerBar(props: ComposerBarProps) {
                   onClick={() => onOpenSettingsTab("model")}>
                   <span>{props.needsModelKey ? "未连接" : activeModelId || "选择模型"}</span><UiIcon name="chevron" />
                 </button>
+                {transcription && (
+                  <button type="button" style={{minHeight:44, minWidth:44, whiteSpace:"nowrap"}}
+                    onClick={transcription.cancel}>取消转写</button>
+                )}
                 {asrEnabled && onAsrPointerDown && onAsrPointerUp && (
                   <button
                     type="button"
                     class={`mic-hold-btn ${isRecordingAsr ? "is-recording" : ""}`}
                     aria-label="按住说话（松手转写）"
-                    title={`按住说话（按下打断${characterNickname.value}播放，松手转写）`}
-                    disabled={!hasActiveSession}
+                    title={queueFull ? "正在转写，按 Esc 取消全部" : `开始录音后打断${characterNickname.value}播放，松手转写，Esc 取消全部`}
+                    aria-busy={queueFull}
+                    disabled={!hasActiveSession || queueFull}
                     onPointerDown={(e) => {
                       if (e.button !== 0 || !e.isPrimary) return;
                       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore unsupported */ }
@@ -549,8 +614,8 @@ export function ComposerBar(props: ComposerBarProps) {
                   </button>
                 )}
 
-                {(isBusy || isSpeaking || props.pendingSpeech) && (
-                  <button type="button" class="danger-btn capsule-stop-btn" onClick={onAbort} title="立即中断回复或语音">停止</button>
+                {(busy || isSpeaking || props.pendingSpeech) && (
+                  <button type="button" class="danger-btn capsule-stop-btn" disabled={stopping} onClick={onAbort} title="立即中断回复或语音">{stopping ? "停止中…" : "停止"}</button>
                 )}
                 <button type="submit" class="send-circle-btn" disabled={!canSend} aria-label="发送消息" title="Enter 发送，Shift + Enter 换行">
                   <span class="send-btn-label" aria-hidden="true">发送</span>

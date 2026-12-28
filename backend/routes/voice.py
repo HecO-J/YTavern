@@ -290,15 +290,27 @@ class EngineRequest(BaseModel):
     engine: Literal["auto", "none", "cosyvoice3", "gsv"]
 
 
+async def _finish_transition(coro):
+    # Closing and warming run in worker threads. Each cancellation interrupts
+    # one shield, so join the same task until the switch lock can safely move on.
+    operation = asyncio.create_task(coro)
+    cancelled = None
+    while not operation.done():
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception:
+            break
+    if cancelled is not None:
+        if not operation.cancelled():
+            raise cancelled from operation.exception()
+        raise cancelled
+    return operation.result()
+
+
 async def replace_engine(rt, name, request=None):
-    # The worker threads cannot be cancelled. Keep the lock and engine ownership
-    # in a separate task until the operation finishes, even if the client leaves.
-    operation = asyncio.create_task(_replace_engine(rt, name, request))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        await asyncio.shield(operation)
-        raise
+    return await _finish_transition(_replace_engine(rt, name, request))
 
 
 async def release_retiring_voice(rt: AppRuntime) -> list[str]:
@@ -320,6 +332,8 @@ async def release_retiring_voice(rt: AppRuntime) -> list[str]:
 
 async def _replace_engine(rt, name, request):
     async with rt.tts_switch_lock:
+        if getattr(rt, "tts_paused_for_songs", False) and name != "none":
+            raise HTTPException(409, "歌本任务正在使用显存，请在任务结束后再开启语音。")
         rt.voice_requested = name != "none"
         await change_engine_locked(rt, name, persist=True)
         if request is not None:
@@ -359,7 +373,13 @@ async def _warmup_engine(rt: AppRuntime, engine) -> None:
                 raise result
 
 
-async def change_engine_locked(rt, name, *, persist):
+async def change_engine_locked(rt, name, *, persist) -> bool:
+    await _finish_transition(_change_engine(rt, name, persist=persist))
+    return not (rt.tts_error or rt.retiring_engine is not None or rt.retiring_pipeline is not None
+                or getattr(rt, "shutting_down", False))
+
+
+async def _change_engine(rt, name, *, persist):
     # Don't split a call's turn reservation from its durable playback receipt.
     # Release admission before any blocking worker shutdown or warmup.
     async with getattr(rt, "turn_admission", nullcontext()):

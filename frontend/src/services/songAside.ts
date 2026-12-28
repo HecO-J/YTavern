@@ -29,40 +29,58 @@ export function prepareSongAside(cue: SongCuePayload) {
   })();
 
   function stop() {
+    // A seek can cancel a scheduled source before the audio clock advances.
+    if (source && ctx.currentTime > began) used = true;
     source?.stop();
     source?.disconnect();
     source = undefined;
   }
+  function sample() {
+    if (!source || !buffer) return null;
+    const data = buffer.getChannelData(0);
+    const first = Math.floor((ctx.currentTime - began) * buffer.sampleRate);
+    const end = Math.min(data.length, first + 1024);
+    if (first < 0 || first >= end) return null;
+    let sum = 0, peak = 0;
+    for (let i = first; i < end; i++) {
+      sum += data[i] * data[i];
+      peak = Math.max(peak, Math.abs(data[i]));
+    }
+    return {rms:Math.sqrt(sum / (end - first)), peak};
+  }
   return {
     tick(time: number, busy: boolean, gain: number, sink?: AvatarAudioSink | null) {
-      if (time < gap.start_s || time >= gap.end_s || busy || !gain) {
+      if (signal.aborted || time < gap.start_s || time >= gap.end_s || busy || !gain) {
         stop();
-        if (time >= gap.start_s) used = true;
         return false;
       }
       if (!buffer) return false;
-      if (!used && time + buffer.duration < gap.end_s) {
-        used = true;
-        const node = source = ctx.createBufferSource();
+      if (!source && !used && time + buffer.duration < gap.end_s) {
+        const node = ctx.createBufferSource();
         node.buffer = buffer;
         node.connect(level);
-        node.onended = () => {if (source === node) source = undefined;};
+        node.onended = () => {
+          if (source !== node) return;
+          used = true;
+          node.disconnect();
+          source = undefined;
+        };
         began = ctx.currentTime;
-        node.start();
+        try {
+          node.start();
+          source = node;
+        } catch {
+          node.disconnect();
+          return false;
+        }
       }
       if (!source) return false;
       level.gain.value = gain;
-      const at = ctx.currentTime - began;
-      const data = buffer.getChannelData(0);
-      const first = Math.floor(at * buffer.sampleRate);
-      let sum = 0, peak = 0;
-      for (let i = first; i < Math.min(data.length, first + 1024); i++) {
-        sum += data[i] * data[i];
-        peak = Math.max(peak, Math.abs(data[i]));
-      }
-      const rms = Math.sqrt(sum / 1024);
-      sink?.onAudioTick(rms, peak);
-      sink?.onPlaybackClock?.(url, at, rms, {emotion: cue.emotion || "default_warm", duration: buffer.duration});
+      // Unity still receives a speech clip on the song clock. Live2D reads
+      // the decoded speech buffer, never the backing track underneath it.
+      sink?.onPlaybackClock?.(url, ctx.currentTime - began, sample()?.rms ?? 0, {
+        emotion: cue.emotion || "default_warm", duration: buffer.duration, songAudio:sample,
+      });
       return true;
     },
     stop,

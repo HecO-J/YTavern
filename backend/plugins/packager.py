@@ -22,6 +22,7 @@ from backend.plugins.manifest import load_plugin_manifest, safe_path, validate_p
 from backend.plugins.paths import RESERVED_CHARACTERS
 from backend.plugins.registry import PluginRegistry, atomic_bytes
 from backend.storage.db import legacy_capsule_origin
+from backend.storage.repositories.library_edits import normalize_promise_times
 from backend.storage.repositories.memory_v2_repo import (
     ROW_IDS, clear_character_memory, index_memory_item, resolve_primary_in,
     validate_protected_profile, validate_timeline_owner, validate_vector,
@@ -234,6 +235,11 @@ def media_names(data):
     return names
 
 
+def _check_bundle_limits(count, size):
+    if count > MAX_FILES or size > MAX_BYTES:
+        raise ValueError("插件备份超过体积或文件数限制")
+
+
 def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
     root = safe_path(user_data_dir, "plugins/" + validate_plugin_id(plugin_id))
     doc = load_plugin_manifest(root)
@@ -248,8 +254,7 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
         def add(name, raw):
             nonlocal size
             size += len(raw)
-            if size > MAX_BYTES or len(hashes) + 2 > MAX_FILES:
-                raise ValueError("插件备份超过体积或文件数限制")
+            _check_bundle_limits(len(hashes) + 1, size)
             if SECRET.search(raw) or any(s in raw for s in secrets):
                 raise ValueError("备份内容含有凭据，请先移除")
             if name.casefold().endswith(".json") and contains_private_settings(json.loads(raw)):
@@ -258,8 +263,7 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
             hashes[name] = hashlib.sha256(raw).hexdigest()
 
         def add_file(name, path):
-            if path.stat().st_size + size > MAX_BYTES:
-                raise ValueError("插件备份超过 200 MB")
+            _check_bundle_limits(len(hashes) + 1, path.stat().st_size + size)
             add(name, path.read_bytes())
 
         for prefix, folder in directories(user_data_dir, plugin_id, character).items():
@@ -284,7 +288,9 @@ def export_plugin_bundle(plugin_id, *, user_data_dir, db, include_data=True):
                     path = safe_path(user_data_dir, name)
                     if path.is_file():
                         add_file("character_state/media/" + name, path)
-        archive.writestr("bundle_meta.json", document({"schema_version": version, "plugin_id": plugin_id, "sha256": hashes}))
+        meta = document({"schema_version": version, "plugin_id": plugin_id, "sha256": hashes})
+        _check_bundle_limits(len(hashes) + 1, size + len(meta))
+        archive.writestr("bundle_meta.json", meta)
     if len(out.getbuffer()) > MAX_BYTES:
         raise ValueError("插件备份超过 200 MB")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")[:-3]
@@ -366,8 +372,7 @@ def unpack(raw, tmp):
     hashes, seen = {}, set()
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         infos = archive.infolist()
-        if len(infos) > MAX_FILES or sum(info.file_size for info in infos) > MAX_BYTES:
-            raise ValueError("解压超过文件数或体积限制")
+        _check_bundle_limits(len(infos), sum(info.file_size for info in infos))
         for info in infos:
             name = info.filename.rstrip("/") if info.is_dir() else info.filename
             target = safe_path(tmp, name)
@@ -548,6 +553,8 @@ def restore_rows(conn, db, rows, character):
                                       json.loads(row.get("keywords_json", "[]")))
             elif table == "memory_items":
                 index_memory_item(conn, conn.execute("SELECT * FROM memory_items WHERE id=?", (row["id"],)).fetchone())
+    if rows["open_promises"]:
+        normalize_promise_times(conn, character)
     _restore_library(conn, rows, by_id, character)
     validate_protected_profile(conn, character)
     resolve_primary_in(conn, character)
@@ -613,9 +620,8 @@ def import_plugin_bundle(zip_bytes, *, user_data_dir, db, builtin_pack_ids):
                                 dest = safe_path(user_data_dir, name)
                                 if name not in media:
                                     raise ValueError("附件与会话不匹配")
-                                if dest.exists() and dest.read_bytes() == file.read_bytes():
-                                    continue
-                                move(file, dest, rollback)
+                                if not dest.exists() or dest.read_bytes() != file.read_bytes():
+                                    move(file, dest, rollback)
                                 if name.startswith("uploads/"):
                                     conn.execute("INSERT OR IGNORE INTO upload_owners VALUES (?, ?)", (dest.name, character))
                         cfg = safe_path(user_data_dir, "config.json")

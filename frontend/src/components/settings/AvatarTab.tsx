@@ -14,8 +14,8 @@ import {
   type OutfitOverrideTuning,
   type StageOutfitItem,
 } from "../../types/avatar";
-import type { ThemePack, ThemeSettings, ThemesManifest } from "../../types/config";
-import type { AvatarStageStatus } from "../../avatar/AvatarAdapter";
+import type { PortraitPlacement, ThemePack, ThemeSettings, ThemesManifest } from "../../types/config";
+import type { StageViewStatus } from "../../hooks/useAvatarStage";
 import { useDebouncedSettings } from "../../hooks/useDebouncedSave";
 import { useImageSelection } from "../../hooks/useImageSelection";
 import { api } from "../../services/api";
@@ -34,7 +34,7 @@ interface AvatarTabProps extends SettingsTabContextProps {
   themes: ThemesManifest | null;
   avatars: AvatarAdapterDescriptor[];
   avatarManifests: AvatarManifestItem[];
-  stageStatus: AvatarStageStatus;
+  stageStatus: StageViewStatus;
   onThemesUpdated: (th: ThemesManifest) => void;
   onRefreshAvatars?: () => Promise<void>;
   onPlayMotion: (m: AvatarMotionClip) => void;
@@ -105,10 +105,27 @@ export function AvatarTab(props: AvatarTabProps) {
     activePack, config, themes, avatars, avatarManifests, stageStatus, updateCfg, flashStatus,
     onThemesUpdated, onRefreshAvatars, onResetPose,
   } = props;
-  const [ts, debouncedSave2D, flushTheme] = useDebouncedSettings(config.theme_settings, patch =>
-    updateCfg({theme_settings: patch}).catch(err => {
-      if (currentPack()) flashStatus(uiError("形象设置未能保存。", err));
-    }), 220);
+  const placementRevision = useRef(0);
+  const placementDraft = useRef<PortraitPlacement>({});
+  const [ts, updateTheme, flushTheme] = useDebouncedSettings(config.theme_settings, async patch => {
+    const revision = placementRevision.current;
+    try {
+      await updateCfg({theme_settings: patch});
+    } catch (err) {
+      if (currentPack() && revision === placementRevision.current) {
+        if (stageStatus.activeMode === "portrait_2d") stageStatus.previewPlacement?.();
+        flashStatus(uiError("形象设置未能保存，已恢复原设置，请重试。", err));
+      }
+    } finally {
+      if (revision === placementRevision.current) placementDraft.current = {};
+    }
+  }, 220);
+  const preview2D = (patch: PortraitPlacement) => {
+    ++placementRevision.current;
+    placementDraft.current = { ...placementDraft.current, ...patch };
+    if (stageStatus.activeMode === "portrait_2d") stageStatus.previewPlacement?.(placementDraft.current);
+    updateTheme(patch);
+  };
   const page = props.page ?? (ts.avatar_adapter_id === UNITY_STAGE_ADAPTER ? "stage" : "avatar");
   const [av, setAv] = useState<AvatarTuningSettings>({ ...DEFAULT_AVATAR_TUNING, ...(ts.avatar_settings || {}) });
   const [localManifests, setLocalManifests] = useState<AvatarManifestItem[]>(avatarManifests);
@@ -166,7 +183,7 @@ export function AvatarTab(props: AvatarTabProps) {
       flushTheme();
       void updateCfg({theme_settings: patch, active_theme_id: themeId}).catch(err => flashStatus(uiError("形象设置未能保存。", err)));
     } else {
-      debouncedSave2D(patch, true);
+      updateTheme(patch, true);
     }
   };
 
@@ -248,26 +265,31 @@ export function AvatarTab(props: AvatarTabProps) {
     return res.outfit;
   };
 
+  const previewOutfit = (targetId: string, patch: Partial<OutfitOverrideTuning>, next: OutfitOverrideTuning) => {
+    if (stageStatus.previewOutfit) stageStatus.previewOutfit(targetId, patch);
+    else if ("offset_x_pct" in patch || "offset_y_pct" in patch) {
+      syncUnityCanvasOffsetVars(next.offset_x_pct, next.offset_y_pct);
+    }
+  };
+
   const patchOutfitImmediate = async (patch: Partial<OutfitOverrideTuning>) => {
     if (!currentUnityManifest) return;
     const targetManifest = currentUnityManifest;
     const targetId = targetManifest.id;
+    const pending = pendingOutfitPatchRef.current;
+    if (pending?.outfitId === targetId) patch = { ...pending.patch, ...patch };
     cancelPendingOutfitPatch();
     const requestEpoch = ++mutationEpochRef.current;
     const next = { ...outfitTuning, ...patch };
     setOutfitTuning(next);
-    if ("offset_x_pct" in patch || "offset_y_pct" in patch) {
-      syncUnityCanvasOffsetVars(next.offset_x_pct, next.offset_y_pct);
-    }
+    previewOutfit(targetId, patch, next);
     try {
       await commitOutfitPatch(targetId, patch, requestEpoch);
     } catch (err) {
       if (currentPack() && requestEpoch === mutationEpochRef.current && targetId === activeOutfitIdRef.current) {
         const fallback = resolveOutfitTuning(targetManifest);
         setOutfitTuning(fallback);
-        if ("offset_x_pct" in patch || "offset_y_pct" in patch) {
-          syncUnityCanvasOffsetVars(fallback.offset_x_pct, fallback.offset_y_pct);
-        }
+        previewOutfit(targetId, fallback, fallback);
         flashStatus(uiError("保存服装参数失败，请重试。", err));
       }
     }
@@ -275,12 +297,8 @@ export function AvatarTab(props: AvatarTabProps) {
 
   const patchOutfitDebounced = (patch: Partial<OutfitOverrideTuning>) => {
     if (!currentUnityManifest) return;
-    const targetId = currentUnityManifest.id;
-    const next = { ...outfitTuning, ...patch };
-    setOutfitTuning(next);
-    if ("offset_x_pct" in patch || "offset_y_pct" in patch) {
-      syncUnityCanvasOffsetVars(next.offset_x_pct, next.offset_y_pct);
-    }
+    const targetManifest = currentUnityManifest;
+    const targetId = targetManifest.id;
     const prevPending = pendingOutfitPatchRef.current;
     if (prevPending) {
       window.clearTimeout(prevPending.timer);
@@ -289,12 +307,18 @@ export function AvatarTab(props: AvatarTabProps) {
       prevPending && prevPending.outfitId === targetId
         ? { ...prevPending.patch, ...patch }
         : { ...patch };
+    const next = { ...outfitTuning, ...mergedPatch };
+    setOutfitTuning(next);
+    previewOutfit(targetId, mergedPatch, next);
     const requestEpoch = ++mutationEpochRef.current;
     const submit = () => {
       if (requestEpoch !== mutationEpochRef.current || targetId !== activeOutfitIdRef.current) return;
       void commitOutfitPatch(targetId, mergedPatch, requestEpoch).catch((err) => {
-        if (requestEpoch === mutationEpochRef.current) {
-          flashStatus(uiError("保存服装参数失败，请重试。", err));
+        if (currentPack() && requestEpoch === mutationEpochRef.current && targetId === activeOutfitIdRef.current) {
+          const fallback = resolveOutfitTuning(targetManifest);
+          setOutfitTuning(fallback);
+          previewOutfit(targetId, fallback, fallback);
+          flashStatus(uiError("保存服装参数失败，已恢复原设置，请重试。", err));
         }
       });
     };
@@ -360,14 +384,18 @@ export function AvatarTab(props: AvatarTabProps) {
   };
 
   const handleDeleteUserOutfit = async (item: AvatarManifestItem) => {
-    if (item.source !== "user" || deletingOutfitId) return;
+    const characterId = config.active_character_id || activeCharacterSignal.peek()?.id;
+    if (item.source !== "user" || deletingOutfitId || !currentPack()
+      || (activeCharacterSignal.peek()?.id && activeCharacterSignal.peek()?.id !== characterId)) return;
     cancelPendingOutfitPatch();
     mutationEpochRef.current += 1;
     deletedOutfitIdsRef.current.add(item.id);
     setDeletingOutfitId(item.id);
     setVrmError("");
     try {
-      const res = await api.deleteStageOutfit(item.id);
+      // Compatible with the single-argument client while scoped deletes roll out.
+      const remove: (id: string, packId?: string) => ReturnType<typeof api.deleteStageOutfit> = api.deleteStageOutfit;
+      const res = await remove(item.id, characterId);
       if (!currentPack()) return;
       setLocalManifests((prev) =>
         prev.filter((m) => !(m.adapter_id === UNITY_STAGE_ADAPTER && m.id === item.id)),
@@ -383,8 +411,10 @@ export function AvatarTab(props: AvatarTabProps) {
         } : { unity_manifest_id: res.active_outfit_id });
       }
       await onRefreshAvatars?.();
+      if (!currentPack()) return;
       flashStatus(`已删除自定义服装「${item.name}」`);
     } catch (err) {
+      if (!currentPack()) return;
       deletedOutfitIdsRef.current.delete(item.id);
       const msg = uiError("删除失败，请重试。", err);
       setVrmError(msg);
@@ -515,19 +545,19 @@ export function AvatarTab(props: AvatarTabProps) {
           <div class="form-grid" style="margin-top:8px;">
             <label class="field-label">
               <span>立绘大小缩放 ({ts.cutout_scale ?? 70}%)</span>
-              <input type="range" min="40" max="96" step="1" value={ts.cutout_scale ?? 70} onInput={(e) => debouncedSave2D({ cutout_scale: Number(e.currentTarget.value) })} />
+              <input type="range" min="40" max="96" step="1" value={ts.cutout_scale ?? 70} onInput={(e) => preview2D({ cutout_scale: Number(e.currentTarget.value) })} />
             </label>
             <label class="field-label">
               <span>立绘不透明度 ({Math.round((ts.cutout_opacity ?? 1) * 100)}%)</span>
-              <input type="range" min="0.2" max="1" step="0.05" value={ts.cutout_opacity ?? 1} onInput={(e) => debouncedSave2D({ cutout_opacity: Number(e.currentTarget.value) })} />
+              <input type="range" min="0.2" max="1" step="0.05" value={ts.cutout_opacity ?? 1} onInput={(e) => preview2D({ cutout_opacity: Number(e.currentTarget.value) })} />
             </label>
             <label class="field-label">
               <span>水平位置偏移 ({ts.portrait_2d_x_pct ?? 0}%)</span>
-              <input type="range" min="-35" max="35" step="1" value={ts.portrait_2d_x_pct ?? 0} onInput={(e) => debouncedSave2D({ portrait_2d_x_pct: Number(e.currentTarget.value) })} />
+              <input type="range" min="-35" max="35" step="1" value={ts.portrait_2d_x_pct ?? 0} onInput={(e) => preview2D({ portrait_2d_x_pct: Number(e.currentTarget.value) })} />
             </label>
             <label class="field-label">
               <span>垂直位置偏移 ({ts.portrait_2d_y_pct ?? 0}%)</span>
-              <input type="range" min="-25" max="25" step="1" value={ts.portrait_2d_y_pct ?? 0} onInput={(e) => debouncedSave2D({ portrait_2d_y_pct: Number(e.currentTarget.value) })} />
+              <input type="range" min="-25" max="25" step="1" value={ts.portrait_2d_y_pct ?? 0} onInput={(e) => preview2D({ portrait_2d_y_pct: Number(e.currentTarget.value) })} />
             </label>
           </div>
           <div class="device-controls">
@@ -765,7 +795,7 @@ export function AvatarTab(props: AvatarTabProps) {
               <a href="?stage=character" target="_blank" rel="noopener">只看透明角色</a>
             </div>
             <p class="avatar-tab-hint">
-              {stageStatus.error ? "舞台连接失败，请查看日志。" : (stageStatus.loading ? "正在连接 Unity 舞台。" :
+              {stageStatus.outfitFailed ? stageStatus.error : stageStatus.error ? "舞台连接失败，请查看日志。" : (stageStatus.loading ? "正在连接 Unity 舞台。" :
                 stageStatus.fps ? `每秒 ${stageStatus.fps} 帧。` : isUnityActive ? "舞台已就绪。" : "启用 3D 形象后可连接舞台。")}
             </p>
             <div class="form-grid">

@@ -223,7 +223,7 @@ dialog.modal-dialog.settings-finder {
   font-size: 16px;
   color: var(--text-primary);
 }
-.settings-finder-head input:focus-visible { outline: none; }
+.settings-finder-head input:focus-visible { outline-offset: 2px; }
 .settings-finder-head button { padding: 7px; }
 .settings-finder-results {
   padding: 6px;
@@ -1533,7 +1533,7 @@ dialog.modal-dialog.settings-finder {
   background: var(--bg-canvas-elevated);
   text-align: left;
   white-space: normal;
-  transition: border-color var(--dur-fast) var(--ease-calm), transform var(--dur-fast) var(--ease-calm), background var(--dur-fast) var(--ease-calm);
+  transition: transform var(--dur-fast) var(--ease-calm);
 }
 
 .ui-style-card:hover:not(:disabled) {
@@ -1710,34 +1710,9 @@ dialog.modal-dialog.settings-finder {
   transition: transform 160ms var(--ease-calm);
 }
 .portrait-sets[open] > summary::before { transform: rotate(0deg); }
-.portrait-sets::details-content,
-.remote-advanced-details::details-content,
-.advanced-details::details-content {
-  overflow: clip;
-  contain: layout;
-  opacity: 1;
-}
-.portrait-sets:not([open])::details-content,
-.remote-advanced-details:not([open])::details-content,
-.advanced-details:not([open])::details-content {
-  block-size: 0;
-  opacity: 0;
-}
 @media (prefers-reduced-motion: no-preference) {
-  .portrait-sets::details-content,
-  .remote-advanced-details::details-content,
-  .advanced-details::details-content {
-    transition-property: block-size, opacity, content-visibility;
-    transition-duration: var(--dur-base, 210ms);
-    transition-timing-function: var(--ease-calm);
-    transition-behavior: allow-discrete;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .portrait-sets::details-content,
-  .remote-advanced-details::details-content,
-  .advanced-details::details-content {
-    transition: none;
+  :is(.portrait-sets, .remote-advanced-details, .advanced-details)[open]::details-content {
+    animation: floorEnter var(--dur-fast) var(--ease-calm);
   }
 }
 .portrait-sets .avatar-tab-hint { display: inline-block; margin-inline-start: 4px; }

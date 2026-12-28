@@ -82,9 +82,17 @@ test("singing together is opt-in per game, and toggling one does not start the o
 
 test("discussing or declining a duet never launches an activity", async t => {
   const {page, say, hits} = await openGames(t);
+  const input = page.locator("#chat-composer-input");
   let count = 0;
   for (const text of ["合唱版的《山间晚风》真好听", "接唱《山间晚风》有点难", "合唱《山间晚风》就算了吧"]) {
+    const sent = page.waitForRequest(req => new URL(req.url()).pathname === "/api/chat/send");
     await say(text);
+    assert.equal((await sent).postDataJSON().text, text);
+    // The route sees a POST before the skipped response restores its draft.
+    await t.waitFor(async () => {
+      assert.equal(await input.inputValue(), text);
+      assert.ok(await page.locator(".send-circle-btn").isEnabled());
+    });
     count++;
     await t.waitFor(() => assert.equal(hits.filter(p=>p === "/api/chat/send").length, count));
   }
@@ -167,6 +175,20 @@ test("guessing rejects denials and multiple titles and drops paused feedback aft
   await page.getByRole("option",{name:/第二间/}).click();
   await t.waitFor(async () => assert.equal(await btn("切换对话").innerText(),"第二间"));
   assert.equal(await page.getByText(/猜对了/).count(),0);
+});
+
+test("a title following 答案是 is a guess, but an explicit request reveals the answer", async t => {
+  const {page,btn,say} = await openGames(t);
+  await say("来玩猜歌吧");
+  await btn("暂停演唱").waitFor();
+  await say("答案是《别的歌》");
+  await page.getByText(/还差一点/).waitFor();
+  await say("答案是《山间晚风》");
+  await page.getByText(/猜对了/).first().waitFor();
+  await say("来玩猜歌吧");
+  await btn("暂停演唱").waitFor();
+  await say("揭晓答案吧");
+  await page.getByText("答案是《山间晚风》。", {exact:true}).first().waitFor();
 });
 
 test("a replacement lyric supersedes a slow relay even when the original response arrives late", async t => {

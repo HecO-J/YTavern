@@ -457,11 +457,15 @@ html.character-only .galgame-stage-aura {
   font-weight: 550;
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface-capsule) 92%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-hairline);
   color: var(--text-primary);
   box-shadow: var(--surface-rim), 0 4px 12px -6px rgba(15, 22, 36, 0.16);
+}
+
+/* Only the controls above the panel sample the wallpaper directly. */
+.galgame-ridge-tools :is(.galgame-tool-btn, .galgame-icon-btn) {
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 :root[data-ui-style="ephemera"] .galgame-tool-btn,

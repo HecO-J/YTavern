@@ -7,6 +7,8 @@ const PAGE = 32;
 const GROUP = 8;
 
 interface TranscriptProps {
+  priority?: number;
+  canManageHistory: boolean;
   messages: MessageItem[];
   renderRow: (message: MessageItem) => ComponentChildren;
   active: (message: MessageItem) => boolean;
@@ -27,6 +29,7 @@ class PageRows extends Component<PageProps> {
     const prev = this.props;
     const end = next.start + PAGE;
     if (end + PAGE >= Math.min(prev.messages.length, next.messages.length) ||
+        prev.canManageHistory !== next.canManageHistory ||
         prev.autoCollapseThought !== next.autoCollapseThought ||
         prev.showThoughtInline !== next.showThoughtInline) return true;
     for (let i = next.start; i < end; i++) {
@@ -50,7 +53,8 @@ class PageRows extends Component<PageProps> {
 
 function HistoryPage(props: PageProps) {
   const {messages, start, enqueue} = props;
-  const live = messages.length <= PAGE * 5 || start + 2 * PAGE >= messages.length;
+  const urgent = props.priority !== undefined && props.priority >= start && props.priority < start + PAGE;
+  const live = urgent || messages.length <= PAGE * 5 || start + 2 * PAGE >= messages.length;
   const spacer = useDeferredPage(live, enqueue);
   if (spacer) {
     return <div ref={spacer} class="history-space" aria-hidden="true" style={{height: PAGE * 145}} />;

@@ -21,7 +21,8 @@ class SingingIntentTests(unittest.TestCase):
         tempdir = self.enterContext(tempfile.TemporaryDirectory())
         self.db = TavernDB(Path(tempdir) / "scope.db")
         self.rt = SimpleNamespace(db=self.db, song_runtime_id="test")
-        self.db.create_session("chat-a", "branch-a", character_id="singer")
+        self.chat_a = "chat-a"
+        self.db.create_session(self.chat_a, "branch-a", character_id="singer")
         self.db.create_session("chat-b", "branch-b", character_id="singer")
         self.songs = [
             dict(id=sid, character_id="singer", title=title, kind="song", full_audio="f.wav",
@@ -142,6 +143,64 @@ class SingingIntentTests(unittest.TestCase):
         direct = self.plan("请唱《青鸟》", history, history_enabled=False)
         self.assertEqual(self.pick(direct)["song_id"], "s2")
 
+    def test_spacing_is_scoped_and_does_not_turn_interruptions_into_dislike(self):
+        self.songs.append(dict(self.songs[0], id="s3", title="长街"))
+        self.acknowledge(self.issue(False), played=4, outcome="barge_in")
+        turn = self.plan("唱首歌吧")
+        self.assertEqual(turn.preferences, {})
+        self.assertEqual(turn.recent_plays, [])
+        self.assertEqual(self.pick(turn, "s1")["song_id"], "s1")
+        self.assertEqual(self.pick(self.plan("再唱一遍"))["song_id"], "s1")
+        self.assertEqual(self.pick(self.plan("唱首歌吧", branch="b"))["song_id"], "s1")
+        self.acknowledge(issue_song_cue(
+            self.rt, dict(song_id="s2", title="青鸟", mode="full", start_s=0, end_s=40),
+            session_id=self.chat_a, branch_id="branch-a", character_id="singer",
+            turn_id=9, epoch=2, playback_client="local"))
+        turn = self.plan("唱首歌吧")
+        self.assertEqual([row["no"] for row in json.loads(songbook_prompt(self.songs, {}, turn).splitlines()[-1])],
+                         [1, 3])
+        self.assertEqual(self.pick(turn, "s1")["song_id"], "s1")
+        self.assertIsNone(self.pick(turn, "s2"))
+
+    def test_stopping_after_two_seconds_does_not_penalize_the_track(self):
+        self.acknowledge(self.issue(False), played=2, outcome="stopped")
+        turn = self.plan("唱首歌吧")
+        self.assertEqual(turn.recent_plays, [])
+        self.assertEqual(self.pick(turn, "s1")["song_id"], "s1")
+
+    def test_negative_genres_are_excluded_from_both_prompt_and_playback(self):
+        self.songs[0]["style"] = "摇滚"
+        self.songs[1]["genre"] = "民谣"
+        for constraint in ("避开摇滚", "不要摇滚", "别唱摇滚", "不想听摇滚", "不要唱摇滚的歌",
+                           "避开摇滚和爵士", "不要摇滚风格的歌曲"):
+            with self.subTest(constraint=constraint):
+                turn = self.plan("唱首歌吧，" + constraint, ["我喜欢摇滚"])
+                self.assertTrue(turn.allowed)
+                self.assertNotIn("晚风", songbook_prompt(self.songs, {}, turn))
+                self.assertIsNone(self.pick(turn, "s1"))
+                self.assertEqual(self.pick(turn, "s2")["song_id"], "s2")
+        self.assertFalse(self.plan("别唱摇滚").allowed)
+        self.assertIsNone(self.pick(self.plan("唱首歌吧，避开民谣"), "s2"))
+        self.assertIsNone(self.pick(self.plan("唱首歌吧，避开摇滚和民谣"), "s2"))
+        self.assertEqual(self.pick(self.plan("唱首摇滚的歌吧"))["song_id"], "s1")
+
+    def test_confirmed_profile_and_scene_tags_rank_without_leaking_disabled_sources(self):
+        slots = [dict(status="active", slot_type="long_term_trait", content="用户喜欢《青鸟》"),
+                 dict(status="draft", slot_type="hard_fact", content="用户不喜欢《晚风》")]
+        self.songs[0].update(mood="轻松", scene=["睡前"], style="民谣", language="法语")
+        self.songs[1].update(tags=["摇滚"])
+
+        def first(request, history=(), **options):
+            turn = self.plan(request, history, core_slots=slots, **options)
+            return json.loads(songbook_prompt(self.songs, {}, turn).splitlines()[-1])[0]["no"]
+
+        self.assertEqual(first("唱首歌吧"), 2)
+        self.assertEqual(first("唱首歌吧", ["我不喜欢《青鸟》"]), 1)
+        self.assertEqual(first("唱首歌吧", history_enabled=False), 1)
+        for tag in ("轻松", "睡前", "民谣", "法语"):
+            self.assertEqual(first(f"唱首{tag}的歌吧"), 1)
+        self.assertEqual(first("唱首摇滚的歌吧", history_enabled=False), 2)
+
     def test_title_mentions_never_bypass_the_spontaneous_switch(self):
         previous = ["我很开心"] * 6
         for text in ("我不想再听《晚风》", "我很喜欢听你唱《晚风》", "你唱《晚风》时在想什么",
@@ -224,8 +283,11 @@ class SingingIntentTests(unittest.TestCase):
         self.assertEqual(self.pick(self.plan("再清唱《晚风》一段"))["start_s"], 36)
 
     def test_requested_lyrics_are_local_and_must_match(self):
-        lines = [dict(text="苹果布丁很香甜", time_s=3, clip_start_s=2.9, clip_end_s=6)]
-        with patch("backend.services.song_store.song_lines", side_effect=lambda s: lines if s["id"] == "s2" else []):
+        # Both title matching and excerpt selection must read the same local file.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.songs[1]["lrc_file"] = "fixture.lrc"
+        (folder / "fixture.lrc").write_text("[00:03.08]苹果布丁很香甜", encoding="utf-8")
+        with patch("backend.services.song_lyrics._folder", return_value=folder):
             cue = self.pick(self.plan("唱一下“苹果布丁”那句"))
             self.assertEqual((cue["song_id"], cue["start_s"], cue["gain_db"]), ("s2", 2.9, -2.3))
             self.assertFalse(self.plan("唱一下“红色外套”那句").allowed)

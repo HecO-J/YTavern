@@ -47,6 +47,8 @@ const CUE_CLIP_KEYWORDS: Record<string, string[]> = {
   laugh: ["laugh", "happy", "cheer", "nod"],
   head_tilt: ["tilt", "curious", "shake"],
   lean_in: ["lean", "nod"],
+  shy_fidget: ["shy", "tilt"],
+  shock_recoil: ["surprise", "shake"],
   sigh: ["sigh", "sad", "shake"],
   idle_breath: ["idle", "breath"],
 };
@@ -95,19 +97,42 @@ export interface SpeechShape {
 
 export const REST_SHAPE: SpeechShape = { form: 0, pucker: 0, tongue: 0, aperture: 1 };
 
+function voiceTarget(rms: number, peak: number, gain: number) {
+  // Fade the noise gate in across breathy vowels. A single peak cannot
+  // jump the jaw from zero to an open vowel at the old 0.009 threshold.
+  const x = clampUnit((rms - .005) / .009);
+  const energy = clampUnit((rms * .8 + peak * .2 - .008) * 5.1 * clampUnit(gain, .4, 2.2));
+  return Math.sqrt(energy) * x * x * (3 - 2 * x);
+}
+
+function approachLevel(prev: number, target: number, dt: number, speed: number) {
+  const level = prev + (target - prev) * (1 - Math.exp(-clampUnit(dt, .001, .05) * speed));
+  return !target && level < .005 ? 0 : clampUnit(level);
+}
+
 export function stepSpeechLevel(prev: number, rms: number, peak: number, gain: number, dt: number): number {
-  // A soft knee keeps quiet vowels visible. Elapsed time keeps release timing
-  // consistent on high-refresh displays and on battery-limited renderers.
-  const energy = clampUnit((rms * 0.8 + peak * 0.2 - 0.008) * 5.1 * clampUnit(gain, 0.4, 2.2));
-  const target = rms < 0.009 ? 0 : Math.sqrt(energy);
-  const speed = target > prev ? 93 : 47;
-  const level = prev + (target - prev) * (1 - Math.exp(-clampUnit(dt, 0.001, 0.05) * speed));
-  return level < 0.005 ? 0 : clampUnit(level);
+  const target = voiceTarget(rms, peak, gain);
+  return approachLevel(prev, target, dt, target > prev ? 93 : 47);
+}
+
+export function stepSingingLevel(prev: number, rms: number, peak: number, gain: number, dt: number, vocalLevel?: number) {
+  // The stem curve already has attack, hysteresis and release. Only smooth
+  // frame interpolation / handoff here. Live analysis needs more damping.
+  prev = clampUnit(prev);
+  if (vocalLevel !== undefined) {
+    const target = clampUnit(vocalLevel * .8 * clampUnit(gain, .4, 2.2) / 1.15);
+    // Limit the first closing step as well as smoothing the tail. A loud
+    // live frame can otherwise lose most of its opening in one 30 Hz step.
+    if (target < prev) return Math.max(prev - 10 * clampUnit(dt, .001, 1/30), approachLevel(prev, target, dt, 80));
+    return approachLevel(prev, target, dt, 55);
+  }
+  const target = voiceTarget(rms, Math.min(peak, rms * 2), gain);
+  return approachLevel(prev, target, dt, target > prev ? 25 : 17);
 }
 
 /** Continuous mouth-shape cues from the playback spectrum. No speech transcription or microphone. */
 export function speechShape(bins: Uint8Array | undefined, sampleRate: number, rms: number): SpeechShape {
-  if (!bins || bins.length < 64 || !Number.isFinite(sampleRate) || sampleRate < 8000 || !(rms > 0.008)) return REST_SHAPE;
+  if (!bins || bins.length < 64 || !Number.isFinite(sampleRate) || sampleRate < 8000 || !Number.isFinite(rms) || rms <= 0.005) return REST_SHAPE;
   const binHz = sampleRate / (2 * bins.length);
   // Smooth each spectral band across neighboring bins. This tolerates a moving
   // harmonic fundamental better than classifying the loudest FFT bin alone.
@@ -141,14 +166,25 @@ export function speechShape(bins: Uint8Array | undefined, sampleRate: number, rm
   };
 }
 
+export function finiteSpeechShape(shape: SpeechShape): SpeechShape {
+  return Number.isFinite(shape.form) && Number.isFinite(shape.pucker)
+    && Number.isFinite(shape.tongue) && Number.isFinite(shape.aperture) ? shape : REST_SHAPE;
+}
+
+export function finiteParameters(params?: Record<string, number>): Record<string, number> {
+  return Object.fromEntries(Object.entries(params ?? {}).filter(([, value]) => Number.isFinite(value)));
+}
+
 export function interpolateSpeechShape(prev: SpeechShape, target: SpeechShape, dt: number): SpeechShape {
   const a = 1 - Math.exp(-clampUnit(dt, 0, 0.15) * 27);
-  return {
+  prev = finiteSpeechShape(prev);
+  target = finiteSpeechShape(target);
+  return finiteSpeechShape({
     form: prev.form + (target.form - prev.form) * a,
     pucker: prev.pucker + (target.pucker - prev.pucker) * a,
     tongue: prev.tongue + (target.tongue - prev.tongue) * a,
     aperture: prev.aperture + (target.aperture - prev.aperture) * a,
-  };
+  });
 }
 
 /** Keep expression-driven brows and cheeks while audio owns the articulation.
@@ -169,6 +205,7 @@ export function stepLipSyncLevel(
   peak: number,
   gain = 1.15,
 ): number {
+  prevLevel = clampUnit(prevLevel);
   const safeRms = Number.isFinite(rms) ? Math.max(0, rms) : 0;
   const safePeak = Number.isFinite(peak) ? Math.max(0, peak) : 0;
   const energy = safeRms * 0.78 + safePeak * 0.22;
@@ -184,7 +221,7 @@ export function stepLipSyncLevel(
 /** Smoothly decays mouth opening back to zero when audio ticks stop. */
 export function decayLipSyncLevel(prevLevel: number, dtSec: number): number {
   if (!Number.isFinite(prevLevel) || prevLevel <= 0.004) return 0;
-  const decay = Math.exp(-Math.max(0, dtSec) * 32);
+  const decay = Math.exp(-Math.max(0, Number.isFinite(dtSec) ? dtSec : 0) * 32);
   const next = prevLevel * decay;
   return next < 0.004 ? 0 : next;
 }
@@ -214,7 +251,7 @@ export function resolveEmotionReaction(
 ): ResolvedLive2DReaction {
   const keys = [evt.expr, evt.emotion].filter((v): v is string => Boolean(v && v.trim()));
   const cue = evt.motion_cue
-    ? findMatchingId(availableClips, CUE_CLIP_KEYWORDS[evt.motion_cue] || [evt.motion_cue])
+    ? findMatchingId(availableClips, [evt.motion_cue, ...(CUE_CLIP_KEYWORDS[evt.motion_cue] || [])])
     : evt.state === "idle" ? findMatchingId(availableClips, ["idle", "breath"]) : undefined;
   const params: Record<string, number> = {};
   if (typeof evt.mouth_form === "number" && Number.isFinite(evt.mouth_form)) {
@@ -227,10 +264,11 @@ export function resolveEmotionReaction(
         expression: binding.expression !== undefined
           ? (binding.expression === null || availableExpressions.includes(binding.expression) ? binding.expression : undefined)
           : undefined,
-        clip: binding.clip !== undefined
-          ? (binding.clip === null || availableClips.includes(binding.clip) ? binding.clip : undefined)
-          : cue,
-        params: { ...params, ...binding.params },
+        // A manifest can explicitly opt out. Idle breathing is a default, not a gesture.
+        clip: binding.clip === null ? null
+          : evt.motion_cue && evt.motion_cue !== "idle_breath" && cue ? cue
+          : binding.clip && availableClips.includes(binding.clip) ? binding.clip : cue,
+        params: { ...params, ...finiteParameters(binding.params) },
       };
     }
   }
@@ -275,7 +313,7 @@ export function resolveGazeTarget(
   const softCurve = (val: number, maxAmp: number) =>
     clampUnit(Math.tanh(clampUnit(val, -2, 2) * 0.85) * maxAmp * scale, -maxAmp, maxAmp);
   if (typing) {
-    // Keep the eyes below the breathing arc for the entire editing session.
+    // Keep the eyes below the breathing arc during active input.
     // A passing pointer should not pull the gaze back above the text field.
     return { x: softCurve(pointerX, 0.32), y: -Math.min(0.48, 0.365 * scale) };
   }

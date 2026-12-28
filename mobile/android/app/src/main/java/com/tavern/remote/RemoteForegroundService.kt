@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -28,12 +29,13 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class RuntimeSnapshot(
     val running: Boolean = false,
+    val bindingGeneration: String = "",
+    val hostIdentity: String = "",
     val gatewayPort: Int = 0,
     val route: UpstreamRoute = UpstreamRoute(RouteMode.OFFLINE, "", 0),
     val hostReachable: Boolean = false,
@@ -51,8 +53,13 @@ data class RuntimeSnapshot(
 ) {
     fun toBridgeConnectionJson(): String = route.toConnectionInfoJson()
 
+    fun matches(profile: RemoteProfile): Boolean =
+        profile.instanceId.isNotBlank() && bindingGeneration.isNotBlank() && bindingGeneration == profile.bindingGeneration &&
+            hostIdentity == profile.hostIdentity
+
     fun resolveWebUrl(profile: RemoteProfile?): String? {
-        if (profile == null) return null
+        if (profile == null || !matches(profile) || !running || !hostReachable || authInvalid ||
+            route.mode == RouteMode.OFFLINE) return null
         val customTarget = profile.resolveCustomTarget()
         if (customTarget is CustomTarget.DirectHttps) {
             return customTarget.baseUrl
@@ -103,9 +110,11 @@ class RemoteForegroundService : Service() {
     private val authInvalid = AtomicBoolean(false)
     private val hostReachable = AtomicBoolean(false)
     private val sseConnection = AtomicReference<HttpURLConnection?>(null)
-    private val messageNotifSeq = AtomicInteger(2000)
+    private val sseLock = Any()
+    private val stopped = AtomicBoolean(false)
     private val seenEventIds = LinkedHashSet<String>()
-    private val seenEventsLock = Any()
+    private var cursorBinding = ""
+    private var lastEventId = ""
 
     @Volatile
     private var easyTierLocalPort: Int = 0
@@ -157,16 +166,24 @@ class RemoteForegroundService : Service() {
         easyTierManager = EasyTierManager(this)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         gateway = LocalGateway(
-            onRouteChanged = { route ->
-                sseConnection.getAndSet(null)?.disconnect()
-                updateForegroundNotification(route)
-                publishSnapshot()
-            },
-            onUpstreamConnectFailed = {
+            onRouteChanged = {
+                // A selected candidate is not yet a verified route.
+                stopSseLoop()
                 hostReachable.set(false)
-                lastErrorMessage = "电脑端未开启远程访问或已离线"
-                publishSnapshot()
-                scheduleReprobe(200L)
+            },
+            onUpstreamConnectFailed = { failedRoute ->
+                val binding = activeProfile.get()
+                if (!controlExecutor.isShutdown) runCatching {
+                    controlExecutor.execute {
+                        if (binding != null && activeProfile.get() === binding && gateway.activeRoute === failedRoute) {
+                            stopSseLoop()
+                            hostReachable.set(false)
+                            lastErrorMessage = "电脑端未开启远程访问或已离线"
+                            publishSnapshot()
+                            scheduleReprobe(200L)
+                        }
+                    }
+                }
             },
         )
 
@@ -181,8 +198,8 @@ class RemoteForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val initialLabel = RemoteRuntimeBus.snapshot.get().route.label
-        startForegroundCompat(buildConnectionNotification("${getString(R.string.app_name)} · $initialLabel"))
+        stopped.set(false)
+        startForegroundCompat(buildConnectionNotification(connectionLabel()))
 
         when (action) {
             ACTION_REPROBE -> scheduleReprobe(0L)
@@ -194,7 +211,9 @@ class RemoteForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        stopped.set(true)
         unregisterNetworkCallbackSafe()
+        activeProfile.set(null)
         stopSseLoop()
         reprobeFuture?.cancel(false)
         reprobeFuture = null
@@ -206,6 +225,8 @@ class RemoteForegroundService : Service() {
     }
 
     private fun stopRuntimeAndSelf() {
+        stopped.set(true)
+        activeProfile.set(null)
         stopSseLoop()
         reprobeFuture?.cancel(false)
         gateway.stop()
@@ -221,20 +242,37 @@ class RemoteForegroundService : Service() {
     }
 
     private fun applySavedProfile() {
+        if (stopped.get()) return
         val profile = store.loadProfile()
-        activeProfile.set(profile)
-        authInvalid.set(false)
-        hostReachable.set(false)
-        lastErrorMessage = ""
-
         if (profile == null) {
             stopRuntimeAndSelf()
             return
         }
+        val previous = activeProfile.get()
+        if (previous == profile && gateway.boundPort > 0) {
+            reprobeNow(previous)
+            return
+        }
+        stopSseLoop()
+        activeProfile.set(null)
+        reprobeFuture?.cancel(false)
+        hostReachable.set(false)
+        authInvalid.set(false)
+        lastErrorMessage = ""
+        val replacing = previous != null && (previous.bindingGeneration != profile.bindingGeneration ||
+            previous.hostIdentity != profile.hostIdentity)
+        if (replacing) {
+            gateway.stop()
+            easyTierManager.stop()
+            RemoteRuntimeBus.publish(RuntimeSnapshot())
+        }
+        if (stopped.get()) return
+        activeProfile.set(profile)
+        publishSnapshot()
 
         if (gateway.boundPort <= 0) {
             try {
-                gateway.start(LocalGateway.DEFAULT_GATEWAY_PORT)
+                gateway.start(if (replacing) 0 else LocalGateway.DEFAULT_GATEWAY_PORT)
             } catch (exc: Exception) {
                 lastErrorMessage = "本地网关启动失败: ${exc.message}"
                 publishSnapshot()
@@ -251,22 +289,22 @@ class RemoteForegroundService : Service() {
             0
         }
 
+        if (stopped.get() || activeProfile.get() !== profile) {
+            gateway.stop()
+            easyTierManager.stop()
+            return
+        }
         reprobeNow(profile)
-        restartSseLoop()
     }
 
     private fun scheduleReprobe(delayMs: Long) {
+        if (stopped.get() || controlExecutor.isShutdown) return
         reprobeFuture?.cancel(false)
         reprobeFuture = controlExecutor.schedule(
             {
-                if (gateway.boundPort <= 0) {
-                    applySavedProfile()
-                } else {
-                    val profile = activeProfile.get() ?: store.loadProfile()?.also { activeProfile.set(it) }
-                    if (profile != null) {
-                        reprobeNow(profile)
-                    }
-                }
+                if (stopped.get()) return@schedule
+                val profile = activeProfile.get()
+                if (gateway.boundPort <= 0 || profile == null) applySavedProfile() else reprobeNow(profile)
             },
             delayMs.coerceAtLeast(0L),
             TimeUnit.MILLISECONDS,
@@ -280,35 +318,19 @@ class RemoteForegroundService : Service() {
             easyTierLocalPort = easyTierLocalPort,
             probeTimeoutMs = LocalGateway.DEFAULT_PROBE_TIMEOUT_MS,
             easyTierReady = etAvailable,
-        )
-        val reachable = when (selected.mode) {
-            RouteMode.WIFI -> true
-            RouteMode.EASYTIER -> LocalGateway.probeLanPing(
-                host = "127.0.0.1",
-                port = easyTierLocalPort,
-                expectedInstanceId = profile.instanceId,
-                timeoutMs = 2500,
-            )
-            RouteMode.CUSTOM -> {
-                val custom = profile.resolveCustomTarget()
-                if (custom is CustomTarget.TcpGateway) {
-                    LocalGateway.probeLanPing(
-                        host = custom.host,
-                        port = custom.port,
-                        expectedInstanceId = "",
-                        timeoutMs = 2000,
-                    )
-                } else {
-                    true
-                }
-            }
-            RouteMode.OFFLINE -> false
+        ) { candidate ->
+            // The LAN race already checked the peer identity.
+            candidate.mode == RouteMode.WIFI || LocalGateway.probeRoute(profile, candidate)
         }
+        val reachable = selected.mode != RouteMode.OFFLINE
+        // Teardown can run on the main thread while a LAN or tunnel ping is in flight.
+        if (activeProfile.get() !== profile) return
         hostReachable.set(reachable)
 
-        if (!reachable && profile.resolveCustomTarget() !is CustomTarget.DirectHttps) {
+        if (!reachable) {
+            stopSseLoop()
             val etSnap = easyTierManager.statusSnapshot()
-            if (selected.mode == RouteMode.OFFLINE && etSnap.errorMessage.isNotBlank()) {
+            if (profile.easytier?.enabled == true && etSnap.errorMessage.isNotBlank()) {
                 lastErrorMessage = etSnap.errorMessage
             } else {
                 lastErrorMessage = "电脑端未开启远程访问或暂未在线"
@@ -317,17 +339,21 @@ class RemoteForegroundService : Service() {
                 scheduleReprobe(4000L)
             }
         } else {
-            lastErrorMessage = ""
+            if (!authInvalid.get()) lastErrorMessage = ""
+            if (profile.deviceToken.isNotBlank() && !sseRunning.get()) startSseLoop(profile)
         }
-        val notifyRoute = if (reachable) selected else UpstreamRoute(RouteMode.OFFLINE, "", 0, "等待连接电脑端")
-        updateForegroundNotification(notifyRoute)
         publishSnapshot()
     }
 
-    private fun publishSnapshot() {
+    private fun publishSnapshot() = synchronized(sseLock) {
+        val profile = activeProfile.get() ?: return
+        if (stopped.get()) return
+        updateForegroundNotification()
         RemoteRuntimeBus.publish(
             RuntimeSnapshot(
-                running = activeProfile.get() != null && gateway.boundPort > 0,
+                running = gateway.boundPort > 0,
+                bindingGeneration = profile.bindingGeneration,
+                hostIdentity = profile.hostIdentity,
                 gatewayPort = gateway.boundPort,
                 route = gateway.activeRoute,
                 hostReachable = hostReachable.get(),
@@ -339,28 +365,26 @@ class RemoteForegroundService : Service() {
         )
     }
 
-    private fun restartSseLoop() {
-        stopSseLoop()
-        startSseLoop()
-    }
-
-    private fun startSseLoop() {
+    private fun startSseLoop(profile: RemoteProfile) = synchronized(sseLock) {
+        if (stopped.get() || activeProfile.get() !== profile || sseRunning.get()) return
         val gen = sseGeneration.incrementAndGet()
         sseRunning.set(true)
-        val thread = Thread({ runSseLoop(gen) }, "tavern-remote-sse").apply {
+        sseThread = Thread({ runSseLoop(gen, profile) }, "tavern-remote-sse").apply {
             isDaemon = true
             start()
         }
-        sseThread = thread
     }
 
     private fun stopSseLoop() {
-        sseGeneration.incrementAndGet()
-        sseRunning.set(false)
-        sseConnected.set(false)
-        sseConnection.getAndSet(null)?.disconnect()
-        val oldThread = sseThread
-        sseThread = null
+        val (oldThread, oldConnection) = synchronized(sseLock) {
+            sseGeneration.incrementAndGet()
+            sseRunning.set(false)
+            sseConnected.set(false)
+            val thread = sseThread
+            sseThread = null
+            thread to sseConnection.getAndSet(null)
+        }
+        runCatching { oldConnection?.disconnect() }
         oldThread?.interrupt()
         if (oldThread != null && oldThread !== Thread.currentThread()) {
             try {
@@ -371,68 +395,80 @@ class RemoteForegroundService : Service() {
         }
     }
 
-    private fun runSseLoop(myGeneration: Long) {
+    private fun withCurrentSse(generation: Long, action: () -> Unit): Boolean = synchronized(sseLock) {
+        if (generation != sseGeneration.get() || !sseRunning.get() || stopped.get()) return false
+        action()
+        true
+    }
+
+    private fun runSseLoop(myGeneration: Long, profile: RemoteProfile) {
         var backoffMs = 1000L
+        var reconnect = false
         try {
             while (sseRunning.get() && sseGeneration.get() == myGeneration && !Thread.currentThread().isInterrupted) {
-                val profile = activeProfile.get()
-                if (profile == null || profile.deviceToken.isBlank()) {
-                    sseConnected.set(false)
-                    publishSnapshot()
-                    if (!sleepInterruptibly(2000L)) break
-                    continue
+                val streamBase = when (val target = profile.resolveCustomTarget()) {
+                    is CustomTarget.DirectHttps -> target.baseUrl
+                    else -> "http://127.0.0.1:${gateway.boundPort}"
                 }
-                val customTarget = profile.resolveCustomTarget()
-                val streamBase = when (customTarget) {
-                    is CustomTarget.DirectHttps -> customTarget.baseUrl
-                    else -> {
-                        val gwPort = gateway.boundPort
-                        if (gwPort <= 0 || gateway.activeRoute.mode == RouteMode.OFFLINE) "" else "http://127.0.0.1:$gwPort"
-                    }
-                }
-                if (streamBase.isEmpty()) {
-                    sseConnected.set(false)
-                    publishSnapshot()
-                    if (!sleepInterruptibly(1500L)) break
-                    continue
-                }
-
                 var conn: HttpURLConnection? = null
                 try {
+                    // A reconnect may beat the scheduled route reprobe after a network change.
+                    if (reconnect && !LocalGateway.probeRoute(profile, gateway.activeRoute)) break
+                    reconnect = true
+                    val cursor = synchronized(sseLock) {
+                        if (sseGeneration.get() != myGeneration) return
+                        if (cursorBinding != profile.bindingGeneration) {
+                            cursorBinding = profile.bindingGeneration
+                            seenEventIds.clear()
+                            lastEventId = ""
+                        }
+                        lastEventId
+                    }
                     val url = URL("$streamBase/api/remote/notifications/stream")
                     conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
+                        instanceFollowRedirects = false
                         connectTimeout = 10_000
                         readTimeout = 45_000
                         useCaches = false
                         setRequestProperty("Authorization", "Bearer ${profile.deviceToken}")
                         setRequestProperty("Accept", "text/event-stream")
                         setRequestProperty("Cache-Control", "no-cache")
+                        if (cursor.isNotEmpty()) setRequestProperty("Last-Event-ID", cursor)
                     }
-                    sseConnection.set(conn)
+                    if (!withCurrentSse(myGeneration) { sseConnection.set(conn) }) break
                     val status = conn.responseCode
                     if (status == 401 || status == 403) {
-                        authInvalid.set(true)
-                        sseConnected.set(false)
-                        lastErrorMessage = "设备授权已失效，请重新扫码或输入配对码"
-                        publishSnapshot()
+                        withCurrentSse(myGeneration) {
+                            seenEventIds.clear()
+                            lastEventId = ""
+                            authInvalid.set(true)
+                            sseConnected.set(false)
+                            lastErrorMessage = "设备授权已失效，请重新扫码或输入配对码"
+                            publishSnapshot()
+                        }
                         break
                     }
-                    if (status != 200) {
+                    if (status != 200 || !conn.contentType.orEmpty().startsWith("text/event-stream")) {
                         throw IllegalStateException("SSE HTTP $status")
                     }
 
-                    sseConnected.set(true)
+                    if (!withCurrentSse(myGeneration) {
+                            authInvalid.set(false)
+                            lastErrorMessage = ""
+                            sseConnected.set(true)
+                            publishSnapshot()
+                        }) break
                     backoffMs = 1000L
-                    publishSnapshot()
 
                     BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                         val dataBuf = StringBuilder()
                         while (sseRunning.get() && sseGeneration.get() == myGeneration && !Thread.currentThread().isInterrupted) {
                             val line = reader.readLine() ?: break
+                            if (sseGeneration.get() != myGeneration) break
                             if (line.isEmpty()) {
                                 if (dataBuf.isNotEmpty()) {
-                                    handleSsePayload(dataBuf.toString())
+                                    withCurrentSse(myGeneration) { handleSsePayload(dataBuf.toString()) }
                                     dataBuf.setLength(0)
                                 }
                                 continue
@@ -446,9 +482,7 @@ class RemoteForegroundService : Service() {
                                 dataBuf.append(chunk)
                             }
                         }
-                        if (dataBuf.isNotEmpty()) {
-                            handleSsePayload(dataBuf.toString())
-                        }
+                        // EOF without the blank line is an incomplete frame. Retry from the last complete one.
                     }
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
@@ -461,8 +495,11 @@ class RemoteForegroundService : Service() {
                         conn?.disconnect()
                     } catch (_: Exception) {
                     }
-                    sseConnected.set(false)
-                    publishSnapshot()
+                    withCurrentSse(myGeneration) {
+                        sseConnected.set(false)
+                        publishSnapshot()
+                        if (!authInvalid.get() && reprobeFuture?.isDone != false) scheduleReprobe(1500L)
+                    }
                 }
 
                 if (!sseRunning.get() || sseGeneration.get() != myGeneration) break
@@ -470,11 +507,11 @@ class RemoteForegroundService : Service() {
                 backoffMs = minOf(backoffMs * 2L, 15_000L)
             }
         } finally {
-            if (sseGeneration.get() == myGeneration) {
+            withCurrentSse(myGeneration) {
                 sseRunning.set(false)
+                sseConnected.set(false)
+                publishSnapshot()
             }
-            sseConnected.set(false)
-            publishSnapshot()
         }
     }
 
@@ -493,6 +530,7 @@ class RemoteForegroundService : Service() {
         }
         val kind = obj.optString("kind", "").trim()
         val sessionId = obj.optString("session_id", "").trim()
+        val characterId = obj.optString("character_id", "").trim()
         val charName = obj.optString("character_name", "").trim().ifEmpty { getString(R.string.app_name) }
         val preview = obj.optString("preview", "").trim().ifEmpty {
             if (kind == "proactive") "想和你聊聊天" else "发来了一条新消息"
@@ -500,11 +538,13 @@ class RemoteForegroundService : Service() {
         if (RemoteRuntimeBus.isMainForeground.get()) {
             return
         }
-        postMessageNotification(charName, preview, sessionId, eventId)
+        postMessageNotification(charName, preview, characterId, sessionId, eventId)
     }
 
     private fun markEventSeen(eventId: String): Boolean {
-        synchronized(seenEventsLock) {
+        synchronized(sseLock) {
+            // The JSON event_id mirrors the SSE id, including on older servers without id lines.
+            if (eventId.matches(Regex("[a-zA-Z0-9_.:-]{1,128}"))) lastEventId = eventId
             if (!seenEventIds.add(eventId)) return false
             if (seenEventIds.size > 64) {
                 val first = seenEventIds.iterator()
@@ -517,28 +557,27 @@ class RemoteForegroundService : Service() {
         }
     }
 
-    private fun postMessageNotification(title: String, body: String, sessionId: String, eventId: String) {
+    private fun postMessageNotification(title: String, body: String, characterId: String, sessionId: String, eventId: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
             if (!granted) return
         }
 
-        val notifId = if (eventId.isNotEmpty()) {
-            2000 + (eventId.hashCode() and 0x0FFF)
-        } else {
-            messageNotifSeq.incrementAndGet()
-        }
-
+        if (sessionId.isEmpty() || characterId.isEmpty()) return
+        val binding = activeProfile.get()?.bindingGeneration ?: return
+        val conversation = Uri.Builder().scheme("tavern").authority("notification")
+            .appendPath(binding).appendPath(characterId).appendPath(sessionId).build()
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            if (sessionId.isNotEmpty()) {
-                putExtra(EXTRA_SESSION_ID, sessionId)
-            }
+            data = conversation.buildUpon().appendQueryParameter("event", eventId).build()
+            putExtra(EXTRA_BINDING, binding)
+            putExtra(EXTRA_CHARACTER_ID, characterId)
+            putExtra(EXTRA_SESSION_ID, sessionId)
         }
         val contentIntent = PendingIntent.getActivity(
             this,
-            notifId,
+            NOTIFICATION_ID_MESSAGE,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -555,7 +594,7 @@ class RemoteForegroundService : Service() {
             .build()
 
         try {
-            notificationManager.notify(notifId, notification)
+            notificationManager.notify(conversation.toString(), NOTIFICATION_ID_MESSAGE, notification)
         } catch (_: SecurityException) {
         }
     }
@@ -616,15 +655,20 @@ class RemoteForegroundService : Service() {
             .build()
     }
 
-    private fun updateForegroundNotification(route: UpstreamRoute) {
-        val text = when (route.mode) {
+    private fun connectionLabel(): String {
+        if (authInvalid.get()) return "设备授权已失效，请重新配对"
+        if (!hostReachable.get()) return "正在寻找可用连接…"
+        return when (gateway.activeRoute.mode) {
             RouteMode.WIFI -> "已连接（Wi-Fi 直连）"
             RouteMode.EASYTIER -> "已连接（加密专线）"
             RouteMode.CUSTOM -> "已连接（自定义地址）"
             RouteMode.OFFLINE -> "正在寻找可用连接…"
         }
+    }
+
+    private fun updateForegroundNotification() {
         try {
-            notificationManager.notify(NOTIFICATION_ID_CONNECTION, buildConnectionNotification(text))
+            notificationManager.notify(NOTIFICATION_ID_CONNECTION, buildConnectionNotification(connectionLabel()))
         } catch (_: SecurityException) {
         }
     }
@@ -676,6 +720,9 @@ class RemoteForegroundService : Service() {
         const val CHANNEL_CONNECTION = "tavern_connection"
         const val CHANNEL_MESSAGES = "tavern_messages"
         const val NOTIFICATION_ID_CONNECTION = 1001
+        private const val NOTIFICATION_ID_MESSAGE = 2000
+        const val EXTRA_BINDING = "extra_binding"
+        const val EXTRA_CHARACTER_ID = "character_id"
         const val EXTRA_SESSION_ID = "extra_session_id"
 
         const val ACTION_START_OR_RELOAD = "com.tavern.remote.action.START_OR_RELOAD"

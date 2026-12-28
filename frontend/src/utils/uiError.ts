@@ -10,6 +10,7 @@ export function uiError(message: string, error: unknown, module = "frontend"): s
   const hint = (error as {detail?: unknown} | null)?.detail;
   if (status === 422 && hint === "这是世界设定文件，请到「世界设定」页导入。") return hint;
   if (status === 409 && hint === "角色档案已在其他页面更新，请先复制草稿，再重新载入档案。") return hint;
+  if (status === 409 && hint === "消息版本或内容已变化，请先复制草稿，再重新打开编辑。") return hint;
   if (status === 409) {
     const detail = (error as {detail?: unknown}).detail;
     if (typeof detail === "string" && detail.startsWith("主线仅允许更改最新一轮")) {

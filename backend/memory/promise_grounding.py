@@ -1,7 +1,7 @@
 """Check proposed commitments against the actual speakers before sleep writes anything."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 import unicodedata
 
@@ -46,8 +46,152 @@ _TOPIC_NOISE = re.compile(r"提醒|叫醒|记得|别忘了?|不要|不用|不需
                           r"早上|下午|一起|我们|咱们|陪我|陪你|帮我|帮你|再来|一下|[你我他她了的吧啊]")
 
 
+_NUMBER = r"(?:[0-9]{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|零?[一二两三四五六七八九]|零)"
+_QUARTERS = r"[一二两三123]"
+_RELATIVE = (rf"(?:(?P<hours>{_NUMBER})个?(?:(?P<extra_half>半)小时|小时(?:(?P<after_half>半)|"
+             rf"又?(?P<extra_minutes>{_NUMBER})分钟?)?)|半个?小时|(?P<minutes>{_NUMBER})分钟?|"
+             rf"(?P<quarters>{_QUARTERS})刻钟?)(?:以|之)?后")
+_CLOCK = (rf"(?:今天|今晚)?(?P<period>上午|下午|中午|晚上|凌晨|早上)?(?P<hour>{_NUMBER})"
+          rf"(?::(?P<minute>\d\d)|[点时](?:(?P<half>半)|(?P<quarter>{_QUARTERS})刻|(?P<part>{_NUMBER})分?)?)")
+_TIME = re.compile(rf"(?<![\d零一二两三四五六七八九十百])(?:{_RELATIVE}|{_CLOCK})")
+_TIME_NUMERALS = r"[\d零一二两三四五六七八九十百千万几半]"
+_OTHER_TIME = re.compile(
+    r"明[日天早晚年晨]|后[天年]|次日|翌日|周[一二三四五六日天末]|星期|礼拜|[节年假][前后]|"
+    r"(?:[下本这隔]|每隔?)个?(?:年|季|月|周|天|日|晚|工作日)|[年月][初中底末]|"
+    rf"{_TIME_NUMERALS}+个?半?(?:年|季度?|月|周|日|号|天|工作日|分|秒|刻|点|时)|"
+    r"\d+[-/.]\d+|\d+[hH]|钟头|小时|分钟|刻钟|上午|下午|中午|晚上|凌晨|早上|傍晚|清晨|半夜|"
+    r"大概|大约|差不多|左右|前后|约莫|将近")
+_TIME_SUFFIX = re.compile(
+    rf"[\d刻半多点时分秒:]|钟?(?:以|之)?[前后]|左右|至|(?:钟?再?过|到|差|零|又){_TIME_NUMERALS}")
+_DIRECT = re.compile(r"(?:请你?|麻烦你?|帮我|记得|到时|能不能|可以|在|过){0,4}"
+                     r"(?P<action>提醒我|叫醒我|叫我|喊我|通知我)(?P<task>[^。！!？?；;，,\n]{0,100})[。！!？?]*")
+_AGREEMENT = re.compile(r"(?:我们|咱们|咱俩)?(?:约好|说好|说定)了?,?(?:我们|咱们|咱俩)?一起[^,。!？?；;\n]{2,80}[。!]*")
+_WORDING = re.compile(r"这句|这段话|(?:怎么|如何)(?:翻译|说|写|读|表达|措辞)|什么意思|翻译成")
+_CALL_ACTION = re.compile(r"一下[吧啊呀哦]?$|起床|起来|出发|出门|开会|上课|下班|休息|睡觉|复习|"
+                          r"吃饭|吃药|喝水|拿快递|取件|取快递|做饭|做作业|看书|交作业|写作业|"
+                          r"跑步|买菜|回家|打电话|关灯|关火|开车|洗澡|去.+")
+
+
+def _number(raw):
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    digits = "零一二三四五六七八九"
+    tens, ten, units = raw.replace("两", "二").lstrip("零").partition("十")
+    if not ten:
+        return digits.find(tens)
+    return digits.find(tens or "一") * 10 + digits.find(units or "零")
+
+
+def reminder_time(text, sent):
+    """Resolve one exact delay or local wall time within the next two hours."""
+    matches = list(_TIME.finditer(text))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    before, after = text[:match.start()], text[match.end():]
+    # Never schedule just the suffix of a date, a range or an unsupported duration.
+    if (_PAST.search(text) or _OTHER_TIME.search(before) or _OTHER_TIME.search(after)
+            or before.endswith(("约", "差", "个半", "个", "百"))
+            or re.search(r"[\d一二两三四五六七八九十][.到至~/-]$", before)
+            or _TIME_SUFFIX.match(after)):
+        return None
+    if match["hour"]:
+        hour = _number(match["hour"])
+        minute = _number(match["minute"] or match["part"])
+        if match["half"]:
+            minute = 30
+        elif match["quarter"]:
+            minute = 15 * _number(match["quarter"])
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            return None
+        if hour > 12 and match["period"] in ("上午", "早上", "凌晨"):
+            return None
+        if 1 <= hour < 12 and re.search("下午|晚上|今晚|中午", match[0]):
+            hour += 12
+        elif 1 <= hour < 12 and not match["period"] and sent.hour >= 12 and "点" in match[0]:
+            hour += 12
+        if ("今晚" in match[0] or match["period"] == "晚上") and hour < 18:
+            return None
+        trigger = sent.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    else:
+        if match["hours"]:
+            extra = 30 if match["extra_half"] or match["after_half"] else _number(match["extra_minutes"])
+            if extra >= 60:
+                return None
+            delay = _number(match["hours"]) * 60 + extra
+        elif match["quarters"]:
+            delay = 15 * _number(match["quarters"])
+        else:
+            delay = _number(match["minutes"]) if match["minutes"] else 30
+        trigger = sent + timedelta(minutes=delay)
+    return trigger if sent < trigger <= sent + timedelta(hours=2) else None
+
+
+def _direct_reminder(line):
+    match = _DIRECT.fullmatch(_TIME.sub("", line, count=1).strip(","))
+    if not match or _WORDING.search(line) or re.search(r"提醒我|叫醒我|叫我|通知我", match["task"]):
+        return ""
+    # Without a recognizable action, “叫我小王” may just be a form of address.
+    if (match["action"] in {"叫我", "喊我"} and match["task"]
+            and not _CALL_ACTION.match(match["task"])):
+        return ""
+    action = "叫醒" if match["action"] == "叫醒我" else "提醒"
+    return action + "你" + match["task"]
+
+
+def near_term_request(mid, text, reply, sent):
+    """Only a direct, unquoted command qualifies. Leave ambiguous turns to consolidation."""
+    if len(text) > 180 or _QUOTED.search(text) or _REPORTED.search(text) or _PERSONAL_ALARM.search(text):
+        return None
+    line = re.sub(r"[ \t]+", "", unicodedata.normalize("NFKC", text))
+    if _WORDING.search(line):
+        return None
+    if re.search(r"(?:不能|没法|无法|不会|不支持|做不到|不可以|拒绝|不方便|没办法|不行|办不到|没有)"
+                 r".{0,16}(?:提醒|叫醒|叫你|通知|设置|定时|闹钟)|(?:提醒|闹钟).{0,10}(?:不了|做不到|不支持|设不了)"
+                 r"|(?:无法|没法|不能|没办法)做到|做不到|办不到"
+                 r"|^(?:抱歉|对不起)?[,， ]*我?(?:不行|没办法|拒绝)[。！!，, ]*$", reply):
+        return None
+    trigger = reminder_time(line, sent)
+    if not trigger or _NO.search(line) or re.search(r"明天|后天|每[天周]|如果|假如|举例|比如|假设|可能|大概|左右", line):
+        return None
+    content = _direct_reminder(line)
+    if not content and not (_NO.search(reply) or _QUESTION.search(line)):
+        agreement = _TIME.sub("", line).strip(",")
+        if _AGREEMENT.fullmatch(agreement):
+            content = agreement
+    if not content:
+        return None
+    grounding = PromiseGrounding([(mid, "user", line), ("", "assistant", reply)], {mid})
+    if (grounding.source(mid, content, "scheduled_event") == mid
+            and grounding.matches_schedule(mid, content, trigger, sent)):
+        return content, trigger
+    return None
+
+
 def _compact(text):
     return re.sub(r"[\W_]+", "", text)
+
+
+def reminder_task(text):
+    """Keep the entire action and object together, including distinguishing modifiers."""
+    task = _compact(_TIME.sub("", unicodedata.normalize("NFKC", text)))
+    task = re.sub(r"^(?:今天|明天|到时)?(?:再)?(?:提醒|通知|叫|喊)[你我]?", "", task)
+    task = re.sub(r"的?提醒$", "", task)
+    return re.sub(r"^去(?=..)", "", task)
+
+
+def completed_task(line, content):
+    task = reminder_task(content)
+    if len(task) < 2:
+        return False
+    verb, obj = re.escape(task[0]), re.escape(task[1:])
+    # Bind the completion marker to the target predicate, never to another clause.
+    return bool(re.fullmatch(
+        rf"我?(?:已(?:经)?{verb}{obj}[了啦]|(?:已(?:经)?)?(?:去?{verb}(?:完|到|过|好){obj}[了啦]|"
+        rf"{verb}{obj}(?:搞定了|完成了)|{verb}了{obj}|把?{obj}(?:已经)?{verb}(?:完|到|过|好)?[了啦]))",
+        _compact(line)))
 
 
 def _clauses(text):
@@ -97,16 +241,7 @@ def _hour_matches(clause, hour):
     if len(matches) != 1:
         return True
     match = matches[0]
-    value = match[1].replace("两", "二")
-    if value.isdigit():
-        stated = int(value)
-    else:
-        digits = "零一二三四五六七八九"
-        tens, ten, units = value.partition("十")
-        if not ten:
-            stated = digits.find(value)
-        else:
-            stated = digits.find(tens or "一") * 10 + digits.find(units or "零")
+    stated = _number(match[1])
     if not 0 <= stated <= 23:
         return False
     prefix = clause[:match.start()]
@@ -137,7 +272,7 @@ def _withdrawal_matches(clause, terms):
         return False
     if _REMINDER.search(clause) and _CANCEL.search(clause):
         # “钢琴比赛报名表” and “唱歌比赛报名表” share a suffix, but neither names the other.
-        return words <= terms or terms <= words
+        return terms <= words
     return True
 
 
@@ -212,6 +347,8 @@ class PromiseGrounding:
         terms = _promise_topics(content)
         if "叫醒" in content and not terms and "叫醒我" in line:
             return True
+        if not acceptance and _TIME.search(line) and content == _direct_reminder(line):
+            return True
         if not terms & _topics(basis):
             return False
         if acceptance:
@@ -272,6 +409,8 @@ class PromiseGrounding:
         user = self.users[mid]
         accepted = _yes(user)
         basis = self.previous[mid] if accepted else user
+        if not accepted and _TIME.search(user) and content == _direct_reminder(user):
+            return _hour_matches(user, trigger.astimezone(now.tzinfo).hour)
         terms = _promise_topics(content)
         for part in _clauses(basis):
             moving = _reschedule(part, accepted_offer=accepted)
@@ -382,5 +521,7 @@ class PromiseGrounding:
                         result.update(matches)
                 elif (_COMPLETED.search(clause) and not _NO.search(clause)
                       and not re.search(r"没|未|准备|打算|还要|将要", clause)):
-                    result.update(matches.intersection(proposed))
+                    candidates = matches.intersection(proposed)
+                    result.update(p["id"] for p in active if p["id"] in candidates
+                                  and (not _REMINDER.search(p["content"]) or completed_task(clause, p["content"])))
         return sorted(result)

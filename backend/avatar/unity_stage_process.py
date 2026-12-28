@@ -6,31 +6,40 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import inspect
-import io
+import io as io
 import json
 import logging
 import os
 import secrets
 import socket
 import subprocess
-import threading
+import threading as threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass as dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal as Literal, Optional, Sequence
 
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from backend.avatar.stage_frames import StageFrame as StageFrame, StageFrames as _StageFrames
 from backend.avatar.stage_protocol import (
-    ACTIVITY_STATES,
+    ACTIVITY_STATES as ACTIVITY_STATES,
     DEFAULT_M1_OUTFIT_ID,
-    compute_locked_16_9_viewport,
-    crop_thumbnail_rgba_256,
-    decode_qoi_rgba,
+    compute_locked_16_9_viewport as compute_locked_16_9_viewport,
+    crop_thumbnail_rgba_256 as crop_thumbnail_rgba_256,
+    decode_qoi_rgba as decode_qoi_rgba,
     load_merged_outfits,
     resolve_default_outfit_id,
 )
+from backend.avatar.stage_thumbnails import StageThumbnails as _StageThumbnails
+from backend.avatar.stage_viewports import (
+    _VALID_WINDOW_MODES as _VALID_WINDOW_MODES,
+    StageViewports as _StageViewports,
+    StreamView as StreamView,
+    WindowMode as WindowMode,
+)
+from backend.avatar.vrm_metadata import public_outfit_tuning
 from backend.core.instance import windows_port_idle
 from backend.core.paths import (
     BUILTIN_STAGE_DIR,
@@ -43,26 +52,17 @@ from backend.core.paths import (
 
 LOGGER = logging.getLogger(__name__)
 
-WindowMode = Literal["embedded", "sleep", "desktop_pet"]
-_VALID_WINDOW_MODES: frozenset[str] = frozenset({"embedded", "sleep", "desktop_pet"})
 _MAX_WS_PAYLOAD_BYTES = 24 * 1024 * 1024  # Worst-case 1440p QOI uses five bytes per pixel.
 _STILL_ACTIVE = 259
 
 
-@dataclass
-class StreamView:
-    activity: str = "foreground"
-    height: int = 1080
-    quality: str = "hd60"
-
-
-@dataclass(frozen=True)
-class StageFrame:
-    """Single QOI frame or diagnostic error emitted by YousaStage.exe."""
-
-    sequence: int
-    qoi: bytes = b""
-    error: str = ""
+def _outfit_asset(payload: dict[str, Any]) -> tuple[str, Optional[int]]:
+    """An ID can refer to a user override or the built-in file it shadows."""
+    path = str(payload.get("path") or "")
+    try:
+        return path, os.stat(path).st_mtime_ns
+    except (OSError, ValueError):
+        return path, None
 
 
 def _alloc_free_loopback_port() -> int:
@@ -158,9 +158,9 @@ class UnityStageProcess:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._start_lock: Optional[asyncio.Lock] = None
         self._send_lock: Optional[asyncio.Lock] = None
-        self._frame_cond: Optional[asyncio.Condition] = None
 
         self._proc: Any = None
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._child_pid: Optional[int] = None
         self._port: Optional[int] = None
         self._ws: Any = None
@@ -170,30 +170,21 @@ class UnityStageProcess:
 
         self._closed = False
         self._ready = False
-        self._mode: WindowMode = "sleep"
-        self._resume_mode: WindowMode = "sleep"
-        self._resume_spout = False
-        self._activity = "foreground"
-        self._tray_sleep = False
-        self._tts_yield = False
-        self._quality = "hd60"
-        self._viewport = compute_locked_16_9_viewport(1080)
-        self._sent_viewport = None
-        self._viewport_task: Optional[asyncio.Task] = None
-        self._spout_enabled = False
-        self._subscribers = 0
-        self._remote_subscribers = 0
-        self._remote_hd_subscribers = 0
-        self._views: dict[object, StreamView] = {}
+        self._frames = _StageFrames()
+        self._viewports = _StageViewports(self, self._frames)
+        self._thumbnails = _StageThumbnails()
+
         outfits = self.list_outfits()
         self._active_outfit_id = self.default_outfit_id(outfits)
         self._pending_load_outfit_id: Optional[str] = None
         self._loaded_outfit_id: Optional[str] = None
+        self._pending_asset: Optional[tuple[str, Optional[int]]] = None
+        self._loaded_asset: Optional[tuple[str, Optional[int]]] = None
+        self._outfit_generation = 0
         self._queued_outfit_id: Optional[str] = None
-        self._thumb_lock = threading.Lock()
-        self._thumb_capture_inflight: set[str] = set()
-        self._thumb_checked_present: set[str] = set()
-        self._thumb_threads: list[threading.Thread] = []
+        self._queued_tuning: dict[str, dict[str, Any]] = {}
+        self._failed_outfit_id: Optional[str] = None
+        self._unloaded = False
         self._player_stats: dict[str, Any] = {}
         self._player_capabilities: list[str] = []
         self._player_version = ""
@@ -202,9 +193,6 @@ class UnityStageProcess:
         self._restarts_exhausted = False
         self._exhausted_at = 0.0
         self._last_error = ""
-        self._latest_frame = StageFrame(0)
-        self._latest_error = StageFrame(0)
-        self._push_listeners: set[asyncio.Event] = set()
         self._event_callback: Optional[Callable[[dict[str, Any]], Any]] = None
 
     @property
@@ -236,28 +224,36 @@ class UnityStageProcess:
     def active_outfit_id(self) -> str:
         return self._active_outfit_id
 
+    @property
+    def outfit_generation(self) -> int:
+        """Invalidate encodes even when a replacement reuses the previous ID."""
+        return self._outfit_generation
+
+    @property
+    def failed_outfit_id(self) -> Optional[str]:
+        return self._failed_outfit_id
+
     def set_active_outfit_id(self, outfit_id: str) -> None:
         cleaned = str(outfit_id or "").strip()
         self._active_outfit_id = cleaned
+        self._unloaded = not cleaned
+        # An offline fallback may shadow the very ID sent during startup.
+        self._outfit_generation += 1
 
     def clear_thumb_cache(self, outfit_id: str) -> None:
-        cleaned = str(outfit_id or "").strip()
-        if cleaned:
-            with self._thumb_lock:
-                self._thumb_checked_present.discard(cleaned)
+        self._thumbnails.clear_thumb_cache(outfit_id)
 
     @property
     def is_running(self) -> bool:
         return self._is_running()
 
     def _ensure_loop_primitives(self) -> asyncio.AbstractEventLoop:
-        """Bind asyncio Lock/Condition lazily to the active loop (Python 3.9 compatibility)."""
+        """Bind asyncio locks lazily to the active loop (Python 3.9 compatibility)."""
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             self._loop = loop
             self._start_lock = asyncio.Lock()
             self._send_lock = asyncio.Lock()
-            self._frame_cond = asyncio.Condition()
         return loop
 
     def _get_start_lock(self) -> asyncio.Lock:
@@ -270,24 +266,26 @@ class UnityStageProcess:
         assert self._send_lock is not None
         return self._send_lock
 
-    def _get_frame_cond(self) -> asyncio.Condition:
-        self._ensure_loop_primitives()
-        assert self._frame_cond is not None
-        return self._frame_cond
-
     def set_event_callback(self, callback: Optional[Callable[[dict[str, Any]], Any]]) -> None:
         """Register an optional listener for upstream JSON events from the Unity player."""
         self._event_callback = callback
 
-    def list_outfits(self) -> list[dict[str, Any]]:
+    def list_outfits(self, *, for_player: bool = False) -> list[dict[str, Any]]:
         """Return merged read-only built-in and writable user outfits with overrides."""
-        return load_merged_outfits(
+        outfits = load_merged_outfits(
             self._builtin_outfits_dir,
             self._user_outfits_dir,
             self._overrides_file,
             legacy_user_dir=self._legacy_user_dir, legacy_overrides=self._legacy_overrides,
             preferred_id=self._preferred_id, reference_id=self._reference_id,
         )
+        if not for_player:
+            # /api/avatars projects these two fields directly. Unity alone
+            # needs the other authored controls, including lights and vectors.
+            for item in outfits:
+                for field in ("tuning", "default_tuning"):
+                    item[field] = public_outfit_tuning(item.get(field))
+        return outfits
 
     def _is_running(self) -> bool:
         return (
@@ -298,11 +296,20 @@ class UnityStageProcess:
         )
 
     def _build_load_outfit_payload(self, outfit_id: str) -> dict[str, Any]:
-        outfits = self.list_outfits()
+        outfits = self.list_outfits(for_player=True)
         fallback_id = self.default_outfit_id(outfits)
         target_id = str(outfit_id or fallback_id).strip() or fallback_id
         for outfit in outfits:
             if outfit["id"] == target_id:
+                # Runtime-only extensions. Preserve authored bindings and the catalog cache.
+                authored = outfit.get("morph_map")
+                morph_map = dict(authored) if isinstance(authored, dict) else {}
+                for channel, shape in (
+                    ("iris_squash", "瞳縦潰れ"), ("highlight_down", "高光下移"),
+                    ("pupil_large", "瞳大"), ("pupil_small", "瞳小"), ("iris_narrow", "瞳細"),
+                    ("lid_left", "ウィンク２"), ("lid_right", "ｳｨﾝｸ２右"),
+                ):
+                    morph_map.setdefault(channel, [[shape, 1.0]])
                 return {
                     "type": "load_outfit",
                     "outfit_id": outfit["id"],
@@ -311,8 +318,9 @@ class UnityStageProcess:
                     "body_type": outfit.get("body_type", "standard"),
                     "default_stance": outfit.get("default_stance", "seated"),
                     "arm_scale": outfit.get("arm_scale", 1.0),
-                    "morph_map": outfit.get("morph_map", {}),
-                    "outfit_tuning": outfit.get("tuning", {}),
+                    "morph_map": morph_map,
+                    # Viewports own the global FPS ceiling, including on outfit changes.
+                    "outfit_tuning": {k: v for k, v in outfit.get("tuning", {}).items() if k != "fps_limit"},
                 }
         return {
             "type": "load_outfit",
@@ -356,7 +364,7 @@ class UnityStageProcess:
                 tmp.unlink(missing_ok=True)
 
     def _remove_lockfile(self) -> None:
-        if not self._lock_path.exists():
+        if self._proc is not None or not self._lock_path.exists():
             return
         try:
             data = json.loads(self._lock_path.read_text(encoding="utf-8"))
@@ -370,23 +378,36 @@ class UnityStageProcess:
             pass
 
     async def _terminate_proc(self) -> None:
-        ws, self._ws = self._ws, None
-        self._ready = False
+        # Detach both resources before yielding. Concurrent startup joins this exact
+        # cleanup, even when the old reader initiated it outside the start lock.
+        task = self._cleanup_task
+        if task is None or task.done():
+            ws, self._ws = self._ws, None
+            proc, self._proc = self._proc, None
+            self._ready = False
+            self._child_pid = self._port = None
+            if ws is None and proc is None:
+                return
+            task = self._cleanup_task = asyncio.create_task(self._reclaim_player(ws, proc))
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _reclaim_player(self, ws, proc) -> None:
         if ws is not None:
             ws_loop = getattr(ws, "loop", None)
-            try:
-                cur_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                cur_loop = None
-            if ws_loop is None or (not ws_loop.is_closed() and ws_loop is cur_loop):
+            if ws_loop is None or ws_loop is asyncio.get_running_loop():
                 try:
-                    await ws.close()
-                except Exception:
+                    await asyncio.wait_for(ws.close(), timeout=1.0)
+                except (asyncio.CancelledError, Exception):
                     pass
 
-        proc, self._proc = self._proc, None
-        self._child_pid = None
-        self._port = None
         if proc is None:
             return
 
@@ -397,7 +418,7 @@ class UnityStageProcess:
                     res = method()
                     if inspect.isawaitable(res):
                         await res
-                except Exception:
+                except (asyncio.CancelledError, Exception):
                     pass
                 break
 
@@ -423,96 +444,25 @@ class UnityStageProcess:
                     kill()
                 except Exception:
                     pass
-
-    async def _publish_frame(self, *, qoi: bytes = b"", error: str = "") -> None:
-        cond = self._get_frame_cond()
-        async with cond:
-            self._latest_frame = StageFrame(
-                self._latest_frame.sequence + 1,
-                qoi=qoi,
-                error=error,
-            )
-            if error:
-                self._latest_error = self._latest_frame
-            for listener in self._push_listeners:
-                listener.set()
-            cond.notify_all()
-
-    def _capture_thumb_worker(self, oid: str, outfit_dir: Path, qoi_bytes: bytes) -> None:
-        """Decode one live QOI frame off-thread and atomically save 256x256 thumb.png."""
-        tmp_path: Optional[Path] = None
-        try:
-            thumb_path = outfit_dir / "thumb.png"
-            if self._closed or not outfit_dir.is_dir():
-                return
-            if thumb_path.is_file():
-                with self._thumb_lock:
-                    self._thumb_checked_present.add(oid)
-                return
-
-            rgba_img = decode_qoi_rgba(qoi_bytes)
-            thumb = crop_thumbnail_rgba_256(rgba_img, size=256, top_pad_ratio=0.08)
-            if thumb.getchannel("A").getextrema()[1] <= 16:
-                return
-
-            buf = io.BytesIO()
-            thumb.save(buf, format="PNG")
-            png_bytes = buf.getvalue()
-            if self._closed or not outfit_dir.is_dir():
-                return
-
-            tmp_path = outfit_dir / f"thumb.png.{secrets.token_hex(4)}.tmp"
-            tmp_path.write_bytes(png_bytes)
-            tmp_path.replace(thumb_path)
-            with self._thumb_lock:
-                self._thumb_checked_present.add(oid)
-        except Exception as exc:
-            LOGGER.warning("First-frame thumb capture failed for %s (%s)", oid, type(exc).__name__)
-        finally:
-            if tmp_path is not None and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            with self._thumb_lock:
-                self._thumb_capture_inflight.discard(oid)
-
-    def _maybe_capture_user_thumb(self, qoi_bytes: bytes) -> None:
-        """Trigger a single background thumb capture if active user outfit has no thumb.png."""
-        if self._closed or self._pending_load_outfit_id is not None:
+        if callable(poll) and poll() is None:
+            self._proc = proc
+            self._child_pid = getattr(proc, "pid", None)
+            self._last_error = "旧舞台进程尚未退出，已阻止重复启动。"
             return
-        oid = self._active_outfit_id
-        if not oid:
-            return
-
-        with self._thumb_lock:
-            if oid in self._thumb_checked_present or oid in self._thumb_capture_inflight:
-                return
-            outfit = next((o for o in self.list_outfits() if o["id"] == oid), None)
-            if outfit is None or outfit.get("source") != "user":
-                self._thumb_checked_present.add(oid)
-                return
-            outfit_dir = Path(outfit["outfit_dir"])
-            if (outfit_dir / "thumb.png").is_file():
-                self._thumb_checked_present.add(oid)
-                return
-            self._thumb_capture_inflight.add(oid)
-            self._thumb_threads = [t for t in self._thumb_threads if t.is_alive()]
-            worker = threading.Thread(
-                target=self._capture_thumb_worker,
-                args=(oid, outfit_dir, qoi_bytes),
-                name=f"ytavern-thumb-{oid}",
-                daemon=True,
-            )
-            self._thumb_threads.append(worker)
-            worker.start()
+        self._remove_lockfile()
 
     async def _handle_server_message(self, raw: Any) -> None:
         if isinstance(raw, (bytes, bytearray)):
+            if (not self._loaded_outfit_id or self._failed_outfit_id or self._pending_load_outfit_id
+                    or self._loaded_outfit_id != self._active_outfit_id):
+                return
             qoi_bytes = bytes(raw)
-            if not qoi_bytes or not self._matches_viewport(qoi_bytes):
+            if not qoi_bytes or not self._viewports.matches_viewport(qoi_bytes):
                 return
             self._restart_count = 0
             self._frames_received += 1
-            await self._publish_frame(qoi=qoi_bytes)
-            self._maybe_capture_user_thumb(qoi_bytes)
+            await self._frames.publish(qoi=qoi_bytes)
+            self._thumbnails.capture_if_missing(self._loaded_outfit_id, qoi_bytes, self.list_outfits)
             return
         if not isinstance(raw, str):
             return
@@ -523,7 +473,6 @@ class UnityStageProcess:
         if not isinstance(data, dict):
             return
 
-        pending_before = self._pending_load_outfit_id
         msg_type = data.get("type")
         if msg_type == "ready":
             self._ready = True
@@ -531,39 +480,45 @@ class UnityStageProcess:
             caps = data.get("capabilities")
             if isinstance(caps, list):
                 self._player_capabilities = [str(c) for c in caps]
-        elif msg_type == "outfit_loaded":
-            oid = str(data.get("outfit_id") or "").strip()
-            if oid:
-                self._loaded_outfit_id = oid
-                if self._pending_load_outfit_id in (None, oid):
-                    self._active_outfit_id = oid
-                if self._pending_load_outfit_id == oid:
+        elif msg_type in ("outfit_loaded", "stats"):
+            heartbeat = msg_type == "stats"
+            oid = str(data.get("active_outfit_id" if heartbeat else "outfit_id") or "").strip()
+            async with self._get_send_lock():
+                # A legacy heartbeat may acknowledge an outstanding request only.
+                # New players fence old pixels and explicitly acknowledge the committed rig.
+                legacy_ack = (self._loaded_outfit_id and "outfit_ack" not in self._player_capabilities
+                              and oid != self._failed_outfit_id)
+                if oid and oid == self._pending_load_outfit_id and (not heartbeat or legacy_ack):
+                    self._loaded_outfit_id = oid
+                    self._loaded_asset, self._pending_asset = self._pending_asset, None
                     self._pending_load_outfit_id = None
-        elif msg_type == "stats":
-            stats_copy = {k: v for k, v in data.items() if k != "type"}
-            self._player_stats = stats_copy
-            oid = str(stats_copy.get("active_outfit_id") or "").strip()
-            if oid and (self._pending_load_outfit_id is None or self._pending_load_outfit_id == oid):
-                self._loaded_outfit_id = oid
-                self._active_outfit_id = oid
-                if self._pending_load_outfit_id == oid:
-                    self._pending_load_outfit_id = None
+                    self._failed_outfit_id = None
+                    self._last_error = ""
+                    self._active_outfit_id = self._queued_outfit_id or oid
+                    self._player_stats["active_outfit_id"] = oid
+                    await self._frames.reset()
+                    await self._flush_outfit_queue_locked()
+                if heartbeat:
+                    self._player_stats = {k: v for k, v in data.items() if k != "type"}
+                    self._player_stats["active_outfit_id"] = self._loaded_outfit_id or ""
+        elif msg_type == "viewport_error" or (msg_type == "error" and data.get("code") == "viewport_error"):
+            await self._viewports.viewport_error(data)
         elif msg_type == "error":
             err_oid = str(data.get("outfit_id") or "").strip()
-            if err_oid and self._pending_load_outfit_id == err_oid:
-                self._pending_load_outfit_id = None
-            if err_oid == self._loaded_outfit_id:
-                self._loaded_outfit_id = None
-            if err_oid and self._loaded_outfit_id and not self._pending_load_outfit_id:
-                self._active_outfit_id = self._loaded_outfit_id
-            err = str(data.get("message") or data.get("error") or "Unity 舞台返回错误。")
-            self._last_error = err
-            await self._publish_frame(error=err)
-
-        if pending_before and not self._pending_load_outfit_id and self._queued_outfit_id:
             async with self._get_send_lock():
-                if not self._pending_load_outfit_id and self._queued_outfit_id:
-                    await self._send_locked({"type": "load_outfit", "outfit_id": self._queued_outfit_id})
+                load_error = err_oid and err_oid == self._pending_load_outfit_id
+                if err_oid and self._unloaded:
+                    return
+                if load_error:
+                    self._pending_load_outfit_id = None
+                    self._pending_asset = None
+                    self._failed_outfit_id = err_oid
+                    self._queued_tuning.pop(err_oid, None)
+                    self._active_outfit_id = self._queued_outfit_id or self._loaded_outfit_id or err_oid
+                self._last_error = str(data.get("message") or data.get("error") or "Unity 舞台返回错误。")
+                await self._frames.publish(error=self._last_error)
+                if load_error:
+                    await self._flush_outfit_queue_locked()
 
         cb = self._event_callback
         if cb is not None and msg_type not in ("ready", "stats"):
@@ -609,11 +564,12 @@ class UnityStageProcess:
 
         try:
             await ws.send(json.dumps({"type": "hello_auth", "token": token}))
-            load_payload = self._build_load_outfit_payload(self._active_outfit_id)
-            if "path" in load_payload:
-                self._pending_load_outfit_id = str(load_payload.get("outfit_id") or "")
+            load_payload = {} if self._unloaded else self._build_load_outfit_payload(self._active_outfit_id)
             if load_payload.get("outfit_id"):
-                await ws.send(json.dumps(load_payload))
+                encoded = json.dumps(load_payload, allow_nan=False)
+                self._pending_load_outfit_id = str(load_payload["outfit_id"])
+                self._pending_asset = _outfit_asset(load_payload)
+                await ws.send(encoded)
 
             while not self._ready:
                 remaining = deadline - time.monotonic()
@@ -637,6 +593,10 @@ class UnityStageProcess:
     async def _launch_and_handshake_locked(self) -> bool:
         if self._closed:
             return False
+        if self._proc is not None or (self._cleanup_task and not self._cleanup_task.done()):
+            await self._terminate_proc()
+            if self._proc is not None or self._closed:
+                return False
         exe_path = self._exe_resolver()
         if exe_path is None:
             self._last_error = "未找到 YousaStage.exe 播放器，请先安装或切换到其他形象模式。"
@@ -672,32 +632,44 @@ class UnityStageProcess:
             self._ready = False
             self._pending_load_outfit_id = None
             self._loaded_outfit_id = None
+            self._pending_asset = self._loaded_asset = None
+            self._outfit_generation += 1
             self._queued_outfit_id = None
-            self._sent_viewport = None
+            self._failed_outfit_id = None
+            self._queued_tuning.clear()
+            self._player_stats.clear()
+            self._player_capabilities.clear()
+            self._viewports.reset_negotiation()
             self._write_lockfile(child_pid, port)
+            self._last_error = ""
+            await self._frames.reset()
 
             if self._closed:
                 return False  # close() reaps the player under the same start lock.
+            generation = self._outfit_generation
             self._handshake_task = asyncio.create_task(self._connect_and_handshake(port, token))
             try:
                 ws = await self._handshake_task
-            except asyncio.CancelledError:
-                if self._closed:
-                    return False
-                await self._terminate_proc()
-                self._remove_lockfile()
-                raise
             finally:
                 self._handshake_task = None
             self._ws = ws
             if self._closed:
                 return False
-            self._last_error = ""
-            async with self._get_frame_cond():
-                self._latest_frame = StageFrame(self._latest_frame.sequence)
-                self._latest_error = StageFrame(self._latest_frame.sequence)
+            # Reconcile deletion or fallback while the handshake's transport
+            # was private. Asset identity deduplicates an unchanged initial load.
+            if self._unloaded or generation != self._outfit_generation:
+                async with self._get_send_lock():
+                    if self._unloaded:
+                        await self._send_locked({"type": "unload_outfit"})
+                    elif self._active_outfit_id:
+                        await self._send_locked({"type": "load_outfit", "outfit_id": self._active_outfit_id})
             self._reader_task = asyncio.create_task(self._read_loop(ws))
             return True
+        except asyncio.CancelledError:
+            await self._terminate_proc()
+            if self._closed:
+                return False
+            raise
         except Exception as exc:
             self._last_error = f"YousaStage 启动或鉴权失败: {type(exc).__name__}"
             LOGGER.warning("UnityStageProcess handshake failed (%s)", type(exc).__name__)
@@ -708,7 +680,7 @@ class UnityStageProcess:
     async def _read_loop(self, ws: Any) -> None:
         try:
             async for raw in ws:
-                if self._closed:
+                if self._closed or self._ws is not ws:
                     break
                 await self._handle_server_message(raw)
         except (ConnectionClosed, OSError, asyncio.CancelledError) as exc:
@@ -717,42 +689,15 @@ class UnityStageProcess:
         except Exception as exc:
             LOGGER.warning("UnityStageProcess reader error (%s)", type(exc).__name__)
         finally:
-            if self._ws is ws:
-                self._ws = None
-                self._ready = False
-                if not self._closed:
-                    await self._terminate_proc()
-                    self._schedule_recovery()
+            if self._ws is ws and not self._closed:
+                await self._terminate_proc()
+                self._schedule_recovery()
 
     def _schedule_recovery(self) -> None:
         if self._closed:
             return
         if self._recovery_task is None or self._recovery_task.done():
             self._recovery_task = asyncio.create_task(self._recover_loop())
-
-    async def _sync_window_mode_locked(self) -> None:
-        """Re-apply active Sleep Gate window mode and Spout flag under _send_lock."""
-        async with self._get_send_lock():
-            if self._closed:
-                return
-            if self._tray_sleep or self._activity == "hidden":
-                target_mode = "sleep"
-            elif self._mode != "sleep":
-                target_mode: WindowMode = self._mode
-            elif self._subscribers > 0:
-                target_mode = "embedded"
-            else:
-                target_mode = "sleep"
-            if target_mode != "sleep":
-                await self._send_viewport_locked()
-            if target_mode != "sleep" or self._spout_enabled or self._tray_sleep or self._activity == "hidden":
-                await self._send_locked(
-                    {
-                        "type": "window_mode",
-                        "mode": target_mode,
-                        "spout_enabled": self._spout_enabled,
-                    }
-                )
 
     async def _recover_loop(self) -> None:
         while not self._closed and self._restart_count < self._max_restarts:
@@ -772,7 +717,7 @@ class UnityStageProcess:
                 ok = await self._launch_and_handshake_locked()
 
             if ok:
-                await self._sync_window_mode_locked()
+                await self._viewports.sync_window_mode()
                 return
 
         if not self._closed:
@@ -782,7 +727,7 @@ class UnityStageProcess:
                 f"YousaStage 渲染进程已异常重启 {self._max_restarts} 次仍失败，已停止自动重连。"
             )
             self._remove_lockfile()
-            await self._publish_frame(error=self._last_error)
+            await self._frames.publish(error=self._last_error)
 
     async def ensure_started(self) -> bool:
         """Lazy-start YousaStage.exe once (single-flight lock + lockfile) and complete WS auth."""
@@ -802,63 +747,118 @@ class UnityStageProcess:
                 self._restarts_exhausted = False
                 self._restart_count = 0
             ok = await self._launch_and_handshake_locked()
-            if ok and (self._subscribers > 0 or self._mode != "sleep" or self._spout_enabled):
-                await self._sync_window_mode_locked()
+            if ok and self._viewports.needs_sync():
+                await self._viewports.sync_window_mode()
             return ok
 
+    async def unload_outfit(self) -> None:
+        """Retire the current model, including loads/acks in flight, even when the player is offline."""
+        async with self._get_send_lock():
+            self.set_active_outfit_id("")
+            self._pending_load_outfit_id = self._queued_outfit_id = self._loaded_outfit_id = None
+            self._pending_asset = self._loaded_asset = None
+            self._failed_outfit_id = None
+            self._queued_tuning.clear()
+            self._last_error = ""
+            self._player_stats["active_outfit_id"] = ""
+            await self._frames.reset()
+            if self._is_running():
+                await self._send_locked({"type": "unload_outfit"})
+
+    async def _flush_outfit_queue_locked(self) -> None:
+        queued, self._queued_outfit_id = self._queued_outfit_id, None
+        if queued:
+            if self._loaded_outfit_id and queued != self._loaded_outfit_id:
+                self._queued_tuning.pop(self._loaded_outfit_id, None)
+            if not await self._send_locked({"type": "load_outfit", "outfit_id": queued}):
+                self._queued_tuning.pop(queued, None)
+                self._active_outfit_id = self._loaded_outfit_id or ""
+        if not self._pending_load_outfit_id and self._loaded_outfit_id:
+            patch = self._queued_tuning.pop(self._loaded_outfit_id, None)
+            if patch:
+                await self._send_locked(patch)
+
     async def _send_locked(self, payload: dict[str, Any]) -> bool:
-        """Mutate mode/outfit state, serialize JSON (allow_nan=False), and write under _send_lock."""
+        """Validate commands before committing any outfit change under _send_lock."""
         cmd_type = payload.get("type")
         if not isinstance(cmd_type, str) or not cmd_type:
             return False
 
         outbound = dict(payload)
-        if cmd_type == "load_outfit":
+        resolve_outfit = cmd_type == "load_outfit" and "path" not in outbound
+        if resolve_outfit:
             outfit_id = str(outbound.get("outfit_id") or self._active_outfit_id)
+            outbound = self._build_load_outfit_payload(outfit_id)
             if "path" not in outbound:
-                outbound = self._build_load_outfit_payload(outfit_id)
-                if "path" in outbound:
-                    # Unity frees its old bundle after the replacement finishes loading.
-                    # Keep the last browser selection while a load is still outstanding.
-                    self._active_outfit_id = outfit_id
-                    if self._pending_load_outfit_id:
-                        self._queued_outfit_id = None if self._pending_load_outfit_id == outfit_id else outfit_id
-                        return True
-                    self._queued_outfit_id = None
-                    if self._loaded_outfit_id == outfit_id:
-                        return True
-            else:
-                self._queued_outfit_id = None
+                return False
+        elif cmd_type == "set_tuning":
+            # Apply the global ceiling through viewport arbitration only. A raw
+            # fps_limit in Unity would override background and TTS throttling.
+            if "fps_limit" in outbound:
+                fps = outbound.pop("fps_limit")
+                if type(fps) is not int or fps not in (30, 60):
+                    return False
+                await self._viewports.set_fps_limit_locked(fps)
+                if not outbound.keys() - {"type", "outfit_id"}:
+                    return True
+            target = outbound.setdefault("outfit_id", self._active_outfit_id)
+            if not target or target != self._active_outfit_id:
+                return False
 
         try:
-            encoded = json.dumps(outbound, ensure_ascii=False, allow_nan=False)
-        except (TypeError, ValueError):
+            encoded = json.dumps(outbound, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
             LOGGER.warning("UnityStageProcess rejected non-JSON/NaN command (%s)", cmd_type)
             return False
 
         pending_load_id: Optional[str] = None
-        if cmd_type == "load_outfit" and "path" in outbound:
+        if cmd_type == "load_outfit":
             pending_load_id = str(outbound.get("outfit_id") or self._active_outfit_id)
-            self._active_outfit_id = pending_load_id
+            asset = _outfit_asset(outbound)
+            if resolve_outfit and self._pending_load_outfit_id:
+                # Keep only the latest validated selection until Unity acknowledges.
+                same_load = self._pending_load_outfit_id == pending_load_id and self._pending_asset == asset
+                if self._queued_outfit_id and self._queued_outfit_id != pending_load_id:
+                    self._queued_tuning.pop(self._queued_outfit_id, None)
+                if self._pending_load_outfit_id == pending_load_id and not same_load and not self._queued_outfit_id:
+                    self._queued_tuning.pop(pending_load_id, None)
+                self._queued_outfit_id = None if same_load else pending_load_id
+                self._active_outfit_id = pending_load_id
+                return True
+            if resolve_outfit and self._loaded_outfit_id == pending_load_id and self._loaded_asset == asset:
+                self._active_outfit_id = pending_load_id
+                if self._failed_outfit_id:
+                    self._failed_outfit_id = None
+                    self._last_error = ""
+                    await self._frames.reset()
+                return True
+        elif cmd_type == "set_tuning":
+            target = outbound["outfit_id"]
+            if target in (self._pending_load_outfit_id, self._queued_outfit_id):
+                self._queued_tuning.setdefault(target, {}).update(outbound)
+                return True
+            if target != self._loaded_outfit_id:
+                return False
         elif cmd_type == "window_mode":
-            mode = str(outbound.get("mode") or "")
-            if mode in _VALID_WINDOW_MODES:
-                self._mode = mode  # type: ignore[assignment]
-            if "spout_enabled" in outbound:
-                self._spout_enabled = bool(outbound["spout_enabled"])
+            self._viewports.record_window_mode(outbound)
 
         current_ws = self._ws
         if self._closed or current_ws is None or not self._ready:
             return False
-        if pending_load_id:
-            self._pending_load_outfit_id = pending_load_id
         try:
             await current_ws.send(encoded)
-            return True
         except (ConnectionClosed, OSError, RuntimeError):
-            if pending_load_id and self._pending_load_outfit_id == pending_load_id:
-                self._pending_load_outfit_id = None
             return False
+        # ACKs also take the send lock. Committing here leaves the old identity
+        # and its frames intact on a rejected, cancelled or failed send.
+        if pending_load_id:
+            self._active_outfit_id = self._pending_load_outfit_id = pending_load_id
+            self._pending_asset = asset
+            self._queued_outfit_id = None
+            self._unloaded = False
+            self._outfit_generation += 1
+            self._frames.discard_image()
+        return True
 
     async def send_command(self, payload: dict[str, Any]) -> bool:
         """Serialize and send one JSON control message to the running Unity player."""
@@ -870,222 +870,62 @@ class UnityStageProcess:
             return await self._send_locked(payload)
 
     async def set_window_mode(self, mode: WindowMode, spout_enabled: bool = False) -> None:
-        """Switch Unity player between embedded, sleep, and desktop_pet modes."""
-        if mode not in _VALID_WINDOW_MODES:
-            raise ValueError(f"Unsupported window mode: {mode!r}")
-        async with self._get_send_lock():
-            self._resume_mode = mode
-            self._resume_spout = bool(spout_enabled)
-            if self._tray_sleep or self._activity == "hidden":
-                mode, spout_enabled = "sleep", False
-            elif mode != "sleep":
-                await self._send_viewport_locked()
-            await self._send_locked(
-                {
-                    "type": "window_mode",
-                    "mode": mode,
-                    "spout_enabled": bool(spout_enabled),
-                }
-            )
+        await self._viewports.set_window_mode(mode, spout_enabled)
 
     async def subscribe_stream(self, owner=None, *, remote: bool = False, remote_hd: bool = False) -> None:
-        """Increment stream subscriber count and wake Unity from sleep on first viewer."""
-        async with self._get_send_lock():
-            self._subscribers += 1
-            if remote:
-                self._remote_subscribers += 1
-                if remote_hd:
-                    self._remote_hd_subscribers += 1
-            if owner is not None:
-                self._views.setdefault(owner, StreamView())
-                await self._merge_views_locked()
-            elif remote:
-                await self._merge_views_locked()
-            if self._resume_mode == "sleep":
-                self._resume_mode = "embedded"
-            if self._subscribers == 1 and self._mode != "desktop_pet" and not self._tray_sleep and self._activity != "hidden":
-                await self._send_viewport_locked()
-                await self._send_locked(
-                    {
-                        "type": "window_mode",
-                        "mode": "embedded",
-                        "spout_enabled": self._spout_enabled,
-                    }
-                )
+        await self._viewports.subscribe_stream(owner, remote=remote, remote_hd=remote_hd)
 
     async def set_remote_stream_hd(self, hd: bool) -> None:
-        """Adjust remote HD subscriber count when a remote viewer toggles QOI vs WebP."""
-        async with self._get_send_lock():
-            if hd:
-                self._remote_hd_subscribers += 1
-            else:
-                self._remote_hd_subscribers = max(0, self._remote_hd_subscribers - 1)
-            if self._remote_subscribers > 0:
-                await self._merge_views_locked()
+        await self._viewports.set_remote_stream_hd(hd)
 
     async def unsubscribe_stream(self, owner=None, *, remote: bool = False, remote_hd: bool = False) -> None:
-        """Decrement stream subscriber count and put Unity to sleep when last viewer leaves."""
-        async with self._get_send_lock():
-            self._subscribers = max(0, self._subscribers - 1)
-            if remote:
-                self._remote_subscribers = max(0, self._remote_subscribers - 1)
-                if remote_hd:
-                    self._remote_hd_subscribers = max(0, self._remote_hd_subscribers - 1)
-            if self._views.pop(owner, None) is not None:
-                await self._merge_views_locked()
-            elif remote:
-                if self._views or self._remote_subscribers > 0:
-                    await self._merge_views_locked()
-                else:
-                    self._viewport = compute_locked_16_9_viewport(1080, "hd60")
-                    self._quality = "hd60"
-            if self._subscribers == 0 and self._resume_mode == "embedded":
-                self._resume_mode = "sleep"
-            if self._subscribers == 0 and self._mode != "desktop_pet":
-                await self._send_locked(
-                    {
-                        "type": "window_mode",
-                        "mode": "sleep",
-                        "spout_enabled": self._spout_enabled,
-                    }
-                )
+        await self._viewports.unsubscribe_stream(owner, remote=remote, remote_hd=remote_hd)
 
-    def _has_newer_frame(self, after_sequence: int) -> bool:
-        return self._latest_frame.sequence > after_sequence and bool(
-            self._latest_frame.qoi or self._latest_frame.error
-        )
+    # Legacy viewport access shares the controller's live state.
+    def _effective_viewport(self) -> dict[str, int]:
+        return self._viewports._effective_viewport()
 
-    def _effective_viewport(self):
-        viewport = self._viewport.copy()
-        if self._activity == "background":
-            viewport["fps"] = min(int(viewport.get("fps", 60)), 15 if self._quality == "eco30" else 24)
-        if self._tts_yield:
-            viewport["fps"] = min(int(viewport.get("fps", 60)), 12)
-        return viewport
+    @property
+    def _viewport(self) -> dict[str, int]:
+        return self._viewports._viewport
+
+    @_viewport.setter
+    def _viewport(self, value: dict[str, int]) -> None:
+        self._viewports._viewport = value
+
+    @property
+    def _activity(self) -> str:
+        return self._viewports._activity
+
+    @_activity.setter
+    def _activity(self, value: str) -> None:
+        self._viewports._activity = value
+
+    @property
+    def _tts_yield(self) -> bool:
+        return self._viewports._tts_yield
+
+    @_tts_yield.setter
+    def _tts_yield(self, value: bool) -> None:
+        self._viewports._tts_yield = value
 
     async def set_tts_yield(self, active: bool) -> None:
-        """语音合成期间临时降低 Unity 舞台帧率以让出 GPU 算力，开口或结束后立即恢复。"""
-        want = bool(active)
-        async with self._get_send_lock():
-            if self._tts_yield == want:
-                return
-            self._tts_yield = want
-            if self._is_running() and self._mode != "sleep" and not self._closed:
-                await self._send_viewport_locked()
-
-    def _matches_viewport(self, qoi):
-        if self._sent_viewport is None or "set_viewport" not in self._player_capabilities:
-            return True  # Fixed-size players predate negotiation.
-        return (qoi[:4] == b"qoif" and int.from_bytes(qoi[4:8], "big") == self._sent_viewport["width"]
-                and int.from_bytes(qoi[8:12], "big") == self._sent_viewport["height"])
-
-    async def _send_viewport_locked(self):
-        viewport = self._effective_viewport()
-        if viewport != self._sent_viewport and await self._send_locked({"type": "set_viewport", **viewport}):
-            self._sent_viewport = viewport
-            if self._latest_frame.qoi and not self._matches_viewport(self._latest_frame.qoi):
-                self._latest_frame = StageFrame(self._latest_frame.sequence)
-
-    async def _flush_viewport(self):
-        # Collapse a burst of OS resize events into the latest geometry in one frame interval.
-        await asyncio.sleep(1 / 60)
-        async with self._get_send_lock():
-            if self._mode != "sleep" and not self._closed:
-                await self._send_viewport_locked()
+        await self._viewports.set_tts_yield(active)
 
     async def forget_view(self, owner):
-        async with self._get_send_lock():
-            if self._views.pop(owner, None) is not None:
-                await self._merge_views_locked()
-
-    async def _merge_views_locked(self):
-        if not self._views:
-            if self._remote_subscribers > 0:
-                if self._remote_hd_subscribers > 0:
-                    await self._set_view_locked(
-                        compute_locked_16_9_viewport(1080, "hd60"),
-                        "hd60",
-                        "foreground",
-                    )
-                else:
-                    await self._set_view_locked(
-                        compute_locked_16_9_viewport(432, "eco30"),
-                        "eco30",
-                        "foreground",
-                    )
-            return
-        priority = {"hidden": 0, "background": 1, "foreground": 2}
-        view = max(self._views.values(), key=lambda v: (priority[v.activity], v.height))
-        if view.activity == "hidden" and self._remote_subscribers > 0:
-            if self._remote_hd_subscribers > 0:
-                await self._set_view_locked(
-                    compute_locked_16_9_viewport(1080, "hd60"),
-                    "hd60",
-                    "foreground",
-                )
-            else:
-                await self._set_view_locked(
-                    compute_locked_16_9_viewport(432, "eco30"),
-                    "eco30",
-                    "foreground",
-                )
-            return
-        await self._set_view_locked(compute_locked_16_9_viewport(view.height, view.quality), view.quality, view.activity)
-
-    async def _set_view_locked(self, viewport, quality, activity):
-        self._viewport, self._quality = viewport, quality
-        if activity is not None and activity != self._activity:
-            await self._apply_activity_locked(activity)
-        if self._is_running() and (self._viewport_task is None or self._viewport_task.done()):
-            self._viewport_task = asyncio.create_task(self._flush_viewport())
+        await self._viewports.forget_view(owner)
 
     async def set_viewport(self, display_height: int, quality_preset: str = "hd60", activity=None, *, owner=None):
-        viewport = compute_locked_16_9_viewport(display_height, quality_preset)
-        if activity is not None and activity not in ACTIVITY_STATES:
-            raise ValueError("Unsupported activity")
-        async with self._get_send_lock():
-            if owner is None:
-                await self._set_view_locked(viewport, quality_preset, activity)
-                return
-            view = self._views.setdefault(owner, StreamView())
-            view.height, view.quality = display_height, quality_preset
-            if activity:
-                view.activity = activity
-            await self._merge_views_locked()
-
-    async def _apply_activity_locked(self, activity):
-        self._activity = activity
-        if self._tray_sleep or activity == "hidden":
-            if self._mode != "sleep":
-                self._resume_mode = self._mode
-                self._resume_spout = self._spout_enabled
-                await self._send_locked({"type": "window_mode", "mode": "sleep", "spout_enabled": False})
-        elif self._subscribers or self._resume_mode != "sleep" or self._mode != "sleep":
-            await self._send_viewport_locked()
-            if self._mode == "sleep":
-                await self._send_locked({"type": "window_mode", "mode": self._resume_mode,
-                                         "spout_enabled": self._resume_spout})
+        await self._viewports.set_viewport(display_height, quality_preset, activity, owner=owner)
 
     async def set_activity_state(self, activity, *, owner=None):
-        if activity not in ACTIVITY_STATES:
-            raise ValueError("Unsupported activity")
-        async with self._get_send_lock():
-            if owner is None:
-                await self._apply_activity_locked(activity)
-            else:
-                self._views.setdefault(owner, StreamView()).activity = activity
-                await self._merge_views_locked()
+        await self._viewports.set_activity_state(activity, owner=owner)
 
     async def sleep(self):
-        async with self._get_send_lock():
-            self._tray_sleep = True
-            await self._apply_activity_locked(self._activity)
+        await self._viewports.sleep()
 
     async def wake(self):
-        async with self._get_send_lock():
-            self._tray_sleep = False
-            self._sent_viewport = None
-            await self._apply_activity_locked(self._activity if self._views else "foreground")
+        await self._viewports.wake()
 
     async def restart(self) -> bool:
         async with self._get_start_lock():
@@ -1100,48 +940,34 @@ class UnityStageProcess:
             self._restart_count = 0
             self._restarts_exhausted = False
             if not await self._launch_and_handshake_locked():
-                await self._publish_frame(error=self._last_error)
+                await self._frames.publish(error=self._last_error)
                 return False
-            await self._sync_window_mode_locked()
+            await self._viewports.sync_window_mode()
             return True
 
+    @property
+    def _latest_frame(self) -> StageFrame:
+        return self._frames.latest
+
     def watch_push(self, listener: asyncio.Event):
-        self._push_listeners.add(listener)
-        listener.set()
+        self._frames.watch_push(listener)
 
     def unwatch_push(self, listener: asyncio.Event):
-        self._push_listeners.discard(listener)
+        self._frames.unwatch_push(listener)
 
     def push_frame_after(self, sequence: int, *, credit: bool) -> Optional[StageFrame]:
-        if self._latest_error.sequence > sequence and self._latest_error.error:
-            return self._latest_error
-        if credit and self._latest_frame.sequence > sequence and self._latest_frame.qoi:
-            return self._latest_frame
-        return None
+        return self._frames.push_frame_after(sequence, credit=credit)
 
     async def next_frame(self, after_sequence: int, timeout: float = 2.0) -> StageFrame:
         """Wait for a newer QOI frame or diagnostic error from the Unity player."""
-        cond = self._get_frame_cond()
-        async with cond:
-            if not self._closed and not self._has_newer_frame(after_sequence):
-                if self._restarts_exhausted and self._last_error:
-                    return StageFrame(after_sequence, error=self._last_error)
-                try:
-                    await asyncio.wait_for(
-                        cond.wait_for(lambda: self._closed or self._has_newer_frame(after_sequence)),
-                        timeout=max(0.05, float(timeout)),
-                    )
-                except asyncio.TimeoutError:
-                    pass
-
-            if self._closed:
-                return StageFrame(after_sequence, error=self._last_error or "Unity 舞台服务正在关闭。")
-            if self._has_newer_frame(after_sequence):
-                return self._latest_frame
-            return StageFrame(
-                after_sequence,
-                error=self._last_error or "正在等待 Unity 舞台输出新画面。",
-            )
+        frame = await self._frames.wait_for_frame(
+            after_sequence, timeout, lambda: self._closed or (self._restarts_exhausted and bool(self._last_error)),
+        )
+        if self._closed:
+            return StageFrame(after_sequence, error=self._last_error or "Unity 舞台服务正在关闭。")
+        if frame is not None:
+            return frame
+        return StageFrame(after_sequence, error=self._last_error or "正在等待 Unity 舞台输出新画面。")
 
     def stats(self) -> dict[str, Any]:
         """Return supervisor and player telemetry without spawning the player."""
@@ -1149,14 +975,10 @@ class UnityStageProcess:
             "available": self._exe_resolver() is not None,
             "running": self._is_running(),
             "ready": self._ready,
-            "mode": self._mode,
-            "spout_enabled": self._spout_enabled,
+            **self._viewports.stats(),
             "active_outfit_id": self._active_outfit_id,
-            "subscribers": self._subscribers,
+            "loaded_outfit_id": self._loaded_outfit_id or "",
             "stream_push": True,
-            "viewport": self._effective_viewport(),
-            "quality_preset": self._quality,
-            "activity": "hidden" if self._tray_sleep else self._activity,
             "port": self._port,
             "pid": self._child_pid,
             "restarts": self._restart_count,
@@ -1173,6 +995,7 @@ class UnityStageProcess:
         if self._closed:
             return
         self._closed = True
+        self._thumbnails.request_shutdown()
         task = self._handshake_task
         if task is not None and not task.done() and task.get_loop().is_running():
             task.get_loop().call_soon_threadsafe(task.cancel)
@@ -1182,9 +1005,9 @@ class UnityStageProcess:
         self.request_shutdown()
         current_task = asyncio.current_task()
         current_loop = asyncio.get_running_loop()
-        for task_attr in ("_recovery_task", "_reader_task", "_viewport_task"):
-            task = getattr(self, task_attr)
-            setattr(self, task_attr, None)
+        tasks = self._recovery_task, self._reader_task, self._viewports.take_pending_task()
+        self._recovery_task = self._reader_task = None
+        for task in tasks:
             if task is None or task is current_task or task.done():
                 continue
             task_loop = task.get_loop()
@@ -1202,12 +1025,5 @@ class UnityStageProcess:
         async with self._get_start_lock():
             await self._terminate_proc()
             self._remove_lockfile()
-        await self._publish_frame(error=self._last_error or "Unity 舞台服务正在关闭。")
-        with self._thumb_lock:
-            thumb_threads = [t for t in self._thumb_threads if t.is_alive()]
-            self._thumb_threads.clear()
-        for t in thumb_threads:
-            await asyncio.to_thread(t.join, 2.0)
-        if self._frame_cond is not None and self._loop is current_loop:
-            async with self._frame_cond:
-                self._frame_cond.notify_all()
+        await self._frames.publish(error=self._last_error or "Unity 舞台服务正在关闭。")
+        await self._thumbnails.join_workers()

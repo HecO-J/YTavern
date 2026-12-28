@@ -160,6 +160,7 @@ test("legacy demucs install displays RoFormer upgrade button and posts upgrade f
 
 test("chunked batch upload sends audio files before lrc files across 40-file chunks", async t => {
   const chunkNames = [];
+  const overwrite = [];
   const page = await openApp(t, {
     api(url, req) {
       if (url.pathname === "/api/songs") return {json: {songs: []}};
@@ -170,6 +171,7 @@ test("chunked batch upload sends audio files before lrc files across 40-file chu
         const raw = req.postDataBuffer()?.toString("utf-8") || "";
         const names = [...raw.matchAll(/filename="([^"]+)"/g)].map(m => m[1]);
         chunkNames.push(names);
+        overwrite.push(raw.match(/name="overwrite_lrc"\s+(true|false)/)?.[1]);
         return {json: {imported: [], matched_lrc: 0, skipped: [], errors: []}};
       }
     },
@@ -190,6 +192,20 @@ test("chunked batch upload sends audio files before lrc files across 40-file chu
   // All 25 wavs must be in chunk 1 (before the trailing lrcs in chunk 2)
   assert.equal(chunkNames[0].filter(n => n.endsWith(".wav")).length, 25);
   assert.equal(chunkNames[1].every(n => n.endsWith(".lrc")), true);
+  assert.deepEqual(overwrite, ["false","false"]);
+  await book.getByLabel("批量导入音频与歌词").setInputFiles(files.slice(0, 2));
+  await t.waitFor(() => assert.equal(chunkNames.length, 3));
+  assert.equal(overwrite[2], "true");
+  // Simulate the declared file sizes without allocating two gigabytes of test data.
+  await book.getByLabel("批量导入音频与歌词").evaluate(input => {
+    const transfer = new DataTransfer();
+    for (let n = 0; n < 27; n++) transfer.items.add(new File(["a"], "large-" + n + ".wav"));
+    input.files = transfer.files;
+    for (const file of input.files) Object.defineProperty(file, "size", {value:80 * 1024 * 1024});
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+  });
+  await t.waitFor(() => assert.equal(chunkNames.length, 5));
+  assert.deepEqual(chunkNames.slice(3).map(row => row.length), [25, 2]);
 });
 
 test("dereverbed songs expose dual acapella preview and clip version switching", async t => {

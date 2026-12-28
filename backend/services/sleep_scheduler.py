@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import accumulate, islice
 import json
 import threading
@@ -13,6 +13,8 @@ from backend.core.logging_setup import get_logger
 from backend.core.security import get_profile_api_key, is_local_model_url
 from backend.llm.base import ConnectionProfile, GenerationParams
 from backend.core.model_selection import ModelSelectionError
+from backend.memory.memory_guard import GuardedClaims
+from backend.memory.promise_grounding import near_term_request
 from backend.memory.retriever_v2 import _plain
 from backend.memory.sleep_budget import completed_turns, consolidation_messages
 from backend.memory.sleep_consolidator import SleepConsolidator
@@ -25,6 +27,45 @@ from backend.storage.repositories.sleep_repo import iter_sleep_messages, progres
 
 _LOG = get_logger("memory.sleep")
 _PAUSED = "记忆整理连续失败，聊天记录已保留。稍后继续聊天会尝试恢复，也可在设置的「记忆」页手动重试。"
+
+
+def capture_reminder(conn, session, branch, assistant_id, request, reply, config, preset):
+    """Run in the background reply writer, before another turn can withdraw the request.
+
+    Do not move the sleep cursor, call a model or deliver anything here. The normal
+    scheduler retains sole ownership of quiet hours, DND, daily quota and delivery.
+    """
+    settings = config.get("memory_settings", {})
+    if (not any(word in request for word in ("提醒我", "叫我", "叫醒我", "喊我", "通知我", "约好", "说好", "说定"))
+            or settings.get("engine_version", "v2") != "v2" or not settings.get("auto_summarize", True)
+            or not PromptSources(preset).memory):
+        return
+    source = conn.execute("""SELECT u.id,u.created_at,s.character_id FROM sessions s
+        JOIN messages a ON a.session_id=s.id AND a.branch_id=s.active_branch_id
+        JOIN messages u ON u.session_id=s.id AND u.branch_id=a.branch_id AND u.seq=a.seq-1
+        JOIN swipes w ON w.message_id=u.id AND w.swipe_index=u.active_swipe_index
+        WHERE s.id=? AND s.active_branch_id=? AND s.is_primary_companion=1 AND s.is_test_session=0
+          AND a.id=? AND a.role='assistant' AND u.role='user' AND u.is_hidden=0 AND a.is_hidden=0
+          AND w.display_text=?""", (session, branch, assistant_id, request.strip())).fetchone()
+    if not source:
+        return
+    sent = _utc_stamp(source["created_at"]).astimezone()
+    result = near_term_request(source["id"], request.strip(), reply, sent)
+    if not result:
+        return
+    content, trigger = result
+    expires = trigger + timedelta(hours=1)
+    now = datetime.now(timezone.utc)
+    if expires <= now:
+        return
+    row = dict(id="prom_fast_" + source["id"], character_id=source["character_id"], session_id=session,
+               source_msg_id=source["id"], content=content, promise_type="scheduled_event",
+               trigger_at=trigger.isoformat(), expires_at=expires.isoformat(), stamp=now.isoformat())
+    if GuardedClaims(conn, source["character_id"]).allows("promise", row):
+        conn.execute("""INSERT INTO open_promises
+            (id,character_id,session_id,source_msg_id,content,promise_type,trigger_at,expires_at,created_at,updated_at)
+            VALUES (:id,:character_id,:session_id,:source_msg_id,:content,:promise_type,:trigger_at,:expires_at,:stamp,:stamp)
+            ON CONFLICT(id) DO NOTHING""", row)
 
 
 def _consolidation_params(profile: ConnectionProfile) -> GenerationParams:

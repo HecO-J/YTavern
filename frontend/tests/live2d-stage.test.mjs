@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   decayLipSyncLevel,
@@ -163,7 +164,30 @@ test("emotion, action and gaze resolvers stay character-neutral and bounded", ()
   assert.ok(thinking.x > 0 && thinking.y > 0);
 });
 
-test("broken Live2D rig silently degrades to 2D portrait without blocking chat", async (t) => {
+test("a missing Live2D catalog can be refreshed from the portrait status", async t => {
+  let available = false;
+  const page = await openApp(t,{api(url) {
+    if (url.pathname === "/api/config") return {json:{
+      active_character_id:"sample", voice_settings:{}, theme_settings:{
+        bg_mode:"studio",show_studio_cutout:true,avatar_adapter_id:"live2d_web",
+      },
+    }};
+    if (url.pathname === "/api/avatars") return {json:{adapters:[],manifests:available ? [{
+      id:"recovered",adapter_id:"live2d_web",available:true,name:"Sample",model_url:"/rig",
+    }] : []}};
+    if (url.pathname === "/rig") return {status:503,body:""};
+  }});
+  const chip = page.locator(".avatar-stage-status-chip");
+  await chip.getByText(/暂无可用的舞台模型/).waitFor();
+  available = true;
+  const requested = page.waitForRequest("**/rig");
+  await chip.getByRole("button",{name:"重试加载"}).click();
+  await requested;
+  await page.locator(".avatar-mode-slider.has-live2d").waitFor();
+});
+
+test("broken Live2D shows the actual portrait, retries the rig and lets the user keep 2D", async (t) => {
+  let attempts = 0;
   const config = {
     active_character_id: "sample",
     voice_settings: {},
@@ -204,7 +228,11 @@ test("broken Live2D rig silently degrades to 2D portrait without blocking chat",
           },
         };
       }
+      if (url.pathname === "/live2d/p2l_runtime.wasm") {
+        return { contentType: "application/wasm", body: readFileSync(new URL("../public/live2d/p2l_runtime.wasm", import.meta.url)) };
+      }
       if (url.pathname === "/api/live2d/models/broken_demo/rig") {
+        attempts++;
         return { status: 200, contentType: "application/octet-stream", body: Buffer.from("NOT_A_VALID_RIG") };
       }
     },
@@ -212,8 +240,16 @@ test("broken Live2D rig silently degrades to 2D portrait without blocking chat",
 
   await page.locator(".avatar-mode-slider.has-live2d").waitFor();
   await page.locator(".studio-cutout-layer .portrait-stage-img").waitFor();
-  const errorChipCount = await page.locator(".avatar-stage-status-chip").count();
-  assert.equal(errorChipCount, 0);
+  const chip = page.locator(".avatar-stage-status-chip");
+  await chip.getByText(/模型文件无法读取/).waitFor();
+  const slider = page.locator(".avatar-mode-slider");
+  assert.equal(await slider.getAttribute("data-mode"), "2d");
+  assert.equal(attempts, 1);
+  const requested = page.waitForRequest("**/broken_demo/rig");
+  await chip.getByRole("button", { name: "重试加载" }).click();
+  await requested;
+  await chip.getByText(/模型文件无法读取/).waitFor();
+  assert.equal(attempts, 2);
 
   // The three-mode switch uses more space than the old 2D/3D pair.
   for (const width of [390, 380, 768]) {
@@ -223,4 +259,11 @@ test("broken Live2D rig silently degrades to 2D portrait without blocking chat",
     assert.ok(settings.x + settings.width <= dock.x || settings.y + settings.height <= dock.y,
       `settings button overlaps the avatar switch at ${width}px`);
   }
+  await page.getByRole("button", { name: "立绘与 Live2D 恢复设置" }).click();
+  const gear = page.getByRole("dialog", { name: "立绘与 Live2D 恢复设置" });
+  await gear.getByText("当前显示 2D 立绘").waitFor();
+  await gear.getByRole("button", { name: "保留立绘" }).click();
+  await chip.waitFor({ state: "detached" });
+  assert.equal(config.theme_settings.avatar_adapter_id, "portrait_2d");
+  assert.equal(await slider.getAttribute("data-mode"), "2d");
 });

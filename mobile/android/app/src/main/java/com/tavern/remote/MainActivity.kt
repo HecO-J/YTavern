@@ -74,7 +74,10 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tavern-pair-io").apply { isDaemon = true }
     }
-    private val pendingSessionId = AtomicReference("")
+    private data class SessionTarget(val sessionId: String, val characterId: String)
+    private val pendingSession = AtomicReference<SessionTarget?>(null)
+    private var cookieBinding = ""
+    private var resetSequence = 0L
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var activeSettingsDialog: AlertDialog? = null
@@ -163,10 +166,13 @@ class MainActivity : AppCompatActivity() {
 
         val existingProfile = store.loadProfile()
         if (existingProfile != null) {
-            showConnectedShell(existingProfile)
-            RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+            activateProfile(existingProfile, keepDeepLink = true)
         } else {
-            showSetupOverlay()
+            if (store.needsRepair) {
+                requireRepair()
+            } else {
+                showSetupOverlay()
+            }
         }
     }
 
@@ -183,6 +189,8 @@ class MainActivity : AppCompatActivity() {
         syncTokenCookieBackFromWebView(webView.url)
         if (store.loadProfile() != null) {
             RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_REPROBE)
+        } else if (store.needsRepair && cookieBinding.isNotEmpty()) {
+            requireRepair()
         }
     }
 
@@ -254,7 +262,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                if (!url.isNullOrBlank() && url != "about:blank") {
+                if (isBoundPage(url)) {
                     lastLoadFailed = false
                     pageLoadInFlight = true
                 }
@@ -262,8 +270,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (url.isNullOrBlank() || url == "about:blank") return
+                if (!isBoundPage(url)) return
                 pageLoadInFlight = false
+                if (!pageFinishedOnce) webView.clearHistory()
                 syncTokenCookieBackFromWebView(url)
                 if (!lastLoadFailed) {
                     pageFinishedOnce = true
@@ -283,7 +292,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 super.onReceivedError(view, request, error)
                 val profile = store.loadProfile()
-                if (request?.isForMainFrame == true && profile != null) {
+                if (request?.isForMainFrame == true && isBoundPage(request.url.toString()) && profile != null) {
                     lastLoadFailed = true
                     pageLoadInFlight = false
                     pageFinishedOnce = false
@@ -298,7 +307,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
                 val profile = store.loadProfile()
-                if (request?.isForMainFrame == true &&
+                if (request?.isForMainFrame == true && isBoundPage(request.url.toString()) &&
                     (errorResponse?.statusCode ?: 0) >= 500 &&
                     profile != null
                 ) {
@@ -445,11 +454,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isRouteLoadable(snap: RuntimeSnapshot, profile: RemoteProfile): Boolean {
-        if (profile.resolveCustomTarget() is CustomTarget.DirectHttps) return true
-        return snap.running &&
-            snap.gatewayPort in 1..65535 &&
-            snap.route.mode != RouteMode.OFFLINE &&
-            snap.hostReachable
+        return cookieBinding == profile.bindingGeneration &&
+            snap.matches(profile) && snap.resolveWebUrl(profile) != null
     }
 
     private fun updateConnectionScreen(
@@ -531,19 +537,37 @@ class MainActivity : AppCompatActivity() {
         connectTipsText.visibility = if (snap.authInvalid) View.GONE else View.VISIBLE
     }
 
-    private fun showConnectedShell(profile: RemoteProfile) {
-        requestNotificationPermissionIfNeeded()
+    private fun requireRepair() {
+        pendingSession.set(null)
+        resetWebView()
+        RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_DISCONNECT)
+        showSetupOverlay("无法读取安全凭据，请重新配对")
+    }
 
-        val snap = RemoteRuntimeBus.snapshot.get()
-        val targetUrl = snap.resolveWebUrl(profile)
-        updateConnectionScreen(profile, snap, forceConnectingHint = true)
-        if (isRouteLoadable(snap, profile) && !targetUrl.isNullOrBlank()) {
-            loadWebOriginIfNeeded(targetUrl, profile.deviceToken)
+    private fun activateProfile(profile: RemoteProfile, keepDeepLink: Boolean = false) {
+        if (isDestroyed || isFinishing) return
+        if (!keepDeepLink) pendingSession.set(null)
+        requestNotificationPermissionIfNeeded()
+        resetWebView {
+            if (store.loadProfile()?.bindingGeneration != profile.bindingGeneration) {
+                if (store.needsRepair) requireRepair()
+                return@resetWebView
+            }
+            cookieBinding = profile.bindingGeneration
+            // Only a confirmed route for this exact pairing may receive its cookie.
+            RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+            onRuntimeSnapshotChanged(RemoteRuntimeBus.snapshot.get())
         }
+        updateConnectionScreen(profile, RuntimeSnapshot(), forceConnectingHint = true)
     }
 
     private fun onRuntimeSnapshotChanged(snap: RuntimeSnapshot) {
-        val profile = store.loadProfile() ?: return
+        if (isDestroyed || isFinishing || RemoteRuntimeBus.snapshot.get() !== snap) return
+        val profile = store.loadProfile() ?: run {
+            if (store.needsRepair && cookieBinding.isNotEmpty()) requireRepair()
+            return
+        }
+        if (cookieBinding != profile.bindingGeneration || !snap.matches(profile)) return
         val targetUrl = snap.resolveWebUrl(profile)
         val loadable = isRouteLoadable(snap, profile) && !targetUrl.isNullOrBlank()
         if (loadable && targetUrl != null && !snap.authInvalid) {
@@ -588,27 +612,47 @@ class MainActivity : AppCompatActivity() {
         lastLoadFailed = false
     }
 
-    private fun resetWebView() {
+    private fun resetWebView(onCleared: () -> Unit = {}) {
+        val sequence = ++resetSequence
+        cookieBinding = ""
         clearLoadedPageState()
         lastRouteMode = null
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
+        webView.stopLoading()
         webView.loadUrl("about:blank")
+        webView.clearHistory()
+        webView.clearCache(true)
+        val cookies = CookieManager.getInstance()
+        cookies.removeAllCookies {
+            if (sequence == resetSequence && !isDestroyed && !isFinishing) {
+                cookies.flush()
+                onCleared()
+            }
+        }
+    }
+
+    private fun isBoundPage(url: String?): Boolean {
+        if (cookieBinding.isEmpty() || loadedOriginUrl.isBlank() || url.isNullOrBlank()) return false
+        val actual = Uri.parse(url)
+        val expected = Uri.parse(loadedOriginUrl)
+        return actual.scheme.equals(expected.scheme, ignoreCase = true) &&
+            actual.host.equals(expected.host, ignoreCase = true) && effectivePort(actual) == effectivePort(expected)
     }
 
     private fun injectAuthCookie(targetUrl: String, token: String) {
         if (token.isBlank() || targetUrl.isBlank()) return
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        val cookieStr = "tavern_remote_token=$token; Path=/; SameSite=Lax"
+        val secure = if (targetUrl.startsWith("https://")) "; Secure" else ""
+        val cookieStr = "tavern_remote_token=$token; Path=/; HttpOnly; SameSite=Lax$secure"
         cm.setCookie(targetUrl, cookieStr)
         cm.flush()
     }
 
     private fun syncTokenCookieBackFromWebView(url: String?) {
         val target = url?.takeIf { it.isNotBlank() && it != "about:blank" } ?: loadedOriginUrl
-        if (target.isBlank()) return
+        if (!isBoundPage(target)) return
         val profile = store.loadProfile() ?: return
+        if (!isRouteLoadable(RemoteRuntimeBus.snapshot.get(), profile)) return
         val rawCookies = CookieManager.getInstance().getCookie(target).orEmpty()
         val tokenPair = rawCookies.split(';')
             .map { it.trim() }
@@ -616,8 +660,14 @@ class MainActivity : AppCompatActivity() {
             ?: return
         val extracted = tokenPair.substringAfter('=', "").trim().removeSurrounding("\"")
         if (extracted.isNotEmpty() && extracted != profile.deviceToken) {
-            store.saveProfile(profile.copy(deviceToken = extracted))
-            RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+            try {
+                if (store.updateToken(profile.bindingGeneration, extracted)) {
+                    RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+                }
+            } catch (_: IllegalStateException) {
+                store.clearProfile(repair = true)
+                requireRepair()
+            }
         }
     }
 
@@ -632,21 +682,26 @@ class MainActivity : AppCompatActivity() {
     private fun extractDeepLinkSession(intent: Intent?, dispatchIfReady: Boolean) {
         val deepLinkId = intent?.getStringExtra(RemoteForegroundService.EXTRA_SESSION_ID)?.trim().orEmpty()
         if (deepLinkId.isEmpty()) return
-        pendingSessionId.set(deepLinkId)
+        val binding = intent?.getStringExtra(RemoteForegroundService.EXTRA_BINDING).orEmpty()
+        if (binding.isEmpty() || binding != store.loadProfile()?.bindingGeneration) return
+        val characterId = intent?.getStringExtra(RemoteForegroundService.EXTRA_CHARACTER_ID)?.trim().orEmpty()
+        if (characterId.isEmpty()) return
+        pendingSession.set(SessionTarget(deepLinkId, characterId))
         if (dispatchIfReady) {
             dispatchPendingSessionToWebView()
         }
     }
 
     private fun dispatchPendingSessionToWebView() {
-        val deepLinkId = pendingSessionId.get()
-        if (deepLinkId.isBlank() || !pageFinishedOnce) return
-        val quoted = JSONObject.quote(deepLinkId)
+        val target = pendingSession.get() ?: return
+        if (!pageFinishedOnce || cookieBinding != store.loadProfile()?.bindingGeneration) return
+        val quoted = JSONObject.quote(target.sessionId)
+        val character = JSONObject.quote(target.characterId)
         webView.evaluateJavascript(
-            "(function(){ if (window.__TAVERN_OPEN_SESSION__) { window.__TAVERN_OPEN_SESSION__($quoted); return '1'; } return '0'; })();",
+            "(function(){ if (window.__TAVERN_OPEN_SESSION__) { window.__TAVERN_OPEN_SESSION__($quoted, $character); return '1'; } return '0'; })();",
         ) { result ->
             if (result == "\"1\"" || result == "1") {
-                pendingSessionId.compareAndSet(deepLinkId, "")
+                pendingSession.compareAndSet(target, null)
             }
         }
     }
@@ -676,7 +731,7 @@ class MainActivity : AppCompatActivity() {
                     timeoutMs = LocalGateway.DEFAULT_PROBE_TIMEOUT_MS,
                 )
 
-                val claimed: Pair<String, String> = if (lanIp != null) {
+                val claimed = if (lanIp != null) {
                     claimPairViaTcp(
                         host = lanIp,
                         port = payload.remotePort,
@@ -719,13 +774,14 @@ class MainActivity : AppCompatActivity() {
                 tempEasyTier?.stop()
                 tempEasyTier = null
 
+                check(claimed.instanceId == payload.instanceId) { "电脑端实例已改变，请重新扫码配对" }
                 val profile = RemoteProfile(
-                    instanceId = payload.instanceId,
+                    instanceId = claimed.instanceId,
                     hostName = payload.hostName,
                     lanIps = payload.lanIps,
                     remotePort = payload.remotePort,
-                    deviceToken = claimed.second,
-                    deviceId = claimed.first,
+                    deviceToken = claimed.token,
+                    deviceId = claimed.deviceId,
                     deviceName = deviceName,
                     easytier = payload.easytier,
                     customAddress = "",
@@ -734,9 +790,7 @@ class MainActivity : AppCompatActivity() {
 
                 runOnUiThread {
                     setBusy(false, "")
-                    clearLoadedPageState()
-                    showConnectedShell(profile)
-                    RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+                    activateProfile(profile)
                     Toast.makeText(this, "已成功连接电脑端酒馆", Toast.LENGTH_SHORT).show()
                 }
             } catch (exc: Exception) {
@@ -771,7 +825,7 @@ class MainActivity : AppCompatActivity() {
         pairCode: String,
         pairSecret: String,
         deviceName: String,
-    ): Pair<String, String> {
+    ): PairClaim {
         val body = JSONObject().apply {
             put("pair_code", pairCode)
             put("pair_secret", pairSecret)
@@ -794,7 +848,7 @@ class MainActivity : AppCompatActivity() {
         baseUrl: String,
         pairCode: String,
         deviceName: String,
-    ): Pair<String, String> {
+    ): PairClaim {
         val payload = JSONObject().apply {
             put("pair_code", pairCode)
             put("pair_secret", "")
@@ -804,6 +858,7 @@ class MainActivity : AppCompatActivity() {
 
         val conn = (URL("$baseUrl/api/remote/pair/claim").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 8000
             readTimeout = 8000
             doOutput = true
@@ -819,24 +874,6 @@ class MainActivity : AppCompatActivity() {
         } finally {
             conn.disconnect()
         }
-    }
-
-    private fun parseClaimResponse(statusCode: Int, bodyText: String): Pair<String, String> {
-        val json = try {
-            JSONObject(bodyText)
-        } catch (_: Exception) {
-            null
-        }
-        if (statusCode !in 200..299) {
-            val detail = json?.optString("detail", "")?.trim().orEmpty()
-            throw IllegalStateException(detail.ifEmpty { "配对核销失败 (HTTP $statusCode)" })
-        }
-        val token = json?.optString("token", "")?.trim().orEmpty()
-        val deviceId = json?.optJSONObject("device")?.optString("id", "")?.trim().orEmpty()
-        if (token.isEmpty()) {
-            throw IllegalStateException("服务端未返回设备令牌")
-        }
-        return deviceId to token
     }
 
     private fun showPastePairingDialog() {
@@ -940,60 +977,23 @@ class MainActivity : AppCompatActivity() {
         pairCode: String,
         deviceName: String,
     ) {
-        if (pairCode.isEmpty()) {
-            val existing = store.loadProfile()
-            val preservedToken = if (existing?.customAddress == rawAddr) existing.deviceToken else ""
-            val preservedId = if (existing?.customAddress == rawAddr) existing.deviceId else ""
-            val port = when (target) {
-                is CustomTarget.TcpGateway -> target.port
-                is CustomTarget.DirectHttps -> 443
-            }
-            val profile = RemoteProfile(
-                instanceId = "",
-                hostName = rawAddr,
-                lanIps = emptyList(),
-                remotePort = port,
-                deviceToken = preservedToken,
-                deviceId = preservedId,
-                deviceName = deviceName,
-                easytier = null,
-                customAddress = rawAddr,
-            )
-            store.saveProfile(profile)
-            clearLoadedPageState()
-            showConnectedShell(profile)
-            RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
-            return
-        }
-
         setBusy(true, getString(R.string.pairing_in_progress))
         ioExecutor.execute {
             try {
-                val claimed = when (target) {
+                val pingId = LocalGateway.probeCustomInstance(target)
+                    ?: error("未能确认电脑端实例，请检查地址和远程访问设置")
+                val claim = if (pairCode.isEmpty()) null else when (target) {
                     is CustomTarget.TcpGateway -> claimPairViaTcp(target.host, target.port, pairCode, "", deviceName)
                     is CustomTarget.DirectHttps -> claimPairViaHttps(target.baseUrl, pairCode, deviceName)
                 }
-                val port = when (target) {
-                    is CustomTarget.TcpGateway -> target.port
-                    is CustomTarget.DirectHttps -> 443
-                }
-                val profile = RemoteProfile(
-                    instanceId = "",
-                    hostName = rawAddr,
-                    lanIps = emptyList(),
-                    remotePort = port,
-                    deviceToken = claimed.second,
-                    deviceId = claimed.first,
-                    deviceName = deviceName,
-                    easytier = null,
-                    customAddress = rawAddr,
+                val profile = manualProfile(
+                    rawAddr, target, deviceName, pingId, claim,
+                    existing = if (claim == null) store.loadProfile() else null,
                 )
                 store.saveProfile(profile)
                 runOnUiThread {
                     setBusy(false, "")
-                    clearLoadedPageState()
-                    showConnectedShell(profile)
-                    RemoteForegroundService.sendAction(this, RemoteForegroundService.ACTION_START_OR_RELOAD)
+                    activateProfile(profile)
                 }
             } catch (exc: Exception) {
                 runOnUiThread {
@@ -1095,10 +1095,11 @@ class MainActivity : AppCompatActivity() {
         val appCtx = applicationContext
 
         store.clearProfile()
+        pendingSession.set(null)
         resetWebView()
         showSetupOverlay()
 
-        if (profile == null || profile.deviceToken.isBlank()) {
+        if (profile == null || profile.deviceToken.isBlank() || snap.resolveWebUrl(profile) == null) {
             RemoteForegroundService.sendAction(appCtx, RemoteForegroundService.ACTION_DISCONNECT)
             return
         }
@@ -1106,10 +1107,12 @@ class MainActivity : AppCompatActivity() {
         Thread(
             {
                 try {
+                    if (!LocalGateway.probeRoute(profile, snap.route)) return@Thread
                     val custom = profile.resolveCustomTarget()
                     if (custom is CustomTarget.DirectHttps) {
                         val conn = (URL("${custom.baseUrl}/api/remote/logout").openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
+                            instanceFollowRedirects = false
                             connectTimeout = 2500
                             readTimeout = 2500
                             setRequestProperty("Authorization", "Bearer ${profile.deviceToken}")
@@ -1270,9 +1273,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun consumePendingSessionId(): String {
-            return pendingSessionId.getAndSet("")
+        fun consumePendingSession(): String {
+            val target = pendingSession.getAndSet(null) ?: return ""
+            return JSONObject().put("session_id", target.sessionId).put("character_id", target.characterId).toString()
         }
+
+        @JavascriptInterface
+        fun consumePendingSessionId(): String = pendingSession.getAndSet(null)?.sessionId.orEmpty()
 
         @JavascriptInterface
         fun reportBackendOffline(reason: String?) {

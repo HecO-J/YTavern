@@ -1,4 +1,5 @@
-import { useState } from "preact/hooks";
+import { Component } from "preact";
+import { useRef, useState } from "preact/hooks";
 import type { AssetWrite } from "../../hooks/useAssetDraft";
 import type { WorldInfoBook, WorldInfoEntry } from "../../types";
 import { api } from "../../services/api";
@@ -65,18 +66,20 @@ function nextUid(entries: WorldInfoEntry[]) {
 export function WorldInfoTab(props: WorldInfoTabProps) {
   const { worldInfo, setWorldInfo, writeBook, busy } = props;
   const characterId = activeCharacterSignal.value?.id;
+  const latest = useRef(props);
+  latest.current = props;
   if (!worldInfo) return null;
 
-  function editKeys(index: number, keys: string[], secondary = false) {
-    if (!worldInfo) return;
-    const entries = [...worldInfo.entries];
-    const entry = {...entries[index]};
-    const field = secondary ? "secondary_keys" : "keys";
-    const legacy = secondary ? "keysecondary" : "key";
-    if (field in entry || !(legacy in entry)) entry[field] = keys;
-    if (legacy in entry) entry[legacy] = keys;
-    entries[index] = entry;
-    setWorldInfo({...worldInfo, entries});
+  // Even a row that skipped every intervening render edits the latest book.
+  function update(index: number, entry: WorldInfoEntry | null) {
+    const current = latest.current.worldInfo;
+    if (!current) return;
+    const entries = current.entries.slice();
+    if (entry) entries[index] = entry;
+    else entries.splice(index, 1);
+    const next = {...current, entries};
+    latest.current = {...latest.current, worldInfo: next};
+    latest.current.setWorldInfo(next);
   }
 
   const downloadJson = () => {
@@ -161,10 +164,34 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
 
       <div class="world-info-list">
       <DeferredRows rows={worldInfo.entries} render={(entry, idx) => (
-        <div
-          key={String(entry.uid ?? "entry") + ":" + idx}
-          class="world-info-entry"
-        >
+        <WorldInfoRow key={String(entry.uid ?? "entry") + ":" + idx} entry={entry} idx={idx} update={update} />
+      )} />
+      </div>
+    </section>
+  );
+}
+
+interface WorldInfoRowProps {
+  entry: WorldInfoEntry;
+  idx: number;
+  update: (index: number, next: WorldInfoEntry | null) => void;
+}
+
+export class WorldInfoRow extends Component<WorldInfoRowProps> {
+  shouldComponentUpdate(next: WorldInfoRowProps) {
+    return next.entry !== this.props.entry || next.idx !== this.props.idx;
+  }
+  render({entry, idx, update}: WorldInfoRowProps) {
+    function editKeys(keys: string[], secondary = false) {
+      const next = {...entry};
+      const field = secondary ? "secondary_keys" : "keys";
+      const legacy = secondary ? "keysecondary" : "key";
+      if (field in entry || !(legacy in entry)) next[field] = keys;
+      if (legacy in entry) next[legacy] = keys;
+      update(idx, next);
+    }
+    return (
+        <div class="world-info-entry">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <label style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px;flex:1;min-width:min(180px, 100%);">
               <input
@@ -172,10 +199,8 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
                 aria-label="启用词条"
                 checked={entry.disable == null ? entry.enabled !== false : !entry.disable}
                 onChange={(e) => {
-                  const entries = [...worldInfo.entries];
                   const enabled = e.currentTarget.checked;
-                  entries[idx] = { ...entry, disable: !enabled, ...("enabled" in entry ? {enabled} : {}) };
-                  setWorldInfo({ ...worldInfo, entries });
+                  update(idx, { ...entry, disable: !enabled, ...("enabled" in entry ? {enabled} : {}) });
                 }}
               />
               <input
@@ -183,9 +208,7 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
                 value={entry.comment || ""}
                 placeholder={`词条 #${entry.uid}`}
                 onInput={(e) => {
-                  const entries = [...worldInfo.entries];
-                  entries[idx] = { ...entry, comment: e.currentTarget.value };
-                  setWorldInfo({ ...worldInfo, entries });
+                  update(idx, { ...entry, comment: e.currentTarget.value });
                 }}
               />
             </label>
@@ -198,9 +221,7 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
                 type="button"
                 class={`pill-badge ${entry.constant ? "is-blue" : "is-ok"}`}
                 onClick={() => {
-                  const entries = [...worldInfo.entries];
-                  entries[idx] = { ...entry, constant: !entry.constant };
-                  setWorldInfo({ ...worldInfo, entries });
+                  update(idx, { ...entry, constant: !entry.constant });
                 }}
               >
                 {entry.constant ? "始终带入" : "关键词触发"}
@@ -208,7 +229,7 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
               <ConfirmDeleteButton
                 label="删"
                 onConfirm={() => {
-                  setWorldInfo({ ...worldInfo, entries: worldInfo.entries.filter((_: WorldInfoEntry, i: number) => i !== idx) });
+                  update(idx, null);
                 }}
               />
             </div>
@@ -216,12 +237,12 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
 
           {!entry.constant && <KeywordInput
             value={entry.keys?.length ? entry.keys : entry.key}
-            update={keys => editKeys(idx, keys)}
+            update={keys => editKeys(keys)}
           />}
           {!entry.constant && <KeywordInput
             secondary
             value={entry.secondary_keys?.length ? entry.secondary_keys : entry.keysecondary}
-            update={keys => editKeys(idx, keys, true)}
+            update={keys => editKeys(keys, true)}
           />}
 
           <textarea
@@ -229,14 +250,10 @@ export function WorldInfoTab(props: WorldInfoTabProps) {
             rows={3}
             value={entry.content || ""}
             onInput={(e) => {
-              const entries = [...worldInfo.entries];
-              entries[idx] = { ...entry, content: e.currentTarget.value };
-              setWorldInfo({ ...worldInfo, entries });
+              update(idx, { ...entry, content: e.currentTarget.value });
             }}
           />
         </div>
-      )} />
-      </div>
-    </section>
-  );
+    );
+  }
 }

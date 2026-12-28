@@ -115,6 +115,7 @@ test("settings categories, sub-tabs, usage guide and mobile viewports keep zero 
   const open = page.getByRole("button",{name:"设置",exact:true});
   const dialog = page.getByRole("dialog",{name:"设置"});
   const pane = dialog.getByRole("tabpanel");
+  let reopened = false;
   for (const [width,height] of [[1440,900],[1024,768],[1920,900],[768,1024],[390,844],[360,844],[844,390]]) {
     await page.setViewportSize({width,height});
     await open.click();
@@ -125,8 +126,19 @@ test("settings categories, sub-tabs, usage guide and mobile viewports keep zero 
       await t.waitFor(async () => assert.equal(await pane.getAttribute("aria-label"),name));
       assert.ok(await pane.evaluate(el=>el.scrollWidth <= el.clientWidth+1), `${id} overflowed at ${width}×${height}`);
     };
-    await t.waitFor(async () => assert.ok(await (small ? chooser : dialog.getByRole("tab",{name:"主题"}))
-      .evaluate(el=>el===document.activeElement)));
+    if (reopened) {
+      // During an exit transition showModal can focus the already-mounted search button.
+      await t.waitFor(async () => assert.ok(await dialog.evaluate(el =>
+        el.contains(document.activeElement) && document.activeElement.matches(":enabled:focus") &&
+        document.activeElement.offsetWidth > 0)));
+    } else {
+      await t.waitFor(async () => assert.ok(await (small ? chooser : dialog.getByRole("tab",{name:"主题"}))
+        .evaluate(el=>el===document.activeElement)));
+    }
+    assert.equal(await pane.getAttribute("aria-label"), reopened ? "演唱曲库" : "外观与阅读");
+    assert.ok(await pane.evaluate(el=>el.scrollWidth <= el.clientWidth+1), `open overflowed at ${width}×${height}`);
+    if (reopened) await select("interface","外观与阅读");
+    reopened = true;
     assert.equal(await pane.getByRole("group",{name:"选择壁纸"}).count(),0);
     // Usage guide starts collapsed and expands cleanly on click
     const guideBtn = pane.getByRole("button",{name:"使用说明"});

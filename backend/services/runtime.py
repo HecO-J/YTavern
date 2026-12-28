@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
+from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
@@ -33,6 +36,12 @@ from backend.voice.emotion_registry import list_soundboard_clips, load_emotion_r
 from backend.voice.speech_pipeline import SpeechPipeline
 
 _LOGGER = get_logger("services.runtime")
+
+
+def character_snapshot(rt: AppRuntime) -> tuple[CharacterPack | None, int]:
+    """Read the pack and its publication number together, including legacy runtimes."""
+    with getattr(rt, "character_lock", nullcontext()):
+        return getattr(rt, "active_pack", None), getattr(rt, "character_epoch", 0)
 
 
 def public_voice_state(rt: AppRuntime) -> dict:
@@ -65,6 +74,10 @@ class AppRuntime:
     asr_epoch: int = field(init=False, default=0)
     asr_enabled: bool = field(init=False, default=True)
     turn_admission: asyncio.Lock = field(init=False, default_factory=asyncio.Lock)
+    # SQLite writers take this lock only at commit. Never wait for a writer
+    # or await a coroutine while publishing a pack or invalidating a branch.
+    character_lock: threading.RLock = field(init=False, default_factory=threading.RLock, repr=False)
+    character_epoch: int = field(init=False, default=0)
     shutting_down: bool = field(init=False, default=False)
     plugin_manager: Optional[Any] = None
     active_expression_profile: Optional[Any] = None
@@ -134,14 +147,19 @@ class AppRuntime:
         self.asr_enabled = config.get("voice_settings", {}).get("asr_enabled", True)
         self.apply_character_pack(resolve_active_character_pack(config))
         self.sessions = SessionRepository(self.db, on_branch_switch=self.guard.abort_session,
-                                          on_delete=self.guard.forget_session)
-        self.messages = MessageRepository(self.db, on_change=self.guard.abort_session)
+                                          on_delete=self.guard.forget_session, active_character=lambda: self.active_pack.id)
+        self.messages = MessageRepository(self.db, on_change=self._message_changed)
         from backend.storage.repositories.playback import settle_disconnected
         with self.messages.write_transaction() as conn:
             settle_disconnected(conn)
         self.memory_repo = MemoryRepository(self.db)
         self.personas = PersonaRepository(self.db)
         self.sleep_scheduler = SleepScheduler(self)
+
+    def _message_changed(self, session: str, branch: str) -> None:
+        with self.character_lock:
+            self.guard.abort_session(session)
+            self.wi_states.pop(branch, None)
 
     def cancel_disconnected_playback(self, session, branch, message, swipe, pending):
         from backend.core.events import PlaybackTarget
@@ -152,16 +170,21 @@ class AppRuntime:
             pass  # A newer turn already replaced this generation.
 
     def apply_character_pack(self, pack: CharacterPack, resources=None) -> None:
-        self.recipes, self.hotwords, self.soundboard = resources or pack_voice_resources(pack)
-        self.active_pack, self.active_character_id = pack, pack.id
-        self.wi_states.clear()
+        resources = resources or pack_voice_resources(pack)
+        with self.character_lock:
+            if self.character_epoch:
+                self.guard.abort_all()
+            self.character_epoch += 1
+            self.recipes, self.hotwords, self.soundboard = resources
+            self.active_pack, self.active_character_id = pack, pack.id
+            self.wi_states.clear()
         self.prompt_snapshots.clear()
         self.memory.retriever_v2.clear()
         settings = load_user_config().get("memory_settings") or {}
         if settings.get("engine_version", "v2") == "v2":
             self.memory.retriever_v2.activate(pack, seed_enabled=settings.get("seed_memory_enabled", True))
 
-    def restore_memory_backup(self, name: str) -> None:
+    def restore_memory_backup(self, name: str) -> dict:
         def reset_caches():
             self.wi_states.clear()
             self.prompt_snapshots.clear()
@@ -170,7 +193,7 @@ class AppRuntime:
         def stop_work():
             self.guard.abort_all()
             self.sleep_scheduler.cancel_for_restore()
-        DatabaseBackups(self.db).restore(name, stop_work=stop_work, reset_caches=reset_caches)
+        return DatabaseBackups(self.db).restore(name, stop_work=stop_work, reset_caches=reset_caches)
 
     def display_persona(self, persona, pack=None):
         return pack_persona(persona, pack or self.active_pack, self.legacy_names)
@@ -249,17 +272,19 @@ async def switch_active_pack(request, target: CharacterPack) -> None:
                 await change_engine_locked(rt, "none", persist=False)
                 if rt.retiring_engine or rt.retiring_pipeline:
                     raise RuntimeError(rt.tts_error)
-            try:
-                switch_character_config(target)
-            except OSError:
-                prepare_voice()
-                raise
-            rt.guard.abort_all()
-            old_stage = state.unity_stage
-            rt.apply_character_pack(target, resources)
-            if rt.plugin_manager:
-                rt.plugin_manager.sync_active_pack_profile(rt, state.stage_director)
-            state.unity_stage = new_stage
+            # Engine retirement takes admission briefly itself. Publish only after
+            # that lock is released and all earlier reservations have an epoch.
+            async with getattr(rt, "turn_admission", nullcontext()):
+                try:
+                    switch_character_config(target)
+                except OSError:
+                    prepare_voice()
+                    raise
+                old_stage = state.unity_stage
+                rt.apply_character_pack(target, resources)
+                if rt.plugin_manager:
+                    rt.plugin_manager.sync_active_pack_profile(rt, state.stage_director)
+                state.unity_stage = new_stage
             await old_stage.close()
             prepare_voice()
     operation = asyncio.create_task(apply())
@@ -276,64 +301,108 @@ def create_tts_song_pause_controller(
     shutting_down: dict[str, bool],
     *,
     change_engine_fn=None,
+    pause_timeout_s: float = 30.0,
 ):
-    """Build thread-safe pause/resume callbacks for VocalSeparationManager using rt.tts_engine.engine_id."""
+    """Transfer GPU use only after retirement. The event loop owns all engine state."""
     if change_engine_fn is None:
         from backend.routes.voice import change_engine_locked as change_engine_fn
 
-    saved = {"engine": ""}
+    saved: tuple[str, CharacterPack | None] | None = None
 
-    async def _pause_async(aborted: dict[str, bool]) -> bool:
-        if shutting_down.get("flag") or aborted["flag"]:
-            return False
-        async with rt.tts_switch_lock:
-            if shutting_down.get("flag") or aborted["flag"]:
-                return False
-            engine_id = str(getattr(rt.tts_engine, "engine_id", "") or "")
-            if not engine_id or engine_id == "none":
-                return False
-            saved["engine"] = engine_id
-            rt.tts_paused_for_songs = True
-            await change_engine_fn(rt, "none", persist=False)
-            if aborted["flag"]:
-                saved["engine"] = ""
-                rt.tts_paused_for_songs = False
-                if not shutting_down.get("flag") and getattr(rt, "voice_requested", True) and rt.tts_engine is None:
-                    await change_engine_fn(rt, engine_id, persist=False)
-                return False
+    def closing():
+        return shutting_down.get("flag") or getattr(rt, "shutting_down", False)
+
+    def retiring():
+        return any(getattr(rt, key, None) is not None for key in ("retiring_engine", "retiring_pipeline"))
+
+    async def restore_locked() -> bool:
+        nonlocal saved
+        rt.tts_paused_for_songs = False
+        if saved is None or closing():
+            saved = None
             return True
+        engine_id, pack = saved
+        if rt.tts_engine is None:
+            switched = pack is not getattr(rt, "active_pack", None)
+            if getattr(rt, "voice_requested", True) and (switched or engine_id):
+                # Re-resolve the new pack even if the previous one had no voice.
+                # Auto mode can successfully select text only.
+                target = None if switched else engine_id
+                if await change_engine_fn(rt, target, persist=False) is False:
+                    return False
+                if target and rt.tts_engine is None:
+                    return False
+            elif retiring():
+                if await change_engine_fn(rt, "none", persist=False) is False:
+                    return False
+        if retiring():
+            return False
+        saved = None
+        return True
 
-    async def _resume_async() -> None:
-        target = saved["engine"]
-        saved["engine"] = ""
+    async def pause_async(answer: Future) -> None:
+        nonlocal saved
+        try:
+            async with rt.tts_switch_lock:
+                if answer.cancelled() or closing() or saved is not None or getattr(rt, "tts_loading", False):
+                    return
+                engine_id = str(getattr(rt.tts_engine, "engine_id", "") or "")
+                if rt.tts_engine is not None and engine_id in ("", "none"):
+                    return
+                saved = (engine_id, getattr(rt, "active_pack", None))
+                rt.tts_paused_for_songs = True
+                accepted = False
+                try:
+                    if rt.tts_engine is not None or getattr(rt, "pipeline", None) is not None or retiring():
+                        if await change_engine_fn(rt, "none", persist=False) is False:
+                            return
+                    if closing() or retiring() or rt.tts_engine is not None or getattr(rt, "pipeline", None) is not None:
+                        return
+                    # Atomically race the worker's deadline, never the non-cancellable close().
+                    accepted = answer.set_running_or_notify_cancel()
+                    if accepted:
+                        answer.set_result(True)
+                finally:
+                    if not accepted:
+                        await restore_locked()
+        except Exception as exc:
+            _LOGGER.warning("暂停本地语音或恢复失败 error=%s", type(exc).__name__)
+        finally:
+            if not answer.done() and answer.set_running_or_notify_cancel():
+                answer.set_result(False)
+
+    async def resume_async() -> bool:
         async with rt.tts_switch_lock:
-            rt.tts_paused_for_songs = False
-            if shutting_down.get("flag") or not target or target == "none":
-                return
-            if not getattr(rt, "voice_requested", True):
-                return
-            if rt.tts_engine is None:
-                await change_engine_fn(rt, target, persist=False)
+            return await restore_locked()
+
+    def submit(operation):
+        try:
+            return asyncio.run_coroutine_threadsafe(operation, main_loop)
+        except RuntimeError:
+            operation.close()
+            raise
 
     def pause_fn() -> bool:
-        if main_loop.is_closed() or shutting_down.get("flag"):
+        if not main_loop.is_running() or closing():
             return False
-        aborted = {"flag": False}
-        fut = asyncio.run_coroutine_threadsafe(_pause_async(aborted), main_loop)
+        answer = Future()
         try:
-            return bool(fut.result(timeout=30.0))
-        except Exception:
-            aborted["flag"] = True
-            fut.cancel()
+            submit(pause_async(answer))
+            return answer.result(timeout=pause_timeout_s)
+        except TimeoutError:
+            # Cancel only the handoff. If it already won, the worker owns the pause.
+            return False if answer.cancel() else answer.result()
+        except RuntimeError:
             return False
 
-    def resume_fn() -> None:
-        if main_loop.is_closed():
-            return
-        fut = asyncio.run_coroutine_threadsafe(_resume_async(), main_loop)
+    def resume_fn() -> bool:
+        if not main_loop.is_running():
+            return False
         try:
-            fut.result(timeout=60.0)
-        except Exception:
-            _LOGGER.warning("批量分离结束后恢复本地语音失败", exc_info=True)
+            return submit(resume_async()).result(timeout=60.0)
+        except Exception as exc:
+            # Keep the target for a later retry. A timed-out transition still owns the lock.
+            _LOGGER.warning("批量分离后恢复本地语音失败 error=%s", type(exc).__name__)
+            return False
 
     return pause_fn, resume_fn

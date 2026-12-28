@@ -60,6 +60,14 @@ export function RemoteTab({
     (config.remote_settings?.easytier_peers ?? DEFAULT_REMOTE_SETTINGS.easytier_peers).join("\n"),
   );
 
+  const portEdit = useRef({dirty: false, revision: 0});
+  const peersEdit = useRef({dirty: false, revision: 0});
+  const statusRevision = useRef(0);
+  const deviceRevision = useRef(0);
+  const writing = useRef(false);
+  const changingDevice = useRef(false);
+  const pairRevision = useRef(0);
+  const confirmed = useRef(settings);
   const [pairing, setPairing] = useState<PairingResponse | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -77,8 +85,27 @@ export function RemoteTab({
     setQuietEnd(lvs?.proactive_quiet_end || "08:00");
   }, [lvs?.proactive_quiet_enabled, lvs?.proactive_quiet_start, lvs?.proactive_quiet_end]);
 
+  function clearPairing() {
+    pairRevision.current++;
+    setPairing(null);
+  }
+  const acceptSettings = useCallback((next: RemoteSettings, service: RemoteServiceStatus) => {
+    const old = confirmed.current;
+    if (old.port !== next.port || old.enabled !== next.enabled || old.easytier_enabled !== next.easytier_enabled
+        || old.easytier_virtual_ip !== next.easytier_virtual_ip || old.easytier_peers.join("\n") !== next.easytier_peers.join("\n")
+        || !service.listener_running || service.listener_error) clearPairing();
+    confirmed.current = next;
+    setSettings(next);
+    setStatus(service);
+    if (!portEdit.current.dirty) setPortDraft(String(next.port));
+    if (!peersEdit.current.dirty) setPeersDraft(next.easytier_peers.join("\n"));
+  }, []);
+
   const loadLocalRemoteState = useCallback(async (signal?: AbortSignal) => {
-    if (isRemote) return;
+    if (isRemote || writing.current) return;
+    const request = ++statusRevision.current;
+    const devicesAtRead = ++deviceRevision.current;
+    const current = () => mountedRef.current && !signal?.aborted && request === statusRevision.current;
     setLoading(true);
     setLoadError("");
     try {
@@ -86,19 +113,15 @@ export function RemoteTab({
         apiRemote.getStatus(signal),
         apiRemote.listDevices(signal),
       ]);
-      if (!mountedRef.current || signal?.aborted) return;
-      setSettings(statusRes.remote_settings);
-      setStatus(statusRes.status);
-      setPortDraft(String(statusRes.remote_settings.port));
-      setPeersDraft(statusRes.remote_settings.easytier_peers.join("\n"));
-      setDevices(devRes.devices || []);
+      if (!current()) return;
+      acceptSettings(statusRes.remote_settings, statusRes.status);
+      if (devicesAtRead === deviceRevision.current && !changingDevice.current) setDevices(devRes.devices || []);
     } catch (err) {
-      if (!mountedRef.current || signal?.aborted) return;
-      setLoadError(uiError("读取远程访问状态失败，请重试。", err));
+      if (current()) setLoadError(uiError("读取远程访问状态失败，请重试。", err));
     } finally {
-      if (mountedRef.current && !signal?.aborted) setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, [isRemote]);
+  }, [isRemote, acceptSettings]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -111,13 +134,38 @@ export function RemoteTab({
   }, [loadLocalRemoteState]);
 
   useEffect(() => {
-    if (!pairing) return;
-    setNowSec(Math.floor(Date.now() / 1000));
-    const timer = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [pairing]);
+    if (!pairing || isRemote) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    let timer: number | undefined;
+    let polling = false;
+    let nextPoll = 0;
+    const tick = () => {
+      if (signal.aborted) return;
+      const now = Date.now() / 1000;
+      setNowSec(Math.floor(now));
+      if (now >= pairing.ticket.expires_at) {
+        window.clearInterval(timer);
+        controller.abort();
+        return;
+      }
+      if (document.hidden || polling || changingDevice.current || now < nextPoll) return;
+      nextPoll = now + 3;
+      polling = true;
+      const request = ++deviceRevision.current;
+      void apiRemote.listDevices(signal).then(result => {
+        if (!signal.aborted && request === deviceRevision.current && !document.hidden) setDevices(result.devices || []);
+      }).catch(() => { /* Transient errors retry until the ticket expires. */ })
+        .finally(() => { polling = false; });
+    };
+    timer = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [pairing, isRemote]);
 
   const qrRenderData = useMemo(() => {
     if (!pairing) return null;
@@ -135,22 +183,36 @@ export function RemoteTab({
   }, [pairing]);
 
   async function patchRemote(patch: Partial<RemoteSettings>, notice?: string) {
-    const prevSettings = settings;
-    setSettings((prev) => ({ ...prev, ...patch }));
+    if (writing.current || isRemote) return;
+    writing.current = true;
+    statusRevision.current++;
+    setLoading(false);
+    setLoadError("");
+    const portRevision = portEdit.current.revision;
+    const peersRevision = peersEdit.current.revision;
+    if ("port" in patch || "enabled" in patch || "easytier_enabled" in patch || "easytier_peers" in patch) clearPairing();
+    setSettings(prev => ({...prev, ...patch}));
     setSavingRemote(true);
     try {
       const res = await apiRemote.updateSettings(patch);
       if (!mountedRef.current) return;
-      setSettings(res.remote_settings);
-      setStatus(res.status);
-      setPortDraft(String(res.remote_settings.port));
-      setPeersDraft(res.remote_settings.easytier_peers.join("\n"));
+      // While the write was pending the user may even have typed the old
+      // confirmed value again. That is now an edit against the new value.
+      if ("port" in patch) portEdit.current.dirty = portRevision !== portEdit.current.revision;
+      if ("easytier_peers" in patch) peersEdit.current.dirty = peersRevision !== peersEdit.current.revision;
+      acceptSettings(res.remote_settings, res.status);
       onRemoteStatusChanged?.();
-      if (notice) flashStatus(notice);
+      if (res.remote_settings.enabled && (res.status.listener_error || !res.status.listener_running)) {
+        flashStatus("设置已保存，但远程访问未能启动，请检查监听端口。");
+      } else if (res.remote_settings.easytier_enabled && res.status.easytier.error) {
+        flashStatus("设置已保存，但外网连接失败，请检查中继节点。");
+      } else if (notice) flashStatus(notice);
     } catch (err) {
-      if (mountedRef.current) setSettings(prevSettings);
+      if (!mountedRef.current) return;
+      setSettings(confirmed.current);
       flashStatus(uiError("更新远程设置失败，请重试。", err));
     } finally {
+      writing.current = false;
       if (mountedRef.current) setSavingRemote(false);
     }
   }
@@ -196,36 +258,46 @@ export function RemoteTab({
     } catch {
       // Fallback below for non-secure contexts
     }
+    const ta = document.createElement("textarea");
+    const previous = document.activeElement;
     try {
-      const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
-      document.body.appendChild(ta);
+      const dialog = previous?.closest("dialog[open]") ?? document.querySelector("dialog.apple-settings-dialog[open]");
+      if (!dialog || !mountedRef.current) throw new Error();
+      dialog.appendChild(ta);
+      ta.focus({preventScroll: true});
       ta.select();
-      document.execCommand("copy");
-      ta.remove();
+      if (!document.execCommand("copy")) throw new Error();
       flashStatus(okMsg);
     } catch {
       flashStatus("复制失败，请手动选中复制");
+    } finally {
+      ta.remove();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({preventScroll: true});
     }
   }
 
   async function handleCreatePair() {
+    const request = ++pairRevision.current;
     setPairingBusy(true);
     try {
       const res = await apiRemote.createPairTicket();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== pairRevision.current) return;
       setPairing(res);
       setNowSec(Math.floor(Date.now() / 1000));
     } catch (err) {
-      flashStatus(uiError("生成配对码失败，请重试。", err));
+      if (mountedRef.current && request === pairRevision.current) flashStatus(uiError("生成配对码失败，请重试。", err));
     } finally {
       if (mountedRef.current) setPairingBusy(false);
     }
   }
 
   async function handleDevicePermission(deviceId: string, permission: RemoteDevicePermission) {
+    if (changingDevice.current) return;
+    changingDevice.current = true;
+    deviceRevision.current++;
     setDeviceBusyId(deviceId);
     try {
       const res = await apiRemote.setDevicePermission(deviceId, permission);
@@ -235,11 +307,16 @@ export function RemoteTab({
     } catch (err) {
       flashStatus(uiError("修改设备权限失败，请重试。", err));
     } finally {
+      changingDevice.current = false;
+      deviceRevision.current++;
       if (mountedRef.current) setDeviceBusyId("");
     }
   }
 
   async function handleRevokeDevice(deviceId: string) {
+    if (changingDevice.current) return;
+    changingDevice.current = true;
+    deviceRevision.current++;
     setDeviceBusyId(deviceId);
     try {
       await apiRemote.revokeDevice(deviceId);
@@ -251,6 +328,8 @@ export function RemoteTab({
     } catch (err) {
       flashStatus(uiError("撤销设备失败，请重试。", err));
     } finally {
+      changingDevice.current = false;
+      deviceRevision.current++;
       if (mountedRef.current) setDeviceBusyId("");
     }
   }
@@ -330,8 +409,8 @@ export function RemoteTab({
         <div class="setting-row-between">
           <h3 class="section-heading">远程连接总控</h3>
           <div class="remote-status-badges">
-            <span class={`pill-badge ${status?.listener_running ? "is-ok" : status?.listener_error ? "is-danger" : ""}`}>
-              {loading ? "读取中…" : status?.listener_running ? `运行中 · 端口 ${activePort}` : status?.listener_error ? "启动异常" : "未开启"}
+            <span class={`pill-badge ${status?.listener_error ? "is-danger" : status?.listener_running ? "is-ok" : ""}`}>
+              {loading ? "读取中…" : status?.listener_error ? "启动异常" : status?.listener_running ? `运行中 · 端口 ${activePort}` : settings.enabled ? "未监听" : "未开启"}
             </span>
             {settings.enabled && (
               <span class={`pill-badge ${et?.running ? "is-ok" : et?.state === "error" || et?.state === "missing_binary" ? "is-danger" : ""}`}>
@@ -397,18 +476,20 @@ export function RemoteTab({
       <section class="settings-group" aria-label="添加手机配对">
         <div class="setting-row-between">
           <h3 class="section-heading">连接新手机</h3>
-          <button type="button" class="primary-btn" disabled={pairingBusy} onClick={() => void handleCreatePair()}>
+          <button type="button" class="primary-btn" disabled={pairingBusy || savingRemote || !status?.listener_running || !!status.listener_error || portEdit.current.dirty || peersEdit.current.dirty} onClick={() => void handleCreatePair()}>
             {pairingBusy ? "生成中…" : pairing ? "刷新配对码" : "添加手机"}
           </button>
         </div>
 
+        {(portEdit.current.dirty || peersEdit.current.dirty) &&
+          <p role="status" class="panel-note">端口或中继节点尚未保存。请先保存或还原修改，再生成配对码。</p>}
         {!settings.enabled && (
           <p class="badge-warn" role="status">请先打开上方「开启远程访问」，手机才能连上本机。</p>
         )}
 
         {pairing && (
           <div class="remote-pair-card">
-            {qrRenderData && (
+            {remainingSec > 0 && qrRenderData && (
               <div class="remote-qr-frame">
                 <svg
                   class="remote-qr-svg"
@@ -434,13 +515,13 @@ export function RemoteTab({
               <div class="remote-inline-actions">
                 <button
                   type="button"
-                  onClick={() => void copyText(JSON.stringify(pairing.qr_payload), "已复制配对信息（可在手机 App 中粘贴）")}
+                  disabled={!remainingSec} onClick={() => void copyText(JSON.stringify(pairing.qr_payload), "已复制配对信息（可在手机 App 中粘贴）")}
                 >
                   复制配对信息
                 </button>
                 <button
                   type="button"
-                  onClick={() => void copyText(pairing.ticket.pair_code, "已复制 6 位配对码")}
+                  disabled={!remainingSec} onClick={() => void copyText(pairing.ticket.pair_code, "已复制 6 位配对码")}
                 >
                   复制 6 位码
                 </button>
@@ -570,7 +651,11 @@ export function RemoteTab({
                 min={1024}
                 max={65535}
                 value={portDraft}
-                onInput={(e) => setPortDraft(e.currentTarget.value)}
+                onInput={e => {
+                  portEdit.current = {dirty: e.currentTarget.value !== String(confirmed.current.port), revision: portEdit.current.revision + 1};
+                  clearPairing();
+                  setPortDraft(e.currentTarget.value);
+                }}
               />
             </label>
             <button type="button" disabled={savingRemote} onClick={() => void savePort()}>
@@ -604,7 +689,11 @@ export function RemoteTab({
               id="remote-easytier-peers"
               rows={3}
               value={peersDraft}
-              onInput={(e) => setPeersDraft(e.currentTarget.value)}
+              onInput={e => {
+                  peersEdit.current = {dirty: e.currentTarget.value !== confirmed.current.easytier_peers.join("\n"), revision: peersEdit.current.revision + 1};
+                  clearPairing();
+                  setPeersDraft(e.currentTarget.value);
+                }}
               placeholder="tcp://et1.fuis.top:11010"
             />
           </label>

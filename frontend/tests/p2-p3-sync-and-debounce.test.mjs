@@ -251,11 +251,8 @@ test("an old segment cannot replace a newer synthesis revision", async t => {
   assert.equal(store.messagesSignal.peek(), messages);
 });
 
-test("ModelTab has non-secure-context UUID fallback and MessageList keeps editor open on save failure", () => {
+test("ModelTab has non-secure-context UUID fallback", () => {
   const modelSrc = fs.readFileSync(path.join(ROOT, "frontend/src/components/settings/ModelTab.tsx"), "utf8");
   assert.doesNotMatch(modelSrc, /tpl\.template\s*\+\s*"_"\s*\+\s*crypto\.randomUUID\(\)/);
   assert.match(modelSrc, /function safeUuid\(/);
-
-  const msgListSrc = fs.readFileSync(path.join(ROOT, "frontend/src/components/MessageList.tsx"), "utf8");
-  assert.match(msgListSrc, /const ok = await onEditSave\(id, editRaw, editThought\);\s*if \(ok !== false\) setEditingId\(null\);/);
 });

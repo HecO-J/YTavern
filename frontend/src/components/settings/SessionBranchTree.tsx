@@ -15,7 +15,7 @@ interface SessionBranchTreeProps {
   isCurrentSession: boolean;
   beginSelection: () => () => boolean;
   branches: BranchItem[];
-  onBranchesChange: (next: BranchItem[]) => void;
+  onBranchesChange: (next: BranchItem[], active?: string) => void;
   onSelectSession: (id: string, success: string) => Promise<void>;
   onSessionReload: () => void;
   flashStatus: (msg: string) => void;
@@ -180,10 +180,11 @@ export function SessionBranchTree(props: SessionBranchTreeProps) {
                                 source_branch_id: b.id,
                               });
                               if (!currentPack()) return;
-                              onBranchesChange(res.branches);
+                              onBranchesChange(res.branches, res.active_branch_id ?? res.session.active_branch_id);
                             } else {
-                              await api.patchSession(sessionItem.id, { active_branch_id: b.id });
+                              const res = await api.patchSession(sessionItem.id, { active_branch_id: b.id });
                               if (!currentPack()) return;
+                              onBranchesChange(res.branches, res.active_branch_id ?? res.session.active_branch_id);
                             }
                             if (!selected()) return;
                             const message = b.is_checkpoint ? `已从「${b.name}」创建分支` : `已切换至「${b.name}」`;
@@ -227,7 +228,7 @@ export function SessionBranchTree(props: SessionBranchTreeProps) {
                           const res = await api.deleteBranch(sessionItem.id, b.id);
                           if (!currentPack()) return;
                           if (previewId === b.id) closePreview();
-                          onBranchesChange(res.branches);
+                          onBranchesChange(res.branches, res.active_branch_id);
                           if (isCurrentSession) onSessionReload();
                           flashStatus(`已删除分支「${b.name}」`);
                         } catch (err) {

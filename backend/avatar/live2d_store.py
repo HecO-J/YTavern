@@ -14,6 +14,7 @@ from backend.core.paths import USER_DATA_DIR
 
 LIVE2D_WEB_ADAPTER = "live2d_web"
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
 _THUMB_NAMES = ("thumb.webp", "thumb.png", "thumb.jpg", "preview.webp", "preview.png")
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -26,7 +27,7 @@ def _safe_rel_file(base: Path, rel: str) -> Optional[Path]:
     try:
         resolved_base = base.resolve()
         candidate = (resolved_base / rel).resolve()
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     if not candidate.is_relative_to(resolved_base) or not candidate.is_file():
         return None
@@ -52,13 +53,32 @@ def _candidate_roots(
     return roots
 
 
+def _clean_manifest_strings(value: Any) -> Any:
+    # json.loads combines valid UTF-16 pairs, but preserves isolated halves even
+    # in keys and arrays nested inside emotion bindings. UTF-8 cannot encode those.
+    if isinstance(value, str):
+        return _SURROGATES.sub("", value)
+    if isinstance(value, dict):
+        return {_clean_manifest_strings(k): _clean_manifest_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_manifest_strings(v) for v in value]
+    return value
+
+
 def _read_manifest_json(path: Path) -> Dict[str, Any]:
     if not path.is_file():
         return {}
+
+    def finite_float(text: str) -> Optional[float]:
+        number = float(text)
+        return number if math.isfinite(number) else None
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError):
+        # Non-finite values can also hide in nested emotion bindings, which
+        # would otherwise make the entire catalog impossible to serialize.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"), parse_float=finite_float, parse_constant=finite_float)
+        return _clean_manifest_strings(raw) if isinstance(raw, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -91,6 +111,13 @@ def _find_thumb_file(model_dir: Path, meta: Dict[str, Any]) -> Optional[Path]:
     return None
 
 
+def _finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _sanitize_default_tuning(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -103,7 +130,7 @@ def _sanitize_default_tuning(raw: Any) -> Dict[str, Any]:
     }
     for key, (lo, hi) in bounds.items():
         val = raw.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if _finite_number(val):
             out[key] = round(max(lo, min(hi, float(val))), 4)
     if "advanced_physics" in raw:
         out["advanced_physics"] = bool(raw["advanced_physics"])
@@ -246,6 +273,13 @@ def list_live2d_models(
         default_tuning = _sanitize_default_tuning(meta.get("default_tuning"))
         default_params = _sanitize_default_params(meta.get("default_params"))
         emotion_map = meta.get("emotion_map") if isinstance(meta.get("emotion_map"), dict) else {}
+        budget = meta.get("vram_budget_mb")
+        if isinstance(budget, str):
+            text = budget.strip()
+            try:
+                budget = int(text) if len(text) < 16 and text.isdecimal() else None
+            except (ValueError, TypeError):
+                budget = None
         pose_defaults = _labels(meta.get("default_pose_groups"))
         preferred = pack is not None and model_id == pack.default_live2d_model_id
         controls = _interactive_meta(meta)
@@ -263,7 +297,7 @@ def list_live2d_models(
             "builtin": source == "builtin",
             "source": "builtin" if source == "builtin" else "user",
             "available": True,
-            "vram_budget_mb": int(meta.get("vram_budget_mb") or 80),
+            "vram_budget_mb": int(budget) if _finite_number(budget) and budget >= 1 else 80,
             "recommended": preferred or bool(meta.get("recommended")),
             "motions": [],
             "description": str(meta.get("description") or "P2LRT 动态 2D 模型（本地 WebAssembly WebGL 渲染）")[:200],

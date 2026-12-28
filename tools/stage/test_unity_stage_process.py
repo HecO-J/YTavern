@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import asynccontextmanager
@@ -30,14 +31,38 @@ from PIL import Image, ImageDraw
 from starlette.websockets import WebSocketDisconnect
 
 APP_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_isolated(*args: str) -> subprocess.CompletedProcess:
+    # Backend modules bind profile paths at import time. Keep them in a fresh process.
+    with tempfile.TemporaryDirectory(prefix="tavern-unity-test-") as folder:
+        return subprocess.run(
+            [sys.executable, "-B", __file__, "--isolated-test", *args],
+            cwd=APP_ROOT,
+            env={**os.environ, "YTAVERN_USER_DATA": folder, "YTAVERN_DATA_DIR": folder},
+        )
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["--isolated-test"]:
+        sys.exit(_run_isolated(*sys.argv[1:]).returncode)
+    sys.argv.pop(1)
+    profile = Path(os.environ["YTAVERN_USER_DATA"]).resolve()
+    if profile == (APP_ROOT / "user_data").resolve() or profile != Path(os.environ["YTAVERN_DATA_DIR"]):
+        raise RuntimeError("Expected an isolated Unity test profile")
+
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
+from backend.avatar.qoi_codec import encode_qoi_rgba
 from backend.avatar.stage_director import StageDirector
-from backend.avatar import stage_protocol
+from backend.avatar import (
+    qoi_codec, stage_frames, stage_protocol, stage_thumbnails, stage_viewports,
+    unity_stage_process, vrm_metadata,
+)
 from backend.avatar.stage_protocol import UNITY_STAGE_ADAPTER
 from backend.avatar.unity_stage_process import StageFrame, UnityStageProcess
-from backend.core import config_manager
+from backend.core import config_manager, config_migrations
 from backend.core.character_pack import resolve_active_character_pack
 from backend.routes import stage as stage_routes
 from backend.routes import themes as themes_routes
@@ -103,19 +128,6 @@ def _make_vrm1_glb(name: str = "User VRM1", with_thumb: bool = True) -> bytes:
     return _build_test_glb(gltf)
 
 
-def _encode_qoi_rgba(img: Image.Image) -> bytes:
-    """Minimal QOI RGBA encoder for test QOI frame generation."""
-    rgba = img.convert("RGBA")
-    w, h = rgba.size
-    raw = rgba.tobytes()
-    out = bytearray(b"qoif" + struct.pack(">II", w, h) + b"\x04\x00")
-    for i in range(0, len(raw), 4):
-        out.append(0xFF)
-        out.extend(raw[i : i + 4])
-    out.extend(b"\x00\x00\x00\x00\x00\x00\x00\x01")
-    return bytes(out)
-
-
 def _parse_cli_args(cmd: list[str]) -> dict[str, str]:
     parsed: dict[str, str] = {"_exe": cmd[0]}
     i = 1
@@ -152,6 +164,7 @@ class _MockStagePlayerHandle:
         self.pid = pid
         self.returncode: Optional[int] = None
         self.received_messages: list[dict[str, Any]] = []
+        self.desktop_pet_received = threading.Event()
         self.rejected_auth_count = 0
         self.authenticated_count = 0
         self._server: Any = None
@@ -200,6 +213,8 @@ class _MockStagePlayerHandle:
                                 )
                             )
                     elif msg_type == "window_mode":
+                        if msg.get("mode") == "desktop_pet":
+                            self.desktop_pet_received.set()
                         if msg.get("mode") == "embedded" and self.emit_qoi_on_embedded:
                             await ws.send(self.qoi_payload)
         except websockets.exceptions.ConnectionClosed:
@@ -237,10 +252,35 @@ class _MockStagePlayerHandle:
             self._server = None
 
 
+class TestStageModuleContracts(unittest.TestCase):
+    def test_legacy_imports_share_the_extracted_implementations(self) -> None:
+        self.assertIs(StageFrame, stage_frames.StageFrame)
+        self.assertIs(unity_stage_process.StreamView, stage_viewports.StreamView)
+        self.assertIs(unity_stage_process.decode_qoi_rgba, qoi_codec.decode_qoi_rgba)
+        self.assertIs(stage_protocol.decode_qoi_rgba, qoi_codec.decode_qoi_rgba)
+        self.assertIs(stage_protocol.parse_vrm_glb_metadata, vrm_metadata.parse_vrm_glb_metadata)
+        self.assertIs(stage_protocol.DEFAULT_OUTFIT_TUNING, vrm_metadata.DEFAULT_OUTFIT_TUNING)
+        self.assertIs(stage_protocol.crop_thumbnail_rgba_256, stage_thumbnails.crop_thumbnail_rgba_256)
+        self.assertIs(stage_protocol.extract_cropped_thumbnail_png, stage_thumbnails.extract_cropped_thumbnail_png)
+        self.assertIs(stage_viewports.compute_locked_16_9_viewport, stage_protocol.compute_locked_16_9_viewport)
+
+    def test_qoi_fallback_preserves_rgba_and_rejects_oversized_frames(self) -> None:
+        image = Image.frombytes("RGBA", (2, 1), bytes((2, 4, 6, 0, 8, 10, 12, 254)))
+        encoded = encode_qoi_rgba(image)
+        self.assertEqual(encoded[:14], b"qoif" + struct.pack(">IIBB", 2, 1, 4, 0))
+        with patch.object(qoi_codec, "_native_qoi", None):
+            decoded = stage_protocol.decode_qoi_rgba(encoded)
+            self.assertEqual(decoded.size, image.size)
+            self.assertEqual(decoded.tobytes(), image.tobytes())
+            oversized = b"qoif" + struct.pack(">II", 4001, 4000) + encoded[12:]
+            with self.assertRaises(ValueError):
+                stage_protocol.decode_qoi_rgba(oversized)
+
+
 class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         # Older process and configuration entry points use the installation's declared defaults.
-        for module in (stage_protocol, config_manager):
+        for module in (stage_protocol, config_manager, config_migrations):
             self.enterContext(patch.multiple(module, DEFAULT_STAGE_OUTFIT_ID=PREFERRED_OUTFIT,
                                              DEFAULT_M1_OUTFIT_ID=REFERENCE_OUTFIT))
         self.enterContext(patch("backend.avatar.unity_stage_process.DEFAULT_M1_OUTFIT_ID", REFERENCE_OUTFIT))
@@ -280,6 +320,83 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
         app = FastAPI(lifespan=_lifespan)
         app.include_router(stage_router)
         return app, director
+
+    async def test_error_survives_newer_images_until_push_client_catches_up(self) -> None:
+        proc = UnityStageProcess(
+            builtin_stage_dir=self.builtin_stage, user_stage_dir=self.user_stage, lock_path=self.lock_path,
+        )
+        self.addAsyncCleanup(proc.close)
+        proc._pending_load_outfit_id = proc.active_outfit_id
+        await proc._handle_server_message(json.dumps({"type": "outfit_loaded", "outfit_id": proc.active_outfit_id}))
+        event = asyncio.Event()
+        proc.watch_push(event)
+        self.assertTrue(event.is_set())
+        event.clear()
+        await proc._handle_server_message('{"type":"error","message":"retry"}')
+        await proc._handle_server_message(b"older")
+        await proc._handle_server_message(b"newest")
+        self.assertTrue(event.is_set())
+        self.assertEqual(proc.push_frame_after(0, credit=False), StageFrame(1, error="retry"))
+        self.assertIsNone(proc.push_frame_after(1, credit=False))
+        self.assertEqual(proc.push_frame_after(1, credit=True), StageFrame(3, qoi=b"newest"))
+        self.assertEqual(await proc.next_frame(0), StageFrame(3, qoi=b"newest"))
+        proc.unwatch_push(event)
+        event.clear()
+        await proc._handle_server_message(b"unwatched")
+        self.assertFalse(event.is_set())
+
+    async def test_cancelled_first_viewport_rolls_back_subscription_and_allows_retry(self) -> None:
+        proc = UnityStageProcess(
+            builtin_stage_dir=self.builtin_stage, user_stage_dir=self.user_stage, lock_path=self.lock_path,
+        )
+        self.addAsyncCleanup(proc.close)
+        owner = object()
+        sending = asyncio.Event()
+
+        async def blocked_send(payload):
+            self.assertEqual(payload["type"], "set_viewport")
+            sending.set()
+            await asyncio.Future()
+
+        with patch.object(proc, "_send_locked", side_effect=blocked_send):
+            first = asyncio.create_task(proc.subscribe_stream(owner, remote=True, remote_hd=True))
+            await asyncio.wait_for(sending.wait(), 2)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+        self.assertEqual(proc.stats()["subscribers"], 0)
+        await proc.subscribe_stream()
+
+        self.assertEqual(proc.stats()["subscribers"], 1)
+        self.assertEqual(proc.stats()["mode"], "embedded")
+        self.assertNotIn(owner, proc._viewports._views)
+        self.assertEqual(proc._viewports._subscribers.remote, 0)
+        self.assertEqual(proc._viewports._subscribers.remote_hd, 0)
+        await proc.unsubscribe_stream()
+        self.assertEqual(proc.stats()["mode"], "sleep")
+
+    async def test_remote_hd_arbitration_restores_hidden_local_view(self) -> None:
+        proc = UnityStageProcess(
+            builtin_stage_dir=self.builtin_stage, user_stage_dir=self.user_stage, lock_path=self.lock_path,
+        )
+        self.addAsyncCleanup(proc.close)
+        owner = object()
+        await proc.subscribe_stream(owner)
+        await proc.set_viewport(1440, "uhd2k", "hidden", owner=owner)
+        await proc.subscribe_stream(remote=True)
+        self.assertEqual(proc.stats()["activity"], "foreground")
+        self.assertEqual(proc.stats()["quality_preset"], "eco30")
+        await proc.set_remote_stream_hd(True)
+        self.assertEqual(proc.stats()["quality_preset"], "hd60")
+        await proc.set_tts_yield(True)
+        self.assertEqual(proc.stats()["viewport"]["fps"], 12)
+        await proc.set_tts_yield(False)
+        self.assertEqual(proc.stats()["viewport"]["fps"], 60)
+        await proc.unsubscribe_stream(remote=True, remote_hd=True)
+        self.assertEqual(proc.stats()["activity"], "hidden")
+        self.assertEqual(proc.stats()["quality_preset"], "uhd2k")
+        await proc.unsubscribe_stream(owner)
+        self.assertEqual(proc.stats()["subscribers"], 0)
 
     async def test_auth_token_required_and_qoi_frame_relayed(self) -> None:
         qoi_bytes = b"qoif\x00\x00\x00\x02\x00\x00\x00\x01\x04\x00\xff\x10\x20\x30\x40\x00\x00\x00\x00\x00\x00\x00\x01"
@@ -799,6 +916,8 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
                     ws.send_json({"type": "set_tuning", "brightness": 0.96, "fov": 28.0})
                     ws.send_json({"type": "load_outfit", "outfit_id": REFERENCE_OUTFIT, "path": "C:/evil/override.vrm"})
                     ws.send_json({"type": "window_mode", "mode": "desktop_pet", "spout_enabled": False})
+                    # Closing TestClient can cancel the bridge before the mock player reads the frame.
+                    self.assertTrue(self.handles[0].desktop_pet_received.wait(timeout=3))
                     ws.send_json({"type": "hide"})
                 # Out-of-bounds pointer_3d closes cleanly with 1003 instead of reaching player.
                 with client.websocket_connect(
@@ -896,6 +1015,12 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(m1_fb["recommended"])
 
     def test_create_app_lifespan_strict_lazy_start_and_stage_routes_mounted(self) -> None:
+        if __name__ != "__main__":
+            # Discovery may already have imported the backend with another profile.
+            _run_isolated(f"{type(self).__name__}.{self._testMethodName}").check_returncode()
+            return
+        from backend.core.paths import USER_DATA_DIR
+        self.assertEqual(USER_DATA_DIR.resolve(), profile)
         from backend.main import create_app
 
         pack = self._make_pack_with_outfits()
@@ -1623,6 +1748,7 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
                 tuning_msgs[0],
                 {
                     "type": "set_tuning",
+                    "outfit_id": PREFERRED_OUTFIT,
                     "camera_preset": "full",
                     "physics_mode": "lite",
                     "physics_stiffness": 1.35,
@@ -1633,6 +1759,7 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
                 tuning_msgs[1],
                 {
                     "type": "set_tuning",
+                    "outfit_id": PREFERRED_OUTFIT,
                     "camera_preset": "stream_bust",
                     "zoom_scale": 1.0,
                     "light_intensity": 1.0,
@@ -1658,7 +1785,7 @@ class TestUnityStageProcess(unittest.IsolatedAsyncioTestCase):
 
         frame_img = Image.new("RGBA", (320, 240), (0, 0, 0, 0))
         ImageDraw.Draw(frame_img).rectangle([100, 20, 220, 219], fill=(235, 175, 195, 255))
-        qoi_bytes = _encode_qoi_rgba(frame_img)
+        qoi_bytes = encode_qoi_rgba(frame_img)
 
         async def spawn(cmd: list[str]) -> _MockStagePlayerHandle:
             h = _MockStagePlayerHandle(cmd, qoi_payload=qoi_bytes, emit_qoi_on_embedded=True)

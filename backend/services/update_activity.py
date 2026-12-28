@@ -39,10 +39,54 @@ class PlaybackPresence:
         )
 
 
+def bind_song_activity(rt: AppRuntime, state) -> None:
+    rt.vocal_separator = state.vocal_separator
+    rt.song_installer = getattr(state, "song_installer", None)
+    rt.lyrics_installer = getattr(state, "lyrics_installer", None)
+
+
+def _song_work_pending(rt: AppRuntime) -> bool:
+    # Avoid get_status(), which starts workers and filters by character. A
+    # contended lock can itself mean that the worker is publishing a result.
+    separator = getattr(rt, "vocal_separator", None)
+    if separator is not None:
+        if not separator._lock.acquire(blocking=False):
+            return True
+        try:
+            if (separator._active is not None or separator._queue or separator._tts_paused
+                    or getattr(separator, "_resume_pending", False)
+                    or (separator._process is not None and separator._process.poll() is None)
+                    or (separator._thread is not None and separator._thread.is_alive())):
+                return True
+        finally:
+            separator._lock.release()
+    runtimes = set()
+    for name in ("song_installer", "lyrics_installer"):
+        installer = getattr(rt, name, None)
+        if installer is not None:
+            if not installer._lock.acquire(blocking=False):
+                return True
+            try:
+                if installer._process is not None and installer._process.poll() is None:
+                    return True
+                runtimes.add(installer.runtime)
+            finally:
+                installer._lock.release()
+    if runtimes:
+        # The command-line installers share the same nonblocking installation lock.
+        from tools.songs.prepare_demucs import installation_in_progress
+        try:
+            return any(installation_in_progress(runtime) for runtime in runtimes)
+        except OSError:
+            return True
+    return False
+
+
 def is_idle(rt: AppRuntime) -> bool:
     """Check all sessions, including work that outlives the final streamed token."""
     return not (
-        rt.shutting_down or rt.db.maintenance.restoring
+        rt.shutting_down or rt.db.maintenance.restoring or getattr(rt, "tts_paused_for_songs", False)
+        or _song_work_pending(rt)
         or rt.turns_pending or rt.guard.has_producers
         or rt.tts_loading or rt.tts_switch_lock.locked() or rt.asr_lock.locked()
         or any(p.busy for p in (rt.pipeline, rt.retiring_pipeline) if p is not None)

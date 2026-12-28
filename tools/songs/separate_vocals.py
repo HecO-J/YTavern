@@ -11,8 +11,10 @@ import sys
 import tempfile
 from typing import Callable
 
-ROFORMER_MODEL = "vocals_mel_band_roformer.ckpt"
-DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.songs.prepare_demucs import DEREVERB_MODEL, ROFORMER_MODEL, dereverb_ready
 
 
 def install_offline_hook() -> None:
@@ -32,7 +34,7 @@ class _DemucsBackend:
         self.model = get_model("htdemucs").cpu().eval()
         self.model_name = "htdemucs"
 
-    def run(self, source: Path, vocals_out: Path, inst_out: Path | None, on_progress: Callable[[int], None]) -> None:
+    def run(self, source: Path, vocals_out: Path, inst_out: Path | None, on_progress: Callable[[int, int], None]) -> None:
         import numpy as np
         import soundfile as sf
         import torch
@@ -51,6 +53,7 @@ class _DemucsBackend:
             try:
                 block = track.samplerate * 35
                 margin = track.samplerate
+                processed_blocks = 0
                 for start in range(0, track.frames, block):
                     left, end = max(0, start - margin), min(start + block, track.frames)
                     track.seek(left)
@@ -78,11 +81,50 @@ class _DemucsBackend:
                     v_file.write(np.clip(v_stem[:, first:first + length].T.numpy(), -1.0, 1.0))
                     if i_file is not None:
                         i_file.write(np.clip(i_stem[:, first:first + length].T.numpy(), -1.0, 1.0))
-                    on_progress(min(99, round(end * 100 / max(1, track.frames))))
+                    processed_blocks += 1
+                    on_progress(min(99, round(end * 100 / track.frames)), processed_blocks)
             finally:
                 if i_file is not None:
                     i_file.close()
-        on_progress(100)
+        on_progress(100, processed_blocks)
+
+
+def _run_roformer(separator, source: Path, temp: str) -> tuple[list[str], float | None]:
+    """MDXC uses a full final window even when the entire recording is shorter."""
+    import numpy as np
+    import soundfile as sf
+
+    separator.output_dir = temp
+    model = getattr(separator, "model_instance", None)
+    if model is not None:
+        model.output_dir = temp
+    duration = None
+    if getattr(model, "is_roformer", False):
+        cfg = model.model_data_cfgdict
+        segments = model.segment_size if getattr(model, "override_model_segment_size", False) else cfg.inference.dim_t
+        window = cfg.audio.hop_length * (segments - 1)
+        rate = model.sample_rate or cfg.audio.sample_rate
+        with sf.SoundFile(source) as audio:
+            required = (window * audio.samplerate + rate - 1) // rate
+            if audio.frames < required:
+                duration = audio.frames / audio.samplerate
+                padded = np.zeros((required, audio.channels), dtype="float32")
+                audio.read(out=padded[:audio.frames])
+                source = Path(temp) / "padded.wav"
+                sf.write(source, padded, audio.samplerate, subtype="FLOAT")
+    return separator.separate(str(source)), duration
+
+
+def _save_stem(source: Path, target: Path, duration: float | None) -> None:
+    import soundfile as sf
+
+    if duration is None and source.suffix.lower() == target.suffix.lower():
+        shutil.move(str(source), str(target))
+        return
+    with sf.SoundFile(source) as audio:
+        frames = -1 if duration is None else max(1, round(duration * audio.samplerate))
+        data = audio.read(frames, dtype="float32", always_2d=True)
+        sf.write(target, data, audio.samplerate, subtype="PCM_16")
 
 
 class _RoFormerBackend:
@@ -103,16 +145,10 @@ class _RoFormerBackend:
         self.separator.load_model(ROFORMER_MODEL)
 
     def run(self, source: Path, vocals_out: Path, inst_out: Path | None, on_progress: Callable[[int], None]) -> None:
-        import soundfile as sf
-
         on_progress(15)
         work_parent = vocals_out.parent
         with tempfile.TemporaryDirectory(dir=work_parent, prefix="roformer-") as temp:
-            self.separator.output_dir = temp
-            model_inst = getattr(self.separator, "model_instance", None)
-            if model_inst is not None:
-                model_inst.output_dir = temp
-            outputs = self.separator.separate(str(source))
+            outputs, duration = _run_roformer(self.separator, source, temp)
             on_progress(85)
             vocals_src: Path | None = None
             inst_src: Path | None = None
@@ -131,19 +167,11 @@ class _RoFormerBackend:
                     inst_src = p
             if vocals_src is None or not vocals_src.is_file():
                 raise RuntimeError("Mel-Band RoFormer 未生成纯人声文件")
-            if vocals_src.suffix.lower() == vocals_out.suffix.lower():
-                shutil.move(str(vocals_src), str(vocals_out))
-            else:
-                data, sr = sf.read(vocals_src, dtype="float32", always_2d=True)
-                sf.write(vocals_out, data, sr, subtype="PCM_16")
+            _save_stem(vocals_src, vocals_out, duration)
             if inst_out is not None:
                 if inst_src is None or not inst_src.is_file():
                     raise RuntimeError("Mel-Band RoFormer 未生成纯伴奏文件")
-                if inst_src.suffix.lower() == inst_out.suffix.lower():
-                    shutil.move(str(inst_src), str(inst_out))
-                else:
-                    data, sr = sf.read(inst_src, dtype="float32", always_2d=True)
-                    sf.write(inst_out, data, sr, subtype="PCM_16")
+                _save_stem(inst_src, inst_out, duration)
         on_progress(100)
 
 
@@ -167,16 +195,10 @@ class _DereverbBackend:
         self.separator.load_model(DEREVERB_MODEL)
 
     def run(self, source: Path, vocals_out: Path, inst_out: Path | None, on_progress: Callable[[int], None]) -> None:
-        import soundfile as sf
-
         on_progress(15)
         work_parent = vocals_out.parent
         with tempfile.TemporaryDirectory(dir=work_parent, prefix="dereverb-") as temp:
-            self.separator.output_dir = temp
-            model_inst = getattr(self.separator, "model_instance", None)
-            if model_inst is not None:
-                model_inst.output_dir = temp
-            outputs = self.separator.separate(str(source))
+            outputs, duration = _run_roformer(self.separator, source, temp)
             on_progress(85)
             dry_src: Path | None = None
             for item in outputs:
@@ -197,21 +219,19 @@ class _DereverbBackend:
                         break
             if dry_src is None or not dry_src.is_file():
                 raise RuntimeError("去混响模型未生成干声文件")
-            if dry_src.suffix.lower() == vocals_out.suffix.lower():
-                shutil.move(str(dry_src), str(vocals_out))
-            else:
-                data, sr = sf.read(dry_src, dtype="float32", always_2d=True)
-                sf.write(vocals_out, data, sr, subtype="PCM_16")
+            _save_stem(dry_src, vocals_out, duration)
         on_progress(100)
 
 
 def _load_backend(engine: str, device: str, models_dir: Path):
     if engine == "dereverb":
-        if not (models_dir / DEREVERB_MODEL).is_file():
-            raise FileNotFoundError("清唱去混响模型尚未安装")
+        if not dereverb_ready(models_dir):
+            raise FileNotFoundError("清唱去混响模型或配置缺失、损坏，请重新安装")
         return _DereverbBackend(device, models_dir)
     want_roformer = engine in ("auto", "roformer")
     has_roformer = (models_dir / ROFORMER_MODEL).is_file()
+    if engine == "roformer" and not has_roformer:
+        raise FileNotFoundError("RoFormer 模型未安装")
     if want_roformer and has_roformer:
         try:
             return _RoFormerBackend(device, models_dir)
@@ -224,7 +244,7 @@ def _load_backend(engine: str, device: str, models_dir: Path):
 def separate(source: Path, vocals_out: Path, inst_out: Path | None, device: str, engine: str = "auto", models_dir: Path | None = None) -> str:
     resolved_models = models_dir or Path(os.environ.get("AUDIO_SEPARATOR_MODEL_DIR", "")) or (Path(__file__).resolve().parents[2] / ".runtime/songs/models")
     backend = _load_backend(engine, device, resolved_models)
-    backend.run(source, vocals_out, inst_out, lambda pct: print(pct, flush=True))
+    backend.run(source, vocals_out, inst_out, lambda pct, blocks=None: print(pct, flush=True))
     return backend.model_name
 
 
@@ -254,12 +274,14 @@ def run_batch_stdio(engine: str, device: str, models_dir: Path, *, stdin=None, s
                 vocals_out = Path(job["vocals_out"])
                 inst_raw = job.get("instrumental_out")
                 inst_out = Path(inst_raw) if inst_raw else None
-                backend.run(
-                    source,
-                    vocals_out,
-                    inst_out,
-                    lambda pct, jid=job_id: emit({"event": "progress", "id": jid, "progress": int(pct)}),
-                )
+
+                def report(pct, processed_blocks=None):
+                    message = {"event": "progress", "id": job_id, "progress": int(pct)}
+                    if processed_blocks is not None:
+                        message["processed_blocks"] = processed_blocks
+                    emit(message)
+
+                backend.run(source, vocals_out, inst_out, report)
                 emit({"event": "done", "id": job_id, "model": backend.model_name})
             except Exception as exc:
                 emit({"event": "error", "id": job_id, "error": f"{type(exc).__name__}: {exc}"})

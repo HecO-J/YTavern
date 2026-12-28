@@ -81,6 +81,7 @@ export function ModelTab(props: ModelTabProps) {
   const [guideOpen, setGuideOpen] = useState(!!config.show_model_setup || needsModelKey(activeProvider));
   const [testResult, setTestResult] = useState<{model?: string; message: string} | null>(null);
   const [saving, setSaving] = useState(false);
+  const [retry, setRetry] = useState<{sessionId: string; provider: string; model: string}>();
   const [edits, setEdits] = useState<Record<string, {name?: string; base_url?: string}>>({});
   const query = useRef<AbortController>();
   const generation = useRef(0);
@@ -190,21 +191,33 @@ export function ModelTab(props: ModelTabProps) {
     props.setEditState(saving ? "saving" : dirty ? "dirty" : "clean");
   }, [saving, dirty]);
 
+  async function switchSessionModel(provider: string, model: string) {
+    if (!session || !here()) return;
+    try {
+      await api.patchSession(session.id, {profile_id: provider + "::" + model});
+      if (!here()) return;
+      setRetry(undefined);
+      onSessionReload();
+      flashStatus("已切换对话模型为 " + model);
+    } catch (error) {
+      if (!here()) return;
+      setRetry({sessionId: session.id, provider, model});
+      flashStatus(uiError("默认模型已保存，当前会话切换失败。", error));
+    }
+  }
+
   async function useForChat(modelId: string) {
-    if (!selProvider || saving) return;
+    if (!selProvider || saving || !here()) return;
     if (selProvider.enabled === false && !await saveProviderPatch({enabled: true}, "")) return;
     setSaving(true);
     try {
       await updateCfg({active_provider_id: selProvider.id, active_model_id: modelId});
       if (!here()) return;
-      if (session) {
-        await api.patchSession(session.id, {profile_id: `${selProvider.id}::${modelId}`});
-        if (!here()) return;
-        onSessionReload();
-      }
-      flashStatus(`已切换对话模型为 ${modelId}`);
+      setRetry(undefined);
+      if (session) await switchSessionModel(selProvider.id, modelId);
+      else flashStatus("已设置默认模型为 " + modelId);
     } catch (error) {
-      if (here()) flashStatus(uiError("切换对话模型失败，请重试。", error));
+      if (here()) flashStatus(uiError("默认模型保存失败，尚未切换当前会话。", error));
     } finally { setSaving(false); }
   }
 
@@ -409,9 +422,19 @@ export function ModelTab(props: ModelTabProps) {
         <section class="settings-group model-library">
           <header class="model-list-heading">
             <h3 class="section-heading">已添加模型（{selProvider.models.length}）</h3>
-            <span>默认对话 <b>{config.active_model_id}</b></span>
+            <span>默认模型 <b>{config.active_provider_id} / {config.active_model_id}</b></span>
+            {session && <span>当前会话模型 <b>{activeProvider?.id ?? session.profile_id?.split("::")[0]} / {activeModelId}</b></span>}
           </header>
 
+          {retry && retry.sessionId === session?.id && retry.model === config.active_model_id &&
+            retry.provider === config.active_provider_id && <div class="bgm-error" role="alert">
+              默认模型已保存为 {retry.provider} / {retry.model}，当前会话切换失败。
+              <button type="button" disabled={saving} onClick={async () => {
+                setSaving(true);
+                try { await switchSessionModel(retry.provider, retry.model); }
+                finally { setSaving(false); }
+              }}>重试切换当前会话</button>
+            </div>}
           <div class="model-list">
             {selProvider.models.map((mod) => {
               const capacity = mod.context_window_override || mod.context_window;
@@ -497,8 +520,12 @@ export function ModelTab(props: ModelTabProps) {
                       type="button"
                       aria-pressed={isActiveSum}
                       onClick={async () => {
-                        await updateCfg({ summarizer_provider_id: selProvider.id, summarizer_model_id: mod.id });
-                        flashStatus(`已设为记忆摘要模型: ${mod.id}`);
+                        try {
+                          await updateCfg({ summarizer_provider_id: selProvider.id, summarizer_model_id: mod.id });
+                          if (here()) flashStatus("已设为记忆摘要模型 " + mod.id);
+                        } catch (error) {
+                          if (here()) flashStatus(uiError("摘要模型保存失败，请重试。", error));
+                        }
                       }}
                     >
                       {isActiveSum && <UiIcon name="check" />}{isActiveSum ? "摘要模型" : "设为摘要"}

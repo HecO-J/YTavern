@@ -6,6 +6,23 @@ import os
 import sqlite3
 
 
+# For queries with messages aliased to m. Old histories can refer to a missing
+# key. Prefer the indexed active version and fall back to the first visible one,
+# matching the transcript without modifying the stored history.
+VISIBLE_SWIPE_ID = """COALESCE(
+    (SELECT id FROM swipes WHERE message_id=m.id AND swipe_index=m.active_swipe_index
+        AND reply_status!='regenerating'),
+    (SELECT id FROM swipes WHERE message_id=m.id AND reply_status!='regenerating'
+        ORDER BY swipe_index LIMIT 1))"""
+
+
+def visible_swipe(conn: sqlite3.Connection, message_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT w.* FROM messages m JOIN swipes w ON w.id={VISIBLE_SWIPE_ID} WHERE m.id=?",
+        (message_id,),
+    ).fetchone()
+
+
 # Re-read at least the current round and recent playback receipts on every refresh.
 # A cursor only covers seq < (the previous maximum - 7). Any edit that can affect
 # those rows rotates the branch stamp in the same transaction as the edit.

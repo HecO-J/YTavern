@@ -400,7 +400,6 @@
 
 .composer-capsule {
   box-shadow: var(--surface-rim), var(--shadow-popover);
-  transition: border-color 200ms var(--ease-calm), box-shadow 240ms var(--ease-calm);
 }
 
 .composer-capsule:focus-within {
@@ -416,12 +415,7 @@
   .voice-capsule-group,
   .top-tool,
   .send-circle-btn {
-    transition:
-      transform 260ms var(--ease-spring-snappy),
-      background-color 180ms var(--ease-calm),
-      border-color 180ms var(--ease-calm),
-      color 180ms var(--ease-calm),
-      box-shadow 200ms var(--ease-calm);
+    transition: transform 260ms var(--ease-spring-snappy), opacity var(--dur-fast) var(--ease-calm);
   }
   @media (hover: hover) {
     .quick-chip:hover:not(:disabled) {
@@ -738,13 +732,32 @@
 
 @media (prefers-reduced-motion: no-preference) {
   :root[data-ui-style="starlight"] .brand-online-dot {
+    box-shadow: none;
     animation: starlightDotPulse 2.6s ease-in-out infinite;
+  }
+  :root[data-ui-style="starlight"] .brand-online-dot::before,
+  :root[data-ui-style="starlight"] .brand-online-dot::after {
+    content: "";
+    position: absolute;
+    inset: -1.5px;
+    border-radius: inherit;
+    box-shadow: 0 0 6px var(--accent-primary);
+    animation: starlightDotGlow 1.3s ease-in-out infinite alternate;
+  }
+  :root[data-ui-style="starlight"] .brand-online-dot::after {
+    box-shadow: 0 0 13px var(--accent-primary), 0 0 20px color-mix(in oklab, var(--accent-primary) 45%, transparent);
+    animation-direction: alternate-reverse;
   }
 }
 
 @keyframes starlightDotPulse {
-  0%, 100% { box-shadow: 0 0 6px var(--accent-primary); transform: scale(1); }
-  50% { box-shadow: 0 0 13px var(--accent-primary), 0 0 20px color-mix(in oklab, var(--accent-primary) 45%, transparent); transform: scale(1.1); }
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.1); }
+}
+
+@keyframes starlightDotGlow {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
 /* V2 High-Translucency Liquid Glass HUD surfaces */
@@ -782,6 +795,16 @@
   }
 }
 
+/* In compact layouts the dock occupies the already frosted top-bar cell.
+   Keep the independent floating dock and its open panel fully frosted. */
+@media (max-width: 1040px) {
+  html:is([data-ui-style="starlight"], [data-ui-style="porcelain"]):not([data-desktop-mode="mini"])
+  .avatar-quick-dock :is(.avatar-gear-btn, .avatar-mode-slider) {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
 :root[data-ui-style="starlight"] .top-tool {
   border-radius: 999px;
 }
@@ -800,54 +823,52 @@
 
 /* True Dual-Layer Pointer-Tracking Specular Sheen (Surface Pool + 1px Border Refraction)
  * Scoped to desktop pointer-hover so mobile .top-bar::after flex spacer is never disturbed. */
+.glass-sheen { display: none; }
 @media (hover: hover) and (min-width: 769px) and (prefers-reduced-motion: no-preference) {
   :root[data-ui-style="starlight"] .top-bar {
     position: relative;
   }
-  :root[data-ui-style="starlight"] :is(.top-bar, .composer-capsule, .singing-bar, .galgame-panel)::before,
-  html[data-ui-style="starlight"][data-top-bar="floating"] .top-bar > :is(.brand-cluster, .top-actions)::before {
-    content: "";
+  :root[data-ui-style="starlight"] .glass-sheen,
+  :root[data-ui-style="starlight"] .glass-sheen-rim {
     position: absolute;
     inset: 0;
     border-radius: inherit;
     pointer-events: none;
+    overflow: clip;
+    contain: paint;
+  }
+  :root[data-ui-style="starlight"] .glass-sheen {
+    display: block;
     z-index: 0;
-    opacity: var(--sheen-o, 0);
-    background: radial-gradient(
-      210px circle at var(--spot-x, 50%) var(--spot-y, 0%),
-      var(--starlight-sheen-hi),
-      transparent 68%
-    );
+    opacity: 0;
     transition: opacity 240ms var(--ease-calm);
   }
-  :root[data-ui-style="starlight"] :is(.top-bar, .composer-capsule, .singing-bar, .galgame-panel)::after,
-  html[data-ui-style="starlight"][data-top-bar="floating"] .top-bar > :is(.brand-cluster, .top-actions)::after {
-    content: "";
+  :root[data-ui-style="starlight"] .singing-bar > .glass-sheen { z-index: -1; }
+  :root[data-ui-style="starlight"] .glass-sheen.is-lit {
+    opacity: 1;
+    @starting-style { opacity: 0; }
+  }
+  .glass-sheen > span:first-child,
+  .glass-sheen-rim > span {
     position: absolute;
-    inset: 0;
-    border-radius: inherit;
+    top: -144px;
+    left: -144px;
+    width: 288px;
+    height: 288px;
+    background: radial-gradient(210px circle, var(--starlight-sheen-hi), transparent 68%);
+  }
+  .glass-sheen-rim > span {
+    background: radial-gradient(190px circle, var(--starlight-sheen-edge), transparent 70%);
+  }
+  .glass-sheen-rim {
     padding: 1px;
-    pointer-events: none;
-    z-index: 1;
-    opacity: calc(var(--sheen-o, 0) * 0.95);
-    background: radial-gradient(
-      190px circle at var(--spot-x, 50%) var(--spot-y, 0%),
-      var(--starlight-sheen-edge),
-      transparent 70%
-    );
+    opacity: 0.95;
     -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
     -webkit-mask-composite: xor;
     mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
     mask-composite: exclude;
-    transition: opacity 240ms var(--ease-calm);
   }
-  @media (min-width: 1041px) {
-    html[data-ui-style="starlight"][data-top-bar="floating"]:not([data-desktop-mode="mini"]) .top-bar:not(:has(.live-sensors))::before,
-    html[data-ui-style="starlight"][data-top-bar="floating"]:not([data-desktop-mode="mini"]) .top-bar:not(:has(.live-sensors))::after {
-      display: none;
-    }
-  }
-  :root[data-ui-style="starlight"] :is(.brand-cluster, .top-actions, .brand-avatar-wrap, .brand-type, .growable-textarea, .capsule-toolbar, .capsule-left-tools, .capsule-right-tools, .attachment-preview-strip, .singing-bar-layout, .galgame-body, .galgame-footer-rail, .galgame-prompt-echo) {
+  :root[data-ui-style="starlight"] :is(.brand-cluster, .top-actions, .brand-avatar-wrap, .brand-type, .growable-textarea, .capsule-toolbar, .capsule-left-tools, .capsule-right-tools, .attachment-preview-strip, .galgame-body, .galgame-footer-rail, .galgame-prompt-echo) {
     position: relative;
     z-index: 2;
   }
@@ -1741,32 +1762,24 @@ html[data-desktop-mode="mini"][data-ui-style="ephemera"] .send-circle-btn .send-
 }
 
 /* ==========================================================================
- * View Transitions (Circular Radial Reveal + Calm Crossfade Fallback)
+ * Native root crossfade, independent of the toggle's position.
  * ========================================================================== */
 ::view-transition {
   pointer-events: none;
 }
 
+::view-transition-group(root),
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation-duration: 180ms;
-  animation-timing-function: cubic-bezier(.22, 1, .36, 1);
-}
-
-html[data-vt-radial="1"]::view-transition-old(root),
-html[data-vt-radial="1"]::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-
-html[data-vt-radial="1"]::view-transition-new(root) {
-  z-index: 9999;
+  animation-timing-function: var(--ease-calm);
 }
 
 @media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(root),
   ::view-transition-old(root),
   ::view-transition-new(root) {
-    animation-duration: 1ms;
+    animation-duration: 0s;
   }
 }
 

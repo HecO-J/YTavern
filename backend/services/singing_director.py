@@ -10,8 +10,8 @@ from urllib.parse import quote, urlencode
 from backend.prompt.preset_manager import estimate_tokens_offline
 from backend.services import song_phrases, song_store
 from backend.services.singing_intent import (
-    SongTurn, intent_label, interpret_request, is_singing_request, named_songs,
-    positive_request, stated_preferences, suitable_for_spontaneous,
+    PASSIVE_SONG_GUARD, SongTurn, intent_label, interpret_request, is_singing_request, named_songs,
+    confirmed_tastes, positive_request, song_constraints, song_rank, song_tags, stated_preferences, suitable_for_spontaneous,
 )
 from backend.storage.repositories.session_repo import require_active_writable_branch, require_writable_branch
 
@@ -170,10 +170,11 @@ def resolve_song_cue(songs: list[dict], song_id: str, requested_mode: str, *,
     start, end = (song_store.pick_song_segment(song, request=user_request, avoid_start=avoid_start)
                   if mode == "acapella" else (0, song["duration_s"]))
     extra = {}
-    if mode == "full" and song.get("vocal_audio") and isinstance(song.get("vocal_phrases"), list):
-        offset = song.get("vocal_offset_ms", 0) / 1000
-        extra["vocal_phrases"] = [[max(0, a-offset), min(end, b-offset)] for a, b in song["vocal_phrases"]
-                                  if 0 < b-offset and a-offset < end]
+    if mode == "full" and vocal:
+        extra["vocal_offset_ms"] = song.get("vocal_offset_ms") or 0
+        extra["vocal_revision"] = song.get("vocal_revision", "")
+        if (phrases := song_phrases.full_mix_phrases(song)) is not None:
+            extra["vocal_phrases"] = phrases
     return {**extra, "song_id": resolved_id, "title": song["title"], "mode": mode,
             "audio_url": f"/api/songs/{quote(resolved_id, safe='')}/audio/{track}?" + urlencode({"character_id": cid}),
             "vocal_clip_key": f"song:{cid}:{resolved_id}:{key_track}", "has_lrc": bool(song.get("lrc_file")),
@@ -232,25 +233,34 @@ def _target_lyric(turn, songs):
 
 
 def prepare_song_turn(db, songs, prefs, *, character_id, session_id, branch_id, cutoff, history,
-                      request, turn_source, continuation=False, history_enabled=True):
+                      request, turn_source, continuation=False, history_enabled=True, core_slots=()):
     """Resolve once before prompting. Recheck the character-wide quota in the writer."""
     names = {song["id"]: song_match_names(song) for song in songs}
+    tags = {tag: [tag] for song in songs for tag in song_tags(song)}
     turn = SongTurn(request=request)
     with db.connect() as conn:
         if history_enabled:
-            last = conn.execute("""SELECT song_id,title,mode,start_s,end_s,outcome,played_s,issued_at
+            plays = conn.execute("""SELECT song_id,title,mode,start_s,end_s,outcome,played_s,issued_at
                 FROM song_performances WHERE character_id=? AND session_id=? AND branch_id=?
                 AND outcome<>'' AND played_s>0 AND (? IS NULL OR seq<?)
-                ORDER BY issued_at DESC LIMIT 1""",
-                (character_id, session_id, branch_id, cutoff, cutoff)).fetchone()
-            turn.previous = dict(last) if last else None
+                ORDER BY issued_at DESC, rowid DESC LIMIT 12""",
+                (character_id, session_id, branch_id, cutoff, cutoff)).fetchall()
+            turn.previous = dict(plays[0]) if plays else None
+            recent_since = time.time() - 7 * 86400
+            # A cut-off performance is still a valid "再唱一遍" reference.
+            turn.recent_plays = [row["song_id"] for row in plays
+                                 if row["outcome"] == "completed" and row["issued_at"] >= recent_since]
         else:
             history = [request] if request else []
         if turn_source == "chat" and not continuation and request:
+            turn.request, turn.excluded_tags = song_constraints(request, tags)
             interpret_request(turn, names)
         if not songs or continuation or turn_source not in ("chat", "proactive"):
             return turn
-        turn.preferences = stated_preferences(history, names)
+        tastes = [*confirmed_tastes(core_slots), *history] if history_enabled else history
+        turn.preferences = stated_preferences(tastes, names)
+        if tags:
+            turn.tag_preferences = stated_preferences(tastes, tags)
         if turn.lyric and not turn.reason:
             _target_lyric(turn, songs)
         if turn.explicit and not turn.reason:
@@ -279,7 +289,11 @@ def resolve_turn_cue(turn, songs, song_req, reply, thought, source):
         return None
     ref, mode = song_req
     song = resolve_song_by_ref(songs, turn.target_id or ref)
-    if not song or (not turn.target_id and not turn.preferences.get(song["id"], True)):
+    if not song or turn.excluded_tags & song_tags(song):
+        return None
+    if not turn.target_id and not turn.preferences.get(song["id"], True):
+        return None
+    if not turn.target_id and not any(s["id"] == song["id"] for _, s in _song_choices(songs, turn, False)):
         return None
     previous = turn.previous
     same = previous and previous["song_id"] == song["id"] and previous["mode"] == "acapella"
@@ -309,7 +323,8 @@ def unavailable_song_notice(turn, reply, tagged):
 def _song_choices(songs, turn, browsing):
     """Keep the original indices used by resolve_song_by_ref, even when filtering or reordering."""
     if turn.target_id:
-        return [(i, s) for i, s in enumerate(songs, 1) if s["id"] == turn.target_id]
+        return [(i, s) for i, s in enumerate(songs, 1)
+                if s["id"] == turn.target_id and not turn.excluded_tags & song_tags(s)]
     if browsing:
         names = {s["id"]: song_match_names(s) for s in songs}
         quoted = {title.strip().casefold() for title in re.findall(r"《([^》]+)》", turn.request)}
@@ -320,7 +335,7 @@ def _song_choices(songs, turn, browsing):
         return [(i, s) for i, s in enumerate(songs, 1) if not hits or s["id"] in hits]
     choices = []
     for i, song in enumerate(songs, 1):
-        if not turn.preferences.get(song["id"], True):
+        if turn.excluded_tags & song_tags(song) or not turn.preferences.get(song["id"], True):
             continue
         if turn.spontaneous and not song.get("allow_spontaneous", True):
             continue
@@ -328,7 +343,9 @@ def _song_choices(songs, turn, browsing):
                 and song["kind"] != "hum_clip" and not song.get("vocal_audio")):
             continue
         choices.append((i, song))
-    return sorted(choices, key=lambda pair: not turn.preferences.get(pair[1]["id"]))
+    if len(choices) > 1 and turn.recent_plays:
+        choices = [pair for pair in choices if pair[1]["id"] != turn.recent_plays[0]]
+    return sorted(choices, key=lambda pair: song_rank(pair[1], turn))
 
 
 def _song_index_prompt(guide, choices, turn, budget):
@@ -373,7 +390,7 @@ def songbook_prompt(songs, prefs, turn=None, *, budget=1500):
     if not turn.allowed and not browsing:
         if turn.reason:
             return fit(turn.reason + decline, decline)
-        return fit("这轮不演唱，照常聊。不要承诺播放或输出演唱标签。")
+        return fit(PASSIVE_SONG_GUARD)
 
     choices = _song_choices(songs, turn, browsing)
     if not choices:
@@ -460,6 +477,15 @@ def acknowledge_song(db, runtime_id, *, cue_id, character_id, session_id, branch
         conn.execute("UPDATE song_performances SET outcome=?, played_s=? WHERE id=?",
                      (outcome, played_s, cue_id))
         return dict(row)
+
+
+def song_background(turn, now):
+    """Keep the passive no-singing rule in the prompt without occupying the conversation."""
+    active = bool(turn.allowed or turn.explicit or turn.reason or _SONGBOOK_QUERY.search(turn.request))
+    last = turn.previous
+    if last and (active or now <= last["issued_at"] + last["played_s"] + 900):
+        return latest_song_note(last), True
+    return "", active
 
 
 def latest_song_note(row):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from io import StringIO
 from pathlib import Path
+import re
 import ssl
 import threading
 from typing import AsyncIterator, List, Optional, Tuple
@@ -179,84 +180,46 @@ def format_http_error(status_code: int, raw_body: bytes, api_key: str) -> str:
 class TagThoughtSplitter:
     """三端共享流式思考标签剥离器：即使模型跨块或靠后吐出 <thought>/<think>，也能精准分流绝不泄露给语音。"""
 
-    OPEN_TAGS = ("<thought>", "<think>")
-    CLOSE_TAGS = ("</thought>", "</think>")
-    _GUARD_LEN = 11  # max len("</thought>") = 10; 保留 11 字符尾部警戒，防跨块撕裂标签
+    _TAG = re.compile(r"<(/?)(?:thought|think)>", re.IGNORECASE | re.ASCII)
+    _PREFIXES = frozenset(tag[:i] for tag in ("<thought>", "<think>", "</thought>", "</think>")
+                          for i in range(1, len(tag)))
 
     def __init__(self) -> None:
         self.saw_native_reasoning = False
         self._buf = ""
-        self._in_thought = False
+        self._depth = 0
+        self._after_close = False
 
     def feed(self, text: str) -> List[Tuple[str, str]]:
-        if not text:
-            return []
-        self._buf += text
-        out: List[Tuple[str, str]] = []
+        text = self._buf + text
+        self._buf = ""
+        # Only a proper prefix can cross a chunk boundary. Match on the original
+        # string so Unicode case conversion never moves the slice offsets.
+        start = text.rfind("<", -len("</thought>"))
+        if start >= 0 and text[start:].lower() in self._PREFIXES:
+            self._buf, text = text[start:], text[:start]
+        out = []
 
-        while self._buf:
-            if not self._in_thought:
-                earliest_pos = -1
-                earliest_len = 0
-                for ot in self.OPEN_TAGS:
-                    pos = self._buf.find(ot)
-                    if pos != -1 and (earliest_pos == -1 or pos < earliest_pos):
-                        earliest_pos = pos
-                        earliest_len = len(ot)
-                if earliest_pos != -1:
-                    before = self._buf[:earliest_pos]
-                    if before:
-                        out.append(("content_delta", before))
-                    self._buf = self._buf[earliest_pos + earliest_len :]
-                    self._in_thought = True
-                    continue
+        def emit(part):
+            if self._after_close:
+                part = part.lstrip("\r\n")
+            if part:
+                self._after_close = False
+                out.append(("thought_delta" if self._depth else "content_delta", part))
 
-                # 若尾部以 "<" 开头可能是半截标签，保留最长标签前缀的长度等待下一块
-                lt_pos = self._buf.rfind("<")
-                if lt_pos != -1 and (len(self._buf) - lt_pos) < self._GUARD_LEN:
-                    safe_head = self._buf[:lt_pos]
-                    if safe_head:
-                        out.append(("content_delta", safe_head))
-                    self._buf = self._buf[lt_pos:]
-                    break
-                out.append(("content_delta", self._buf))
-                self._buf = ""
-                break
-            else:
-                earliest_pos = -1
-                earliest_len = 0
-                for ct in self.CLOSE_TAGS:
-                    pos = self._buf.find(ct)
-                    if pos != -1 and (earliest_pos == -1 or pos < earliest_pos):
-                        earliest_pos = pos
-                        earliest_len = len(ct)
-                if earliest_pos != -1:
-                    thought_part = self._buf[:earliest_pos]
-                    if thought_part:
-                        out.append(("thought_delta", thought_part))
-                    self._buf = self._buf[earliest_pos + earliest_len :].lstrip("\n")
-                    self._in_thought = False
-                    continue
-
-                lt_pos = self._buf.rfind("<")
-                if lt_pos != -1 and (len(self._buf) - lt_pos) < self._GUARD_LEN:
-                    safe_head = self._buf[:lt_pos]
-                    if safe_head:
-                        out.append(("thought_delta", safe_head))
-                    self._buf = self._buf[lt_pos:]
-                    break
-                if len(self._buf) > self._GUARD_LEN:
-                    emit = self._buf[: -self._GUARD_LEN]
-                    self._buf = self._buf[-self._GUARD_LEN :]
-                    out.append(("thought_delta", emit))
-                break
-
+        cursor = 0
+        for tag in self._TAG.finditer(text):
+            emit(text[cursor:tag.start()])
+            if not tag[1]:
+                self._depth += 1
+                self._after_close = False
+            elif self._depth:
+                self._depth -= 1
+                self._after_close = self._depth == 0
+            cursor = tag.end()
+        emit(text[cursor:])
         return out
 
     def flush(self) -> List[Tuple[str, str]]:
-        if not self._buf:
-            return []
-        kind = "thought_delta" if self._in_thought else "content_delta"
-        rem = self._buf
-        self._buf = ""
-        return [(kind, rem)]
+        remaining, self._buf = self._buf, ""
+        return [("thought_delta" if self._depth else "content_delta", remaining)] if remaining else []

@@ -62,9 +62,6 @@ label.file-btn {
   white-space: nowrap;
   transition:
     transform var(--dur-instant, 120ms) var(--ease-out-quart, cubic-bezier(.165, .84, .44, 1)),
-    background-color 140ms var(--ease-calm),
-    border-color 140ms var(--ease-calm),
-    color 140ms var(--ease-calm),
     opacity var(--dur-fast, 160ms) var(--ease-calm);
 }
 
@@ -105,6 +102,8 @@ a.btn-like:hover {
 
 button:focus-visible,
 a.btn-like:focus-visible,
+a[href]:focus-visible,
+[tabindex]:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
@@ -348,7 +347,10 @@ select:disabled {
   select option:focus-visible {
     background: var(--accent-soft);
     color: var(--text-primary);
-    outline: none;
+  }
+  select option:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: -2px;
   }
 
   select option:checked {
@@ -844,9 +846,17 @@ input[type="range"]:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* Keep animationend for controls that rely on it for cleanup. */
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
   input[type="checkbox"]:not(.visually-hidden)::before {
     transform: none;
-    transition: opacity 90ms var(--ease-calm);
   }
   .live-switch input[type="checkbox"]:not(.visually-hidden)::before {
     transition: none;
@@ -928,7 +938,8 @@ select:focus-visible { outline: 2px solid var(--accent-primary); outline-offset:
   transition-behavior: allow-discrete;
 }
 
-.term-tip-popover:is(:popover-open, .\:popover-open) {
+.term-tip-popover:not([popover]):not(.is-open) { display: none; }
+.term-tip-popover:is(:popover-open, .is-open) {
   opacity: 1;
   transition-duration: var(--dur-fast, 160ms);
   @starting-style {
@@ -940,7 +951,7 @@ select:focus-visible { outline: 2px solid var(--accent-primary); outline-offset:
   .term-tip-popover {
     transform: translateY(-3px) scale(0.975);
   }
-  .term-tip-popover:is(:popover-open, .\:popover-open) {
+  .term-tip-popover:is(:popover-open, .is-open) {
     transform: translateY(0) scale(1);
     @starting-style {
       transform: translateY(-3px) scale(0.975);
@@ -950,7 +961,7 @@ select:focus-visible { outline: 2px solid var(--accent-primary); outline-offset:
 
 @media (prefers-reduced-motion: reduce) {
   .term-tip-popover,
-  .term-tip-popover:is(:popover-open, .\:popover-open) {
+  .term-tip-popover:is(:popover-open, .is-open) {
     transition-duration: 90ms;
   }
 }
@@ -969,7 +980,7 @@ select:focus-visible { outline: 2px solid var(--accent-primary); outline-offset:
 }
 
 @supports (position-area: block-end) {
-  .term-tip-popover {
+  .term-tip-popover[popover] {
     inset: auto;
     margin: 6px 0;
     position-area: block-end span-inline-end;

@@ -72,7 +72,10 @@ class StageMotionEnrichmentTests(unittest.TestCase):
             director.presence("tab", "thinking")
             self.assertFalse(director.trigger_action("hidden tab", "happy"))
             director._build_next_frame(now, 1 / 30)
-            frame = director._build_next_frame(now + 0.45, 1 / 30)
+            hold = director._build_next_frame(now + 0.45, 1 / 30)
+            self.assertIsNone(hold["gesture_cue"])
+            self.assertEqual(hold["attention"], "listening")
+            frame = director._build_next_frame(now + 0.94, 1 / 30)
             cue = frame["gesture_cue"]
             self.assertEqual(cue["name"], "think")
             self.assertTrue(0 < cue["weight"] <= 1 and 0 < cue["phase"] < 1)
@@ -80,7 +83,7 @@ class StageMotionEnrichmentTests(unittest.TestCase):
             self.assertTrue(director.trigger_action("tab", "shy"))
             director.hide("tab")
             director.presence("second", "idle")
-            self.assertIsNone(director._build_next_frame(now + 0.61, 1 / 30)["gesture_cue"])
+            self.assertIsNone(director._build_next_frame(now + 1.1, 1 / 30)["gesture_cue"])
 
     def test_five_distinct_actions_move_face_head_and_body_then_settle(self):
         signatures = set()

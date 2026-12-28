@@ -4,21 +4,13 @@
 from __future__ import annotations
 
 import asyncio
-from email.parser import BytesParser
-from email.policy import default as default_email_policy
-import io
 import json
 import math
 from pathlib import Path
-import re
-import secrets
-import shutil
-import time
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from PIL import Image
 
 try:
     from websockets.exceptions import ConnectionClosed
@@ -26,27 +18,27 @@ except ImportError:  # Uvicorn can also run with its wsproto backend.
     ConnectionClosed = WebSocketDisconnect
 
 from backend.avatar.stage_protocol import (
-    DEFAULT_OUTFIT_TUNING,
-    DEFAULT_STAGE_OUTFIT_ID,
     MAX_CLIENT_EVENT_BYTES,
     MAX_VRM_UPLOAD_BYTES,
     UNITY_TUNING_WHITELIST,
-    decode_qoi_rgba,
-    delete_outfit_override,
-    extract_cropped_thumbnail_png,
-    load_merged_outfits,
-    parse_vrm_glb_metadata,
-    patch_outfit_override,
-    resolve_default_outfit_id,
     sanitize_outfit_override,
     validate_client_event,
 )
+from backend.avatar.vrm_metadata import public_outfit_scalar, public_outfit_tuning
 from backend.core.config_manager import _CONFIG_LOCK, load_user_config, save_user_config
 from backend.core.security import read_bounded_body
 from backend.core.paths import (
     BUILTIN_STAGE_OUTFITS_DIR,
     STAGE_OVERRIDES_FILE,
     USER_STAGE_OUTFITS_DIR,
+)
+
+from backend.services.stage_outfit_io import (
+    _list_outfits, _sanitize_vrm_filename, edit_overrides, install_vrm, read_thumbnail, remove_outfit,
+)
+from backend.services.stage_stream import (
+    _apply_viewport_event, _finish_shielded, _reject_non_finite_json, encode_qoi_to_remote_webp,
+    run_bound_session, run_stream_session,
 )
 
 router = APIRouter(prefix="/api/stage", tags=["stage"])
@@ -68,6 +60,37 @@ _WS_EXTRA_SCALAR_TUNING_KEYS = frozenset({
 })
 _WS_EXTRA_VEC3_TUNING_KEYS = frozenset({"cam_pos", "cam_look"})
 _MULTIPART_ENVELOPE_ALLOWANCE = 256 * 1024
+_PUBLIC_OUTFIT_FIELDS = frozenset({
+    "id", "name", "series", "format", "body_type", "default_stance", "source", "recommended",
+    "is_reference", "has_override", "version", "vrm_version", "vram_budget_mb", "description",
+})
+
+
+def _public_outfit(item: dict) -> dict:
+    public = {k: v for k, v in item.items() if k in _PUBLIC_OUTFIT_FIELDS and public_outfit_scalar(v)}
+    thumb = f"/api/stage/outfits/{public.get('id')}/thumb"
+    public["thumb_url"] = thumb if item.get("thumb_url") == thumb else ""
+    for field in ("tuning", "default_tuning"):
+        public[field] = public_outfit_tuning(item.get(field))
+    return public
+
+
+async def _outfit_io(request: Request, operation, *args):
+    try:
+        return await asyncio.to_thread(operation, *args)
+    except (HTTPException, OSError, ValueError) as exc:
+        if not request.scope.get("tavern_remote_listener"):
+            raise
+        status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+        detail = "角色或衣装已变更，请刷新后再试。" if status_code == 409 else "衣装操作失败，请在本机检查。"
+        raise HTTPException(status_code, detail) from exc
+
+
+def _public_stats(request: Request, proc) -> dict:
+    stats = proc.stats()
+    if request.scope.get("tavern_remote_listener") and stats.get("error"):
+        stats = {**stats, "error": "舞台运行失败，请在本机检查。"}
+    return stats
 
 
 def _sanitize_ws_tuning_payload(raw: dict[str, Any]) -> dict[str, Any]:
@@ -77,7 +100,11 @@ def _sanitize_ws_tuning_payload(raw: dict[str, Any]) -> dict[str, Any]:
     for key, value in raw.items():
         if key in UNITY_TUNING_WHITELIST:
             continue
-        if key in _WS_EXTRA_SCALAR_TUNING_KEYS:
+        if key == "fps_limit":
+            if type(value) is not int or value not in (30, 60):
+                raise ValueError("Unsupported fps_limit")
+            cleaned[key] = value
+        elif key in _WS_EXTRA_SCALAR_TUNING_KEYS:
             if not _is_finite_number(value):
                 raise ValueError(f"Invalid scalar tuning value for {key}")
             cleaned[key] = float(value)
@@ -150,85 +177,6 @@ def _require_loopback_http(request: Request, *, require_peer: bool = False) -> N
         raise HTTPException(status_code=403, detail="仅允许本地回环访问")
 
 
-def encode_qoi_to_remote_webp(qoi_bytes: bytes, max_width: int = 540, quality: int = 72) -> bytes:
-    """Decode a QOI RGBA frame, downscale proportionally if wider than max_width, and encode as lossy RGBA WebP."""
-    img = decode_qoi_rgba(qoi_bytes)
-    try:
-        if img.mode != "RGBA":
-            converted = img.convert("RGBA")
-            img.close()
-            img = converted
-        target_max_width = max(1, int(max_width))
-        target_quality = max(1, min(100, int(quality)))
-        if img.width > target_max_width:
-            scaled_height = max(1, int(round(img.height * (target_max_width / img.width))))
-            resized = img.resize((target_max_width, scaled_height), Image.Resampling.BILINEAR)
-            img.close()
-            img = resized
-        buf = io.BytesIO()
-        img.save(buf, format="WEBP", quality=target_quality, method=0)
-        return buf.getvalue()
-    finally:
-        img.close()
-
-
-def _bounded_int(raw_val: Any, default: int, lo: int, hi: int) -> int:
-    try:
-        val = int(default if isinstance(raw_val, bool) else raw_val)
-    except (TypeError, ValueError):
-        val = default
-    return max(lo, min(hi, val))
-
-
-def _parse_stream_mode(
-    raw: str,
-    current_format: str,
-    current_max_width: int,
-    current_fps: int,
-    current_quality: int,
-) -> tuple[str, int, int, int]:
-    payload_text = raw[len("stream_mode:"):].strip()
-    try:
-        data = json.loads(payload_text, parse_constant=_reject_non_finite_json)
-    except ValueError as exc:
-        raise ValueError("Invalid stream_mode JSON") from exc
-    if not isinstance(data, dict):
-        raise ValueError("stream_mode payload must be a JSON object")
-    unknown = set(data.keys()) - {"format", "max_width", "fps", "quality"}
-    if unknown:
-        raise ValueError(f"Unsupported stream_mode fields: {sorted(unknown)}")
-
-    fmt = current_format
-    if "format" in data:
-        raw_fmt = data["format"]
-        if not isinstance(raw_fmt, str) or raw_fmt not in ("webp", "qoi"):
-            raise ValueError("Unsupported stream_mode format")
-        fmt = raw_fmt
-
-    max_width = current_max_width
-    if "max_width" in data:
-        val = data["max_width"]
-        if isinstance(val, bool) or not isinstance(val, int) or not (240 <= val <= 1280):
-            raise ValueError("stream_mode max_width must be between 240 and 1280")
-        max_width = val
-
-    fps = current_fps
-    if "fps" in data:
-        val = data["fps"]
-        if isinstance(val, bool) or not isinstance(val, int) or not (5 <= val <= 30):
-            raise ValueError("stream_mode fps must be between 5 and 30")
-        fps = val
-
-    quality = current_quality
-    if "quality" in data:
-        val = data["quality"]
-        if isinstance(val, bool) or not isinstance(val, int) or not (40 <= val <= 95):
-            raise ValueError("stream_mode quality must be between 40 and 95")
-        quality = val
-
-    return fmt, max_width, fps, quality
-
-
 def _stage_paths(request: Request) -> tuple[Any, Path, Path, Path]:
     proc = getattr(request.app.state, "unity_stage", None)
     if (
@@ -241,34 +189,14 @@ def _stage_paths(request: Request) -> tuple[Any, Path, Path, Path]:
     return proc, BUILTIN_STAGE_OUTFITS_DIR, USER_STAGE_OUTFITS_DIR, STAGE_OVERRIDES_FILE
 
 
-def _list_outfits(proc: Any, builtin_dir: Path, user_dir: Path, overrides_file: Path) -> list[dict[str, Any]]:
-    if proc is not None and hasattr(proc, "list_outfits"):
-        return proc.list_outfits()
-    return load_merged_outfits(builtin_dir, user_dir, overrides_file)
-
-
 def _outfit_edit_paths(request: Request) -> tuple[Any, Path, Path, Path]:
-    pack_id = request.query_params.get("pack")
-    if pack_id is not None and pack_id != request.app.state.rt.active_pack.id:
+    ids = request.query_params.getlist("pack") + request.query_params.getlist("character_id")
+    if any(pack_id != request.app.state.rt.active_pack.id for pack_id in ids):
         raise HTTPException(409, "角色已切换，请刷新后再试。")
     return _stage_paths(request)
 
 
-def _reject_non_finite_json(token: str) -> Any:
-    raise ValueError(f"Non-finite JSON constant: {token}")
-
-
-def _sanitize_vrm_filename(raw_filename: str) -> tuple[str, str]:
-    basename = (raw_filename or "").replace("\\", "/").split("/")[-1].strip()
-    parsed = Path(basename)
-    if not basename or parsed.suffix.lower() != ".vrm":
-        raise HTTPException(status_code=400, detail="仅支持上传 .vrm 格式模型文件")
-    stem = parsed.stem.strip()
-    slug = re.sub(r"[^a-z0-9_-]+", "_", stem.lower()).strip("_-")[:32].strip("_-") or "model"
-    return stem or slug, slug
-
-
-async def _read_bounded_request_bytes(request: Request, limit_bytes: int) -> bytes:
+async def _read_bounded_chunks(request: Request, limit_bytes: int) -> list[bytes]:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -286,49 +214,7 @@ async def _read_bounded_request_bytes(request: Request, limit_bytes: int) -> byt
         if bytes_read > limit_bytes:
             raise HTTPException(status_code=413, detail="VRM 文件超过 120 MiB 上限")
         chunks.append(chunk)
-    return b"".join(chunks)
-
-
-async def _extract_vrm_upload(request: Request, filename: str) -> tuple[str, bytes]:
-    content_type = request.headers.get("content-type", "")
-    is_multipart = content_type.lower().startswith("multipart/form-data")
-    if is_multipart:
-        raw_body = await _read_bounded_request_bytes(
-            request,
-            MAX_VRM_UPLOAD_BYTES + _MULTIPART_ENVELOPE_ALLOWANCE,
-        )
-        header_prefix = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
-            "latin-1",
-            errors="ignore",
-        )
-        msg = BytesParser(policy=default_email_policy).parsebytes(header_prefix + raw_body)
-        if not msg.is_multipart():
-            raise HTTPException(status_code=400, detail="无效的 multipart 上传内容")
-
-        chosen_part = None
-        for part in msg.iter_parts():
-            if part.get_param("name", header="content-disposition") == "file":
-                chosen_part = part
-                break
-            if chosen_part is None and part.get_filename():
-                chosen_part = part
-        if chosen_part is None:
-            raise HTTPException(status_code=400, detail="上传表单中缺少 file 字段")
-        if chosen_part.is_multipart():
-            raise HTTPException(status_code=400, detail="不支持嵌套 multipart 文件字段")
-
-        effective_name = chosen_part.get_filename() or filename
-        vrm_bytes = chosen_part.get_payload(decode=True)
-        if vrm_bytes is None:
-            raw_content = chosen_part.get_content()
-            vrm_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content or b"")
-        if len(vrm_bytes) > MAX_VRM_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="VRM 文件超过 120 MiB 上限")
-        return effective_name, vrm_bytes
-
-    _sanitize_vrm_filename(filename)
-    vrm_bytes = await _read_bounded_request_bytes(request, MAX_VRM_UPLOAD_BYTES)
-    return filename, vrm_bytes
+    return chunks
 
 
 @router.get("/status")
@@ -337,7 +223,7 @@ async def status(request: Request) -> dict[str, Any]:
     _require_loopback_http(request)
     proc = request.app.state.unity_stage
     director = request.app.state.stage_director
-    pstats = proc.stats()
+    pstats = _public_stats(request, proc)
     return {
         "available": bool(pstats.get("available")),
         "running": bool(pstats.get("running")),
@@ -360,7 +246,7 @@ async def sleep_stage(request: Request, payload: Optional[dict] = None) -> dict:
         await proc.sleep()
     else:
         await proc.wake()
-    return proc.stats()
+    return _public_stats(request, proc)
 
 
 @router.post("/restart")
@@ -368,26 +254,16 @@ async def restart_stage(request: Request) -> dict:
     _require_loopback_http(request, require_peer=True)
     proc = request.app.state.unity_stage
     if not await proc.restart():
-        raise HTTPException(503, proc.stats()["error"] or "舞台未就绪")
-    return proc.stats()
-
-
-async def _apply_viewport_event(proc, event, owner):
-    if event["type"] == "set_viewport":
-        await proc.set_viewport(event["display_height"], event.get("quality_preset", "hd60"), event.get("activity"), owner=owner)
-    elif event["type"] == "activity_state":
-        await proc.set_activity_state(event["activity"], owner=owner)
-    else:
-        raise ValueError("Unsupported stream event")
+        raise HTTPException(503, _public_stats(request, proc)["error"] or "舞台未就绪")
+    return _public_stats(request, proc)
 
 
 @router.get("/outfits")
 async def outfits(request: Request) -> dict[str, Any]:
     """Return merged built-in and user outfits with per-outfit overrides applied."""
     _require_loopback_http(request)
-    proc, builtin_dir, user_dir, overrides_file = _stage_paths(request)
-    merged = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    return {"outfits": merged}
+    merged = await _outfit_io(request, _list_outfits, *_stage_paths(request))
+    return {"outfits": [_public_outfit(item) for item in merged]}
 
 
 @router.get("/outfits/{outfit_id}/thumb")
@@ -396,23 +272,9 @@ async def outfit_thumb(request: Request, outfit_id: str) -> Response:
     _require_loopback_http(request)
     if "pack" in request.query_params and request.query_params["pack"] != request.app.state.rt.active_pack.id:
         raise HTTPException(status_code=404, detail="角色已切换")
-    proc, builtin_dir, user_dir, overrides_file = _stage_paths(request)
-    merged = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    target = next((o for o in merged if o["id"] == outfit_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="未找到指定服装")
-
-    outfit_dir = Path(target["outfit_dir"]).resolve()
-    thumb_path = (outfit_dir / "thumb.png").resolve()
-    try:
-        thumb_path.relative_to(outfit_dir)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="缩略图不存在") from exc
-    if not thumb_path.is_file():
-        raise HTTPException(status_code=404, detail="缩略图不存在")
-
+    content = await _outfit_io(request, read_thumbnail, _stage_paths(request), outfit_id)
     return Response(
-        content=thumb_path.read_bytes(),
+        content=content,
         media_type="image/png",
         headers={"Cache-Control": "no-cache"},
     )
@@ -422,124 +284,49 @@ async def outfit_thumb(request: Request, outfit_id: str) -> Response:
 async def upload_outfit(request: Request, filename: str = "") -> dict[str, Any]:
     """Validate and install a VRM 0.x / 1.0 model into user_data/stage/outfits/."""
     _require_loopback_http(request)
-    effective_filename, vrm_bytes = await _extract_vrm_upload(request, filename)
-    stem, slug = _sanitize_vrm_filename(effective_filename)
-    if not vrm_bytes:
-        raise HTTPException(status_code=400, detail="上传的 VRM 文件为空")
-
-    try:
-        meta = parse_vrm_glb_metadata(vrm_bytes)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    proc, builtin_dir, user_dir, overrides_file = _stage_paths(request)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    resolved_user_root = user_dir.resolve()
-    existing_ids = {o["id"] for o in _list_outfits(proc, builtin_dir, user_dir, overrides_file)}
-
-    outfit_id = ""
-    outfit_dir: Optional[Path] = None
-    for _ in range(16):
-        cand_id = f"user_{slug}_{secrets.token_hex(2)}"
-        cand_dir = (resolved_user_root / cand_id).resolve()
-        try:
-            cand_dir.relative_to(resolved_user_root)
-        except ValueError:
-            continue
-        if cand_id not in existing_ids and cand_dir != resolved_user_root and not cand_dir.exists():
-            outfit_id = cand_id
-            outfit_dir = cand_dir
-            break
-    if not outfit_id or outfit_dir is None:
-        raise HTTPException(status_code=500, detail="无法分配唯一的服装目录")
-
-    display_name = (meta.get("title") or stem or outfit_id)[:64].strip() or outfit_id
-    manifest = {
-        "id": outfit_id,
-        "name": display_name,
-        "series": "custom",
-        "format": "vrm",
-        "vrm_version": meta["vrm_version"],
-        "body_type": "standard",
-        "default_stance": "seated",
-        "arm_scale": 1.0,
-        "asset_file": "model.vrm",
-        "morph_map": {},
-        "tuning": dict(DEFAULT_OUTFIT_TUNING),
-    }
-
-    outfit_dir.mkdir(parents=True, exist_ok=False)
-    try:
-        (outfit_dir / "model.vrm").write_bytes(vrm_bytes)
-        thumb_bytes = meta.get("thumbnail_bytes")
-        if thumb_bytes:
-            cropped_png = extract_cropped_thumbnail_png(thumb_bytes, size=256)
-            if cropped_png:
-                (outfit_dir / "thumb.png").write_bytes(cropped_png)
-        (outfit_dir / "outfit.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    except Exception:
-        shutil.rmtree(outfit_dir, ignore_errors=True)
-        raise
-
-    created = next(
-        (o for o in _list_outfits(proc, builtin_dir, user_dir, overrides_file) if o["id"] == outfit_id),
-        None,
+    content_type = request.headers.get("content-type", "")
+    limit = MAX_VRM_UPLOAD_BYTES
+    if content_type.lower().startswith("multipart/form-data"):
+        limit += _MULTIPART_ENVELOPE_ALLOWANCE
+    else:
+        _sanitize_vrm_filename(filename)
+    paths = _outfit_edit_paths(request)
+    chunks = await _read_bounded_chunks(request, limit)
+    if paths != _outfit_edit_paths(request):
+        raise HTTPException(409, "角色已切换，请刷新后再试。")
+    result = await _outfit_io(
+        request, install_vrm, paths, content_type, filename, chunks, MAX_VRM_UPLOAD_BYTES,
     )
-    if created is None:
-        raise HTTPException(status_code=500, detail="服装写入后读取失败")
-    return {"outfit": created}
+    return {"outfit": _public_outfit(result["outfit"])}
 
 
 @router.delete("/outfits/{outfit_id}")
 async def delete_outfit(request: Request, outfit_id: str) -> dict[str, Any]:
     """Delete a user-uploaded outfit, clean overrides, and fall back if currently active."""
     _require_loopback_http(request)
-    proc, builtin_dir, user_dir, overrides_file = _stage_paths(request)
-    merged = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    target = next((o for o in merged if o["id"] == outfit_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="未找到指定服装")
-    if target.get("source") != "user":
-        raise HTTPException(status_code=400, detail="内置服装不允许删除")
+    paths = _outfit_edit_paths(request)
+    proc = paths[0]
 
-    outfit_dir = Path(target["outfit_dir"]).resolve()
-    allowed_parents = {user_dir.resolve()}
-    legacy_dir = getattr(proc, "legacy_user_dir", None)
-    if legacy_dir and outfit_dir.parent == legacy_dir.resolve():
-        # A flat outfit directory may also contain scoped outfits for a pack of the same name.
-        if outfit_dir == user_dir.resolve() or any(outfit_dir.glob("*/outfit.json")):
-            raise HTTPException(status_code=409, detail="服装目录也包含角色数据，无法删除")
-        allowed_parents.add(legacy_dir.resolve())
-    if outfit_dir.parent not in allowed_parents:
-        raise HTTPException(status_code=400, detail="非法服装目录路径")
+    def check_owner():
+        if _outfit_edit_paths(request) != paths:
+            raise HTTPException(409, "角色已切换，请刷新后再试。")
 
-    shutil.rmtree(outfit_dir)
-    delete_outfit_override(overrides_file, outfit_id, getattr(proc, "legacy_overrides", None))
+    fallback_id = await _outfit_io(request, remove_outfit, paths, outfit_id, check_owner)
     if proc is not None and hasattr(proc, "clear_thumb_cache"):
         proc.clear_thumb_cache(outfit_id)
 
-    remaining = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    fallback_id = proc.default_outfit_id(remaining) if proc else resolve_default_outfit_id(remaining)
-
     was_proc_active = proc is not None and getattr(proc, "active_outfit_id", "") == outfit_id
-    if was_proc_active:
+    if proc is not None and not fallback_id:
+        await proc.unload_outfit()
+    elif was_proc_active:
         sent = False
         if fallback_id and getattr(proc, "is_running", False):
             sent = await proc.send_command({"type": "load_outfit", "outfit_id": fallback_id})
         if not sent and hasattr(proc, "set_active_outfit_id"):
             proc.set_active_outfit_id(fallback_id)
 
-    with _CONFIG_LOCK:
-        cfg = load_user_config()
-        ts = cfg.get("theme_settings")
-        if isinstance(ts, dict) and ts.get("unity_manifest_id") == outfit_id:
-            ts["unity_manifest_id"] = fallback_id
-            if ts.get("avatar_adapter_id") != "live2d_web" and ts.get("avatar_manifest_id") == outfit_id:
-                ts["avatar_manifest_id"] = fallback_id
-            save_user_config(cfg)
+    if getattr(request.app.state, "unity_stage", None) is proc:
+        await _outfit_io(request, _update_deleted_outfit_config, request, proc, outfit_id, fallback_id)
 
     current_active = (
         fallback_id
@@ -553,6 +340,19 @@ async def delete_outfit(request: Request, outfit_id: str) -> dict[str, Any]:
     }
 
 
+def _update_deleted_outfit_config(request: Request, proc, outfit_id: str, fallback_id: str) -> None:
+    with _CONFIG_LOCK:
+        if getattr(request.app.state, "unity_stage", None) is not proc:
+            return
+        cfg = load_user_config()
+        ts = cfg.get("theme_settings")
+        if isinstance(ts, dict) and ts.get("unity_manifest_id") == outfit_id:
+            ts["unity_manifest_id"] = fallback_id
+            if ts.get("avatar_adapter_id") != "live2d_web" and ts.get("avatar_manifest_id") == outfit_id:
+                ts["avatar_manifest_id"] = fallback_id
+            save_user_config(cfg)
+
+
 @router.patch("/outfits/{outfit_id}/overrides")
 async def patch_outfit_overrides(request: Request, outfit_id: str) -> dict[str, Any]:
     """Validate and persist 7-key per-outfit overrides, pushing live Unity fields if active."""
@@ -561,24 +361,13 @@ async def patch_outfit_overrides(request: Request, outfit_id: str) -> dict[str, 
     try:
         payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_non_finite_json)
     except (UnicodeDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"无效的覆盖参数 JSON: {exc}") from exc
+        raise HTTPException(status_code=400, detail="无效的覆盖参数 JSON") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="覆盖参数必须为 JSON 对象")
 
-    proc, builtin_dir, user_dir, overrides_file = _outfit_edit_paths(request)
-    merged = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    if not any(o["id"] == outfit_id for o in merged):
-        raise HTTPException(status_code=404, detail="未找到指定服装")
-
-    try:
-        cleaned = sanitize_outfit_override(payload)
-        patch_outfit_override(overrides_file, outfit_id, cleaned, getattr(proc, "legacy_overrides", None))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    updated = next(
-        o for o in _list_outfits(proc, builtin_dir, user_dir, overrides_file) if o["id"] == outfit_id
-    )
+    paths = _outfit_edit_paths(request)
+    proc = paths[0]
+    updated, cleaned = await _outfit_io(request, edit_overrides, paths, outfit_id, payload)
     if (
         proc is not None
         and getattr(proc, "is_running", False)
@@ -590,23 +379,17 @@ async def patch_outfit_overrides(request: Request, outfit_id: str) -> dict[str, 
             if k in UNITY_TUNING_WHITELIST and k in updated.get("tuning", {})
         }
         if unity_patch:
-            await proc.send_command({"type": "set_tuning", **unity_patch})
-    return {"outfit": updated}
+            await proc.send_command({"type": "set_tuning", "outfit_id": outfit_id, **unity_patch})
+    return {"outfit": _public_outfit(updated)}
 
 
 @router.delete("/outfits/{outfit_id}/overrides")
 async def reset_outfit_overrides(request: Request, outfit_id: str) -> dict[str, Any]:
     """Reset one outfit's overrides to factory defaults and push live defaults if active."""
     _require_loopback_http(request)
-    proc, builtin_dir, user_dir, overrides_file = _outfit_edit_paths(request)
-    merged = _list_outfits(proc, builtin_dir, user_dir, overrides_file)
-    if not any(o["id"] == outfit_id for o in merged):
-        raise HTTPException(status_code=404, detail="未找到指定服装")
-
-    delete_outfit_override(overrides_file, outfit_id, getattr(proc, "legacy_overrides", None))
-    updated = next(
-        o for o in _list_outfits(proc, builtin_dir, user_dir, overrides_file) if o["id"] == outfit_id
-    )
+    paths = _outfit_edit_paths(request)
+    proc = paths[0]
+    updated, _ = await _outfit_io(request, edit_overrides, paths, outfit_id, None)
     if (
         proc is not None
         and getattr(proc, "is_running", False)
@@ -619,8 +402,8 @@ async def reset_outfit_overrides(request: Request, outfit_id: str) -> dict[str, 
             if k in defaults
         }
         if unity_reset:
-            await proc.send_command({"type": "set_tuning", **unity_reset})
-    return {"outfit": updated}
+            await proc.send_command({"type": "set_tuning", "outfit_id": outfit_id, **unity_reset})
+    return {"outfit": _public_outfit(updated)}
 
 
 @router.websocket("/ws")
@@ -631,13 +414,21 @@ async def stage_ws(socket: WebSocket) -> None:
         return
     await socket.accept()
     proc = socket.app.state.unity_stage
+    await run_bound_session(socket, proc, _control_session(socket, proc))
+
+
+async def _control_session(socket: WebSocket, proc) -> None:
     director = socket.app.state.stage_director
     is_remote = bool(socket.scope.get("tavern_remote_listener"))
     owner = object()
     view_owner = None if is_remote else owner
+    hidden = False
+    selected_outfit_id = None
     try:
         while True:
             raw = await socket.receive_text()
+            if socket.app.state.unity_stage is not proc:
+                return
             if len(raw.encode("utf-8")) > MAX_CLIENT_EVENT_BYTES:
                 await socket.close(code=1009)
                 break
@@ -655,11 +446,16 @@ async def stage_ws(socket: WebSocket) -> None:
                     event.get("duration"),
                     performance_mode=event.get("performance_mode", "speech"),
                     expression=event.get("expression", ""),
+                    vocal_revision=event.get("vocal_revision"),
+                    vocal_offset_ms=event.get("vocal_offset_ms"),
                 )
             elif ev_type == "stop":
                 director.stop(owner)
             elif ev_type == "presence":
                 visible = event.get("visible", True)
+                hidden = not visible
+                if hidden and view_owner is not None:
+                    await proc.forget_view(view_owner)
                 accepted = director.presence(
                     owner,
                     event.get("state"),
@@ -671,6 +467,9 @@ async def stage_ws(socket: WebSocket) -> None:
                 if accepted and visible:
                     await proc.ensure_started()
             elif ev_type == "hide":
+                hidden = True
+                if view_owner is not None:
+                    await proc.forget_view(view_owner)
                 director.hide(owner)
             elif ev_type == "stage_action":
                 if director.trigger_action(owner, event["action"]):
@@ -721,22 +520,39 @@ async def stage_ws(socket: WebSocket) -> None:
                     }
                 )
             elif ev_type == "load_outfit":
+                # None means no selection yet. A rejected selection must not
+                # redirect this socket's untagged sliders to the previous rig.
+                selected_outfit_id = ""
                 default_id = (
-                    proc.default_outfit_id(proc.list_outfits())
+                    proc.default_outfit_id(await asyncio.to_thread(proc.list_outfits))
                     if hasattr(proc, "default_outfit_id")
                     else ""
                 )
                 outfit_id = str(event.get("outfit_id") or default_id).strip() or default_id
-                await proc.ensure_started()
-                await proc.send_command({"type": "load_outfit", "outfit_id": outfit_id})
+                if outfit_id and await proc.ensure_started() and await proc.send_command(
+                    {"type": "load_outfit", "outfit_id": outfit_id}
+                ):
+                    selected_outfit_id = outfit_id
             elif ev_type in ("set_viewport", "activity_state"):
-                if not is_remote:
+                if ev_type == "activity_state" and event["activity"] != "hidden":
+                    hidden = False
+                if not is_remote and not hidden:
                     await _apply_viewport_event(proc, event, owner)
             elif ev_type == "set_tuning":
                 tuning_payload = _sanitize_ws_tuning_payload(
                     {k: v for k, v in event.items() if k != "type"}
                 )
                 if tuning_payload:
+                    if "outfit_id" in event:
+                        if not isinstance(event["outfit_id"], str) or not event["outfit_id"].strip():
+                            raise ValueError("Invalid outfit_id")
+                        tuning_payload["outfit_id"] = event["outfit_id"].strip()
+                    elif selected_outfit_id == "" and tuning_payload.keys() != {"fps_limit"}:
+                        continue
+                    elif selected_outfit_id:
+                        # Legacy clients do not tag slider events. Another control
+                        # window may have selected a different outfit since this one.
+                        tuning_payload["outfit_id"] = selected_outfit_id
                     await proc.ensure_started()
                     await proc.send_command({"type": "set_tuning", **tuning_payload})
             elif ev_type == "window_mode":
@@ -757,7 +573,7 @@ async def stage_ws(socket: WebSocket) -> None:
     finally:
         director.disconnect(owner)
         if view_owner is not None:
-            await proc.forget_view(view_owner)
+            await _finish_shielded(proc.forget_view(view_owner))
 
 
 @router.websocket("/stream")
@@ -767,142 +583,4 @@ async def stage_stream(socket: WebSocket) -> None:
         await socket.close(code=1008)
         return
     await socket.accept()
-    proc = socket.app.state.unity_stage
-    is_remote = bool(socket.scope.get("tavern_remote_listener"))
-    rs = load_user_config().get("remote_settings")
-    if not isinstance(rs, dict):
-        rs = {}
-    stream_format = "webp" if is_remote else "qoi"
-    max_width = _bounded_int(rs.get("stage_remote_max_width"), 540, 240, 1280)
-    fps = _bounded_int(rs.get("stage_remote_fps"), 24, 5, 30)
-    quality = _bounded_int(rs.get("stage_remote_quality"), 68, 40, 95)
-
-    sequence = 0
-    owner = object()
-    view_owner = None if is_remote else owner
-    viewing = False
-    viewing_remote_hd = False
-    credit = False
-    last_webp_sent = 0.0
-    changed = asyncio.Event()
-    sender = None
-
-    async def send_frame(frame):
-        nonlocal sequence, last_webp_sent
-        sequence = frame.sequence
-        if frame.qoi:
-            if stream_format == "webp":
-                try:
-                    payload = await asyncio.to_thread(
-                        encode_qoi_to_remote_webp,
-                        frame.qoi,
-                        max_width,
-                        quality,
-                    )
-                except ValueError:
-                    await socket.send_json({"error": "舞台画面编码失败"})
-                    return
-                last_webp_sent = time.monotonic()
-                await socket.send_bytes(payload)
-            else:
-                await socket.send_bytes(frame.qoi)
-        else:
-            await socket.send_json({"error": frame.error or "正在等待 Unity 舞台画面。"})
-
-    async def push():
-        nonlocal credit
-        try:
-            while True:
-                await changed.wait()
-                changed.clear()
-                frame = proc.push_frame_after(sequence, credit=credit)
-                if frame is not None:
-                    if not frame.error and stream_format == "webp" and last_webp_sent > 0.0:
-                        min_interval = 1.0 / max(1, fps)
-                        remaining = (last_webp_sent + min_interval) - time.monotonic()
-                        if remaining > 0.0:
-                            await asyncio.sleep(remaining)
-                            changed.clear()
-                            if stream_format == "webp":
-                                latest = proc.push_frame_after(sequence, credit=credit)
-                                if latest is not None:
-                                    frame = latest
-                    # An error invalidates an in-flight decode and can precede a newer picture.
-                    credit = bool(frame.error)
-                    await send_frame(frame)
-                    if credit:
-                        changed.set()
-        except (WebSocketDisconnect, ConnectionClosed, OSError):
-            return
-
-    async def stop_push():
-        nonlocal sender
-        if sender is not None:
-            proc.unwatch_push(changed)
-            sender.cancel()
-            await asyncio.gather(sender, return_exceptions=True)
-            sender = None
-
-    try:
-        while True:
-            raw = await socket.receive_text()
-            if raw in ("frame", "stream_push"):
-                if not viewing:
-                    if not await proc.ensure_started():
-                        err = proc.stats().get("error") or "舞台播放器未就绪。"
-                        await socket.send_json({"error": err})
-                        continue
-                    viewing_remote_hd = bool(is_remote and stream_format == "qoi")
-                    await proc.subscribe_stream(view_owner, remote=is_remote, remote_hd=viewing_remote_hd)
-                    viewing = True
-                if raw == "stream_push":
-                    if sender is None:
-                        credit = True
-                        proc.watch_push(changed)
-                        sender = asyncio.create_task(push())
-                else:
-                    await stop_push()
-                    await send_frame(await proc.next_frame(sequence))
-                continue
-            if raw == "stream_ack":
-                if sender is not None:
-                    credit = True
-                    changed.set()
-                continue
-            if raw == "hide":
-                await stop_push()
-                if viewing:
-                    await proc.unsubscribe_stream(view_owner, remote=is_remote, remote_hd=viewing_remote_hd)
-                    viewing = False
-                    viewing_remote_hd = False
-                continue
-            if len(raw.encode("utf-8")) > MAX_CLIENT_EVENT_BYTES:
-                await socket.close(code=1009)
-                break
-            if raw.startswith("stream_mode:"):
-                parsed_fmt, parsed_w, parsed_fps, parsed_q = _parse_stream_mode(
-                    raw, stream_format, max_width, fps, quality
-                )
-                if is_remote:
-                    stream_format, max_width, fps, quality = parsed_fmt, parsed_w, parsed_fps, parsed_q
-                    want_hd = stream_format == "qoi"
-                    if viewing and want_hd != viewing_remote_hd:
-                        viewing_remote_hd = want_hd
-                        await proc.set_remote_stream_hd(want_hd)
-                continue
-            event = validate_client_event(raw)
-            if not is_remote:
-                await _apply_viewport_event(proc, event, owner)
-    except (WebSocketDisconnect, ConnectionClosed, OSError):
-        pass
-    except (ValueError, TypeError, KeyError):
-        try:
-            await socket.close(code=1003)
-        except Exception:
-            pass
-    finally:
-        await stop_push()
-        if viewing:
-            await proc.unsubscribe_stream(view_owner, remote=is_remote, remote_hd=viewing_remote_hd)
-        elif view_owner is not None:
-            await proc.forget_view(view_owner)
+    await run_stream_session(socket)

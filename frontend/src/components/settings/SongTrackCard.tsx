@@ -1,5 +1,7 @@
 import {useEffect, useRef, useState} from "preact/hooks";
-import {apiSongs, type LrcLine, type SeparationStatus, type SongEntry} from "../../services/apiSongs";
+import {getSongDraft, songDraftKey} from "./songDraftStore";
+import {alignmentFailure, apiSongs, type LrcLine, type SeparationStatus, type SongEntry, type VocalMouth} from "../../services/apiSongs";
+import {vocalFrameAt} from "../../services/songPlayer";
 import {addSongTrackToBgm, deleteBgmTrack} from "../../services/bgmControls";
 import {
   currentSong,
@@ -7,14 +9,30 @@ import {
   previewTrack,
   previewTrackKind,
   seekSong,
-  songBuffering,
+  singingStatus,
+  songbook,
+  stopDeletedSongs,
   songPaused,
   songTime,
   stopSinging,
   toggleSongPause,
 } from "../../services/singingControls";
-import {bgmTracksSignal} from "../../state/appStore";
+import {bgmTracksSignal, isBusySignal, switchingCharacterSignal} from "../../state/appStore";
 import {ConfirmDeleteButton} from "./SettingsShared";
+
+// Remounted rows reconcile immediately, even while the post-write list is
+// pending. Publish just the saved fields against the same recording.
+function publishSongEdit(song: SongEntry, patch: Partial<SongEntry>) {
+  const rows = songbook.peek();
+  const index = rows.findIndex(row => row.id === song.id && row.character_id === song.character_id);
+  if (index < 0 || songDraftKey(rows[index]) !== songDraftKey(song)) return;
+  const row = rows[index];
+  if ("vocal_offset_ms" in patch &&
+      (row.vocal_audio !== song.vocal_audio || row.vocal_revision !== song.vocal_revision)) return;
+  const next = rows.slice();
+  next[index] = {...row, ...patch};
+  songbook.value = next;
+}
 
 function formatDuration(seconds?: number) {
   if (!seconds || !Number.isFinite(seconds)) return "0:00";
@@ -38,11 +56,113 @@ const TRACK_LABELS: Record<string, string> = {
   instrumental: "纯伴奏",
 };
 
+function OffsetPreview({song, start, end, offset, reset}: {
+  song: SongEntry; start: number; end: number; offset: number; reset: () => void;
+}) {
+  const saved = song.vocal_offset_ms ?? 0;
+  // Keep the same mix segment for both sides of the comparison.
+  const from = Math.max(0, start - saved / 1000);
+  const to = Math.min(song.duration_s, end - saved / 1000);
+  const [preview, setPreview] = useState<typeof currentSong.value>(null);
+  const [compare, setCompare] = useState(false);
+  const [curve, setCurve] = useState<VocalMouth>();
+  const [error, setError] = useState("");
+  const playing = !!preview && currentSong.value === preview;
+  useEffect(() => {
+    if (!preview) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    setError("");
+    setCurve(undefined);
+    void apiSongs.vocalMouth(song.character_id, song.id, signal).then(data => {
+      if (signal.aborted) return;
+      if (!data.levels?.length) throw Error();
+      setCurve(data);
+    }).catch(() => { if (!signal.aborted) setError("口型曲线读取失败，请停止后重新试听。"); });
+    const detach = songTime.subscribe(time => {
+      if (currentSong.peek() === preview && !songPaused.peek() && time >= preview.end_s - 0.12) {
+        seekSong(preview.start_s);
+      }
+    });
+    return () => {
+      controller.abort();
+      detach();
+      if (currentSong.peek() === preview) stopSinging();
+    };
+  }, [preview]);
+  useEffect(() => {
+    if (!playing) { setPreview(null); setCompare(false); }
+  }, [playing]);
+  const actual = compare ? saved : offset;
+  const level = playing ? vocalFrameAt(curve, songTime.value, actual)?.vocalLevel ?? 0 : 0;
+  return <>
+    <div class="bgm-row-actions">
+      <button type="button" disabled={!playing && (!(to - from >= 0.5) || isBusySignal.value || switchingCharacterSignal.value)}
+        onClick={() => {
+          if (playing) { setPreview(null); return; }
+          const before = currentSong.peek();
+          previewTrack(song, "full", from, to);
+          const cue = currentSong.peek();
+          if (cue && cue !== before && !cue.cue_id && cue.song_id === song.id) setPreview(cue);
+        }}>{playing ? "停止循环" : "循环试听选段"}</button>
+      <button type="button" disabled={!playing || offset === saved} aria-pressed={compare}
+        onClick={() => setCompare(!compare)}>{compare ? "对比调整值" : "对比原值"}</button>
+      <button type="button" disabled={offset === saved} onClick={() => { setCompare(false); reset(); }}>恢复已保存偏移</button>
+    </div>
+    <p class="bgm-caption">已保存 {saved} ms。试听时拖动滑块，观察下方开口幅度。保存后才应用到舞台。</p>
+    {playing && (error ? <p role="alert">{error}</p> : !curve ? <p role="status">读取口型中…</p> :
+      <label>口型预览 · {compare ? "原值" : "调整值"} {actual} ms{" "}
+        <svg width="44" height="28" viewBox="0 0 44 28" style={{verticalAlign:"middle"}} aria-hidden="true">
+          <ellipse cx="22" cy="14" rx="17" ry={1+level*11} fill="currentColor"/>
+        </svg>
+        <meter min={0} max={1} value={level}/>
+      </label>)}
+  </>;
+}
+
+function TrackPreview({playingCue, activeTrackLabel}: {
+  playingCue: NonNullable<typeof currentSong.value>; activeTrackLabel: string;
+}) {
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+  return (
+    <div class="song-preview-bar" role="region" aria-label="试听控制">
+      <span class="song-preview-tag">
+        {`${singingStatus.value} · ${activeTrackLabel}`}
+      </span>
+      <button type="button" class="ghost-btn" onClick={() => toggleSongPause()}>
+        {songPaused.value ? "继续" : "暂停"}
+      </button>
+      <input
+        type="range"
+        class="song-preview-seek"
+        aria-label="试听进度"
+        min={playingCue.start_s}
+        max={Math.max(playingCue.start_s + 0.1, playingCue.end_s)}
+        step={0.1}
+        value={Math.min(playingCue.end_s, Math.max(playingCue.start_s, scrubTime ?? songTime.value))}
+        onInput={e => setScrubTime(Number(e.currentTarget.value))}
+        onChange={e => {
+          const target = Number(e.currentTarget.value);
+          setScrubTime(null);
+          seekSong(target);
+        }}
+      />
+      <span class="song-preview-time">
+        {formatMmSs(scrubTime ?? songTime.value)} / {formatMmSs(playingCue.end_s)}
+      </span>
+      <button type="button" class="ghost-btn" onClick={() => { setScrubTime(null); stopSinging(); }}>
+        停止
+      </button>
+    </div>
+  );
+}
+
 export function SongTrackCard({
   song,
   index,
   total,
   busy,
+  isQueuedJob,
   status,
   useCpu,
   pauseTtsForGpu,
@@ -60,6 +180,7 @@ export function SongTrackCard({
   index: number;
   total: number;
   busy: boolean;
+  isQueuedJob: boolean;
   status: SeparationStatus | null;
   useCpu: boolean;
   pauseTtsForGpu: boolean;
@@ -67,89 +188,114 @@ export function SongTrackCard({
   onSeparate: (song: SongEntry, overwrite: boolean) => void;
   onDereverb: (song: SongEntry, overwrite: boolean) => void;
   onInstallDereverb: () => void;
-  onStartLyricsJob: (song: SongEntry, stage: "transcribe" | "align", audioSource?: "auto" | "vocal" | "full") => void;
+  onStartLyricsJob: (song: SongEntry, stage: "transcribe" | "align", audioSource?: "auto" | "vocal" | "full", afterSave?: boolean) => void;
   onLyricsQueued: () => void;
   onMove: (song: SongEntry, nextIndex: number) => void;
   onDeleteSong: (song: SongEntry) => Promise<void>;
-  change: (op: () => Promise<unknown>, okText?: string) => Promise<void>;
+  change: (op: () => Promise<unknown>, okText?: string, bgm?: boolean) => Promise<void>;
 }) {
-  const [title, setTitle] = useState(song.title);
-  const [aliases, setAliases] = useState(song.aliases.join("，"));
-  const [start, setStart] = useState(String(song.highlight_start_s));
-  const [end, setEnd] = useState(String(song.highlight_end_s));
-  const [spontaneous, setSpontaneous] = useState(song.allow_spontaneous);
-  const [offsetMs, setOffsetMs] = useState(song.vocal_offset_ms ?? 0);
+  const draft = getSongDraft(song);
+  const {title, aliases, start, end, spontaneous, offsetMs, rawLyrics} = draft.values.value;
+  const dirty = draft.dirty.value;
+  const dirtyLyrics = dirty.lyrics;
+  const alignment = draft.alignment.value;
+  const setStart = (value: string) => draft.edit("start", value);
+  const setEnd = (value: string) => draft.edit("end", value);
+  const setOffsetMs = (value: number) => draft.edit("offsetMs", value);
   const [alignInfo, setAlignInfo] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorLoading, setEditorLoading] = useState(false);
-  const [rawLyrics, setRawLyrics] = useState("");
-  const [dirtyLyrics, setDirtyLyrics] = useState(false);
+  const lyricsRead = useRef(0);
+  const [readError, setReadError] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [parsedLines, setParsedLines] = useState<(LrcLine & {clip_start_s?: number; clip_end_s?: number})[]>([]);
   const [hasBackup, setHasBackup] = useState(false);
   const [forceFullAudio, setForceFullAudio] = useState(false);
   const [clipVocalVersion, setClipVocalVersion] = useState<"vocal_raw" | "vocal">("vocal");
-  const [scrubTime, setScrubTime] = useState<number | null>(null);
-  const previousRange = useRef([song.highlight_start_s, song.highlight_end_s]);
-  const previousMeta = useRef({
-    title: song.title,
-    aliases: song.aliases.join("，"),
-    spontaneous: song.allow_spontaneous,
-  });
-
   async function loadLyricsEditor() {
-    setEditorLoading(true);
+    const read = ++lyricsRead.current;
+    const revision = draft.snapshot();
+    setReadError("");
+    setEditorLoading(!draft.values.peek().rawLyrics && !draft.dirty.peek().lyrics);
     try {
       const payload = await apiSongs.lyrics(song.character_id, song.id);
-      setRawLyrics(payload.raw_text || "");
-      setDirtyLyrics(false);
+      if (read !== lyricsRead.current || !draft.reconcileLyrics(revision, payload.raw_text ?? "")) return;
       setParsedLines((payload.clip_lines ?? payload.lyrics ?? []).filter(line => !line.is_meta && line.text));
       setHasBackup(!!payload.has_backup);
+    } catch (error) {
+      if (read === lyricsRead.current) setReadError("歌词读取失败，已保留当前内容。");
+      throw error;
     } finally {
-      setEditorLoading(false);
+      if (read === lyricsRead.current) setEditorLoading(false);
     }
   }
 
+  useEffect(() => { setAlignInfo(""); }, [song.vocal_audio, song.vocal_revision]);
+  const isActiveJob = status?.active_song_id === song.id;
   useEffect(() => {
-    const prev = previousMeta.current;
-    const nextAliases = song.aliases.join("，");
-    setTitle(v => (v === prev.title ? song.title : v));
-    setAliases(v => (v === prev.aliases ? nextAliases : v));
-    setSpontaneous(v => (v === prev.spontaneous ? song.allow_spontaneous : v));
-    previousMeta.current = {title: song.title, aliases: nextAliases, spontaneous: song.allow_spontaneous};
-  }, [song.title, song.aliases, song.allow_spontaneous]);
+    if (editorOpen) void loadLyricsEditor().catch(() => {});
+    return () => { ++lyricsRead.current; };
+  }, [editorOpen, song.lrc_file, song.plain_draft, song.lyrics_mode, isActiveJob, draft.refreshLyrics.value]);
 
-  useEffect(() => {
-    setAlignInfo("");
-  }, [song.vocal_audio]);
+  function saveLyrics(align: boolean) {
+    void change(async () => {
+      const at = draft.snapshot();
+      const result = await apiSongs.editLyrics(song.character_id, song.id, {
+        text: rawLyrics, align, ...(align ? {
+          prefer_cpu: useCpu, pause_tts_for_gpu: pauseTtsForGpu, audio_source: lyricsSourceChoice,
+        } : {}),
+      });
+      if (result.lyrics_saved === false) throw new Error(result.error || "歌词保存失败，请重试。");
+      draft.commit(at, {rawLyrics});
+      draft.alignment.value = null;
+      if (align) {
+        const message = alignmentFailure(result);
+        if (message) {
+          draft.alignment.value = {message, afterSave: true, source: lyricsSourceChoice};
+          return "歌词已保存，对轴未排队";
+        }
+        onLyricsQueued();
+        return draft.dirty.peek().lyrics ? "上一稿已加入对轴队列，当前修改尚未保存" : "歌词已保存并加入字字对轴队列";
+      }
+      if (draft.dirty.peek().lyrics) return "上一稿已保存，当前修改尚未保存";
+      try { await loadLyricsEditor(); }
+      catch { return "歌词已保存，刷新列表失败"; }
+      return "歌词已保存";
+    });
+  }
 
-  useEffect(() => {
-    if (editorOpen && !dirtyLyrics) {
-      void loadLyricsEditor().catch(() => {});
-    }
-  }, [editorOpen, song, status?.active_song_id]);
-
-  useEffect(() => {
-    const [oldStart, oldEnd] = previousRange.current;
-    setStart(value => (value === String(oldStart) ? String(song.highlight_start_s) : value));
-    setEnd(value => (value === String(oldEnd) ? String(song.highlight_end_s) : value));
-    previousRange.current = [song.highlight_start_s, song.highlight_end_s];
-  }, [song.highlight_start_s, song.highlight_end_s]);
-
-  useEffect(() => {
-    setOffsetMs(song.vocal_offset_ms ?? 0);
-  }, [song.vocal_offset_ms]);
+  function saveInfo(rangeOnly = false) {
+    void change(async () => {
+      const at = draft.snapshot();
+      const names = aliases.split(/[,，、\n]/).map(a => a.trim()).filter(Boolean);
+      const result = await apiSongs.edit(song.character_id, song.id, {
+        ...(!rangeOnly ? {title: title.trim(), aliases: names, allow_spontaneous: spontaneous} : {}),
+        ...(changedRange ? {highlight_start_s: startNum, highlight_end_s: endNum} : {}),
+      });
+      const info = rangeOnly ? null : {title: result.title ?? title.trim(), aliases: result.aliases ?? names,
+        allow_spontaneous: result.allow_spontaneous ?? spontaneous};
+      const range = changedRange ? {highlight_start_s: result.highlight_start_s ?? startNum,
+        highlight_end_s: result.highlight_end_s ?? endNum} : null;
+      draft.commit(at, {
+        ...(info && {title: info.title, aliases: info.aliases.join("，"), spontaneous: info.allow_spontaneous}),
+        ...(range && {start: String(range.highlight_start_s), end: String(range.highlight_end_s)}),
+      });
+      publishSongEdit(song, {...info, ...range});
+    }, rangeOnly ? "已锁定清唱选段" : "曲目信息已保存", !rangeOnly && !!(fullBgm || instBgm));
+  }
 
   const duration = song.vocal_duration_s || song.duration_s;
   const startNum = Number(start);
   const endNum = Number(end);
   const validRange = start.trim() && end.trim() && startNum >= 0 && endNum > startNum && endNum <= duration + 0.01;
-  const changedRange = song.kind === "song" && (startNum !== song.highlight_start_s || endNum !== song.highlight_end_s);
+  const changedRange = song.kind === "song" && dirty.range;
 
   const bgmList = bgmTracksSignal.value;
   const instBgm = bgmList.find(t => t.source === "song" && t.song_id === song.id && t.song_track === "instrumental");
   const fullBgm = bgmList.find(t => t.source === "song" && t.song_id === song.id && t.song_track === "full");
-  const isActiveJob = status?.active_song_id === song.id;
-  const isQueuedJob = !!status?.queue?.includes(song.id);
+  useEffect(() => {
+    if (isActiveJob && status?.active_stage === "align") draft.alignment.value = null;
+  }, [draft, isActiveJob, status?.active_stage]);
   const playingCue = currentSong.value;
   const isPlayingThis = playingCue?.song_id === song.id;
   const hasDualVocal = Boolean(song.vocal_audio && song.vocal_dereverbed && song.vocal_raw_backup);
@@ -188,7 +334,10 @@ export function SongTrackCard({
         : song.separator_model
           ? `已分离（${song.separator_model}）`
           : "已分离";
-  const lyricsLabel = !song.lrc_file
+  const hasLyrics = Boolean(song.lrc_file || song.plain_draft);
+  const lyricsLabel = song.plain_draft
+    ? "纯文本草稿，待对轴"
+    : !song.lrc_file
     ? "未导入"
     : song.lyrics_mode === "word"
       ? "逐字歌词"
@@ -206,37 +355,13 @@ export function SongTrackCard({
 
   return (
     <div class="song-track-card">
-      {isPlayingThis && playingCue && (
-        <div class="song-preview-bar" role="region" aria-label="试听控制">
-          <span class="song-preview-tag">
-            {songBuffering.value ? `缓冲中 · ${activeTrackLabel}` : `试听 · ${activeTrackLabel}`}
-          </span>
-          <button type="button" class="ghost-btn" onClick={() => toggleSongPause()}>
-            {songPaused.value ? "继续" : "暂停"}
-          </button>
-          <input
-            type="range"
-            class="song-preview-seek"
-            aria-label="试听进度"
-            min={playingCue.start_s}
-            max={Math.max(playingCue.start_s + 0.1, playingCue.end_s)}
-            step={0.1}
-            value={Math.min(playingCue.end_s, Math.max(playingCue.start_s, scrubTime ?? songTime.value))}
-            onInput={e => setScrubTime(Number(e.currentTarget.value))}
-            onChange={e => {
-              const target = Number(e.currentTarget.value);
-              setScrubTime(null);
-              seekSong(target);
-            }}
-          />
-          <span class="song-preview-time">
-            {formatMmSs(scrubTime ?? songTime.value)} / {formatMmSs(playingCue.end_s)}
-          </span>
-          <button type="button" class="ghost-btn" onClick={() => { setScrubTime(null); stopSinging(); }}>
-            停止
-          </button>
-        </div>
-      )}
+      {isPlayingThis && playingCue && <TrackPreview playingCue={playingCue} activeTrackLabel={activeTrackLabel} />}
+      <p class="bgm-caption" role="status">
+        {dirty.info ? "基本信息未保存" : "基本信息已保存"}
+        {(hasLyrics || editorOpen || dirtyLyrics) && (dirtyLyrics ? " · 歌词未保存" : hasLyrics ? " · 歌词已保存" : "")}
+        {song.kind === "song" && (dirty.range ? " · 选段未保存" : " · 选段已保存")}
+        {song.vocal_source === "manual" && (dirty.offset ? " · 偏移未保存" : " · 偏移已保存")}
+      </p>
 
       {isActiveJob && (
         <p class="bgm-caption song-active-hint">
@@ -402,11 +527,10 @@ export function SongTrackCard({
               disabled={busy}
               onClick={() => onPickAttachment("lrc", song.id)}
             >
-              {song.lrc_file ? "替换歌词" : "导入歌词"}
+              {hasLyrics ? "替换歌词" : "导入歌词"}
             </button>
             <button
               type="button"
-              disabled={busy}
               aria-expanded={editorOpen}
               onClick={() => setEditorOpen(open => !open)}
             >
@@ -421,7 +545,7 @@ export function SongTrackCard({
                 >
                   AI 生成歌词
                 </button>
-                {song.lrc_file && (
+                {hasLyrics && (
                   <button
                     type="button"
                     disabled={busy || isActiveJob || isQueuedJob}
@@ -439,8 +563,17 @@ export function SongTrackCard({
         )}
       </div>
 
+      {alignment && <div role="alert" class="bgm-error">
+        <span>{alignment.afterSave ? "歌词已保存，对轴未排队。" : "对轴未排队。"}{alignment.message}</span>
+        {dirtyLyrics && " 当前修改尚未保存，重试只处理已保存的版本。"}
+        <button type="button" disabled={busy || isActiveJob || isQueuedJob}
+          onClick={() => onStartLyricsJob(song, "align", alignment.source, alignment.afterSave)}>重试对轴</button>
+      </div>}
       {editorOpen && (
         <div class="song-lyrics-editor" aria-label="歌词编辑与选段">
+          {readError && <p role="alert" class="bgm-error">{readError}
+            <button type="button" onClick={() => void loadLyricsEditor().catch(() => {})}>重读歌词</button>
+          </p>}
           {editorLoading ? (
             <p class="bgm-caption">正在读取歌词…</p>
           ) : (
@@ -451,23 +584,14 @@ export function SongTrackCard({
                   aria-label="歌词文本"
                   rows={6}
                   value={rawLyrics}
-                  onInput={e => {
-                    setRawLyrics(e.currentTarget.value);
-                    setDirtyLyrics(true);
-                  }}
+                  onInput={e => draft.edit("rawLyrics", e.currentTarget.value)}
                 />
               </label>
               <div class="bgm-row-actions">
                 <button
                   type="button"
                   disabled={busy || !rawLyrics.trim()}
-                  onClick={() =>
-                    void change(async () => {
-                      await apiSongs.editLyrics(song.character_id, song.id, {text: rawLyrics, align: false});
-                      await loadLyricsEditor();
-                      return "歌词已保存";
-                    }, "歌词已保存")
-                  }
+                  onClick={() => saveLyrics(false)}
                 >
                   直接保存歌词
                 </button>
@@ -476,20 +600,7 @@ export function SongTrackCard({
                     type="button"
                     class="primary-btn"
                     disabled={busy || !rawLyrics.trim() || isActiveJob || isQueuedJob}
-                    onClick={() =>
-                      void change(async () => {
-                        await apiSongs.editLyrics(song.character_id, song.id, {
-                          text: rawLyrics,
-                          align: true,
-                          prefer_cpu: useCpu,
-                          pause_tts_for_gpu: pauseTtsForGpu,
-                          audio_source: lyricsSourceChoice,
-                        });
-                        setDirtyLyrics(false);
-                        onLyricsQueued();
-                        return "歌词已保存并加入字字对轴队列";
-                      }, "已加入字字对轴队列")
-                    }
+                    onClick={() => saveLyrics(true)}
                   >
                     保存并字字对轴
                   </button>
@@ -500,7 +611,11 @@ export function SongTrackCard({
                     disabled={busy}
                     onClick={() =>
                       void change(async () => {
+                        const revision = draft.snapshot();
                         await apiSongs.restoreLyrics(song.character_id, song.id);
+                        draft.alignment.value = null;
+                        if (revision.rawLyrics !== draft.snapshot().rawLyrics) return "已还原上次歌词，当前修改尚未保存";
+                        draft.commit(revision, {rawLyrics: ""});
                         await loadLyricsEditor();
                         return "已还原上次歌词";
                       }, "已还原上次歌词")
@@ -561,12 +676,7 @@ export function SongTrackCard({
                           type="button"
                           class="primary-btn"
                           disabled={busy || !validRange}
-                          onClick={() =>
-                            void change(
-                              () => apiSongs.edit(song.character_id, song.id, {highlight_start_s: startNum, highlight_end_s: endNum}),
-                              "已锁定清唱选段",
-                            )
-                          }
+                          onClick={() => saveInfo(true)}
                         >
                           保存并锁定
                         </button>
@@ -676,31 +786,24 @@ export function SongTrackCard({
         </div>
       )}
 
-      <details class="song-more-details">
+      <details class="song-more-details" onToggle={e => setAdvancedOpen(e.currentTarget.open)}>
         <summary>曲目信息与高级操作</summary>
         <div class="song-more-body">
           <form
             class="song-form"
             onSubmit={e => {
               e.preventDefault();
-              void change(() =>
-                apiSongs.edit(song.character_id, song.id, {
-                  title: title.trim(),
-                  aliases: aliases.split(/[,，、\n]/).map(a => a.trim()).filter(Boolean),
-                  allow_spontaneous: spontaneous,
-                  ...(changedRange ? {highlight_start_s: startNum, highlight_end_s: endNum} : {}),
-                }),
-              );
+              saveInfo();
             }}
           >
             <div class="form-grid">
               <label class="field-label">
                 曲名
-                <input value={title} required onInput={e => setTitle(e.currentTarget.value)} />
+                <input value={title} required onInput={e => draft.edit("title", e.currentTarget.value)} />
               </label>
               <label class="field-label">
                 别名（用逗号分隔）
-                <input value={aliases} onInput={e => setAliases(e.currentTarget.value)} />
+                <input value={aliases} onInput={e => draft.edit("aliases", e.currentTarget.value)} />
               </label>
             </div>
             {song.kind === "song" && (
@@ -716,7 +819,7 @@ export function SongTrackCard({
               </div>
             )}
             <label class="song-inline-check">
-              <input type="checkbox" checked={spontaneous} onChange={e => setSpontaneous(e.currentTarget.checked)} /> 允许角色自发唱这首歌
+              <input type="checkbox" checked={spontaneous} onChange={e => draft.edit("spontaneous", e.currentTarget.checked)} /> 允许角色自发唱这首歌
             </label>
             <div class="bgm-row-actions">
               <button type="submit" class="primary-btn" disabled={busy || !title.trim() || (song.kind === "song" && !validRange)}>
@@ -761,7 +864,7 @@ export function SongTrackCard({
                 </button>
               )}
               <button type="button" disabled={busy} onClick={() => onPickAttachment("lrc", song.id)}>
-                {song.lrc_file ? "替换歌词" : "导入歌词"}
+                {hasLyrics ? "替换歌词" : "导入歌词"}
               </button>
               {song.vocal_audio && (
                 <ConfirmDeleteButton
@@ -769,8 +872,8 @@ export function SongTrackCard({
                   disabled={busy}
                   onConfirm={() =>
                     change(async () => {
-                      if (currentSong.peek()?.song_id === song.id) stopSinging();
                       await apiSongs.deleteTrack(song.character_id, song.id, "vocal");
+                      stopDeletedSongs(song.character_id, new Set([song.id]), "vocal");
                     }, "已删除纯人声")
                   }
                 />
@@ -781,23 +884,25 @@ export function SongTrackCard({
                   disabled={busy}
                   onConfirm={() =>
                     change(async () => {
-                      if (currentSong.peek()?.song_id === song.id) stopSinging();
                       await apiSongs.deleteTrack(song.character_id, song.id, "instrumental");
-                    }, "已删除纯伴奏")
+                      stopDeletedSongs(song.character_id, new Set([song.id]), "instrumental");
+                    }, "已删除纯伴奏", true)
                   }
                 />
               )}
-              {song.lrc_file && (
+              {hasLyrics && (
                 <ConfirmDeleteButton
                   label="删歌词"
                   disabled={busy}
                   onConfirm={() =>
                     change(async () => {
+                      const revision = draft.snapshot();
                       await apiSongs.deleteTrack(song.character_id, song.id, "lrc");
-                      setRawLyrics("");
-                      setDirtyLyrics(false);
+                      draft.alignment.value = null;
                       setParsedLines([]);
                       setHasBackup(false);
+                      draft.commit(revision, {rawLyrics: ""});
+                      if (draft.dirty.peek().lyrics) return "已删除原歌词，当前修改尚未保存";
                     }, "已删除歌词")
                   }
                 />
@@ -816,8 +921,10 @@ export function SongTrackCard({
                       disabled={busy}
                       onClick={() =>
                         void change(async () => {
+                          const at = draft.snapshot();
                           const res = await apiSongs.alignVocalOffset(song.character_id, song.id);
-                          setOffsetMs(res.vocal_offset_ms ?? 0);
+                          draft.commit(at, {offsetMs: res.vocal_offset_ms ?? 0});
+                          publishSongEdit(song, {vocal_offset_ms: res.vocal_offset_ms ?? 0});
                           setAlignInfo(`已自动对齐 ${res.vocal_offset_ms ?? 0} ms（置信度 ${Math.round((res.confidence || 0) * 100)}%）`);
                         }, "已更新人声口型对轴")
                       }
@@ -826,9 +933,14 @@ export function SongTrackCard({
                     </button>
                     <button
                       type="button"
-                      disabled={busy || offsetMs === (song.vocal_offset_ms ?? 0)}
+                      disabled={busy || !dirty.offset}
                       onClick={() =>
-                        void change(() => apiSongs.edit(song.character_id, song.id, {vocal_offset_ms: offsetMs}), "已保存偏移")
+                        void change(async () => {
+                          const at = draft.snapshot();
+                          const result = await apiSongs.edit(song.character_id, song.id, {vocal_offset_ms: offsetMs});
+                          draft.commit(at, {offsetMs: result.vocal_offset_ms ?? offsetMs});
+                          publishSongEdit(song, {vocal_offset_ms: result.vocal_offset_ms ?? offsetMs});
+                        }, "已保存偏移")
                       }
                     >
                       保存偏移
@@ -840,6 +952,7 @@ export function SongTrackCard({
                     </span>
                     <input
                       type="range"
+                      aria-label="口型人声偏移"
                       min={-2000}
                       max={2000}
                       step={10}
@@ -847,6 +960,8 @@ export function SongTrackCard({
                       onInput={e => setOffsetMs(Number(e.currentTarget.value))}
                     />
                   </label>
+                  {advancedOpen && <OffsetPreview key={song.vocal_revision || song.vocal_audio} song={song} start={validRange ? startNum : NaN}
+                    end={endNum} offset={offsetMs} reset={() => setOffsetMs(song.vocal_offset_ms ?? 0)} />}
                   {alignInfo && <p class="bgm-caption">{alignInfo}</p>}
                 </>
               ) : (

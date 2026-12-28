@@ -32,6 +32,7 @@ from backend.core.logging_setup import get_logger, setup_logging
 from backend.core.local_data import LocalDataError
 from backend.core.model_selection import ModelSelectionError
 from backend.llm.transport import verified_model_tls
+from backend.core.shutdown import ShutdownRegistry, run_blocking
 from backend.core.security import LocalOriginGuardMiddleware
 from backend.core.paths import (
     APP_ROOT,
@@ -77,6 +78,25 @@ from backend.voice.funasr_cpu_asr import FunASRCpuEngine
 _LOGGER = get_logger("main")
 
 
+class _ManagedStageDirector(StageDirector):
+    """Observe each lazy drive task, including restarts after the last viewer leaves."""
+
+    def __init__(self, registry: ShutdownRegistry, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._registry = registry
+
+    def _start(self):
+        previous = self._loop_task
+        super()._start()
+        if self._loop_task is not previous:
+            self._registry.track("stage-director", self._loop_task)
+            self._loop_task.add_done_callback(self._clear_failed_drive)
+
+    def _clear_failed_drive(self, task):
+        if self._loop_task is task and not task.cancelled() and task.exception() is not None:
+            self._loop_task = None
+
+
 class _FrontendStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):
         response = await super().get_response(path, scope)
@@ -98,9 +118,21 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
 
     @asynccontextmanager
     async def lifespan(app_inst: FastAPI):
+        # Stop producers and drain committed turns before releasing their dependencies.
+        shutting_down = {"flag": False}
+        stop_backfill = threading.Event()
+        async with ShutdownRegistry() as resources, ShutdownRegistry() as activity:
+            try:
+                await initialize(app_inst, resources, activity, shutting_down, stop_backfill)
+                yield
+            finally:
+                shutting_down["flag"] = True
+                stop_backfill.set()
+
+    async def initialize(app_inst, resources, activity, shutting_down, stop_backfill):
         async def prepare_certificates() -> None:
             try:
-                await asyncio.to_thread(verified_model_tls)
+                await run_blocking(verified_model_tls)
             except Exception as exc:
                 _LOGGER.warning("模型证书预加载失败，将在发起请求时重试 (%s)", type(exc).__name__)
 
@@ -109,23 +141,33 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
                 embedder = OnnxEmbeddingProvider()
                 return embedder if embedder.is_ready() else None
             except Exception as exc:
-                _LOGGER.warning("CPU ONNX 语义向量加载失败（已降级纯 FTS5 全文检索）: %s", exc)
+                _LOGGER.warning("CPU ONNX 语义向量加载失败（已降级纯 FTS5 全文检索） (%s)", type(exc).__name__)
                 return None
 
         # Overlap independent startup work, but bind the final retriever before
         # activating the character so even the first turn sees the same index.
         main_loop = asyncio.get_running_loop()
-        embedding = main_loop.run_in_executor(None, load_embedder)
+        embedding = activity.spawn("embedder", run_blocking(load_embedder))
         app_inst.state.song_installer = DemucsInstaller()
+        resources.register_thread("song-installer", app_inst.state.song_installer.close)
         app_inst.state.lyrics_installer = LyricsInstaller()
+        resources.register_thread("lyrics-installer", app_inst.state.lyrics_installer.close)
         db = TavernDB(db_path or DB_PATH)
         broker = SessionEventBroker()
         broker.bind_loop(main_loop)
         guard = TurnEpochGuard()
-        certificates = asyncio.create_task(prepare_certificates())
+        certificates = activity.spawn("certificates", prepare_certificates())
         embedder = await embedding
         mm = MemoryManager(db, embedder)
-        stop_backfill = threading.Event()
+        indexing_done = threading.Event()
+        indexing_done.set()
+
+        def close_memory():
+            # A slow native batch may outlive the asyncio wrapper. Never close under it.
+            indexing_done.wait()
+            mm.retriever_v2.close()
+
+        resources.register_thread("memory", close_memory)
 
         def backfill() -> None:
             try:
@@ -134,8 +176,11 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
                     _LOGGER.info("后台已为 %d 颗历史记忆胶囊补全 CPU 向量索引", n)
             except Exception as exc:
                 _LOGGER.warning("历史记忆向量补算异常 (%s)", type(exc).__name__)
+            finally:
+                indexing_done.set()
 
         asr_eng = FunASRCpuEngine()
+        resources.register_thread("asr", asr_eng.unload, escalate=lambda: run_blocking(asr_eng.request_stop))
 
         rt = AppRuntime(
             db=db,
@@ -149,6 +194,28 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
         app_inst.state.remote_notifications.bind_loop(main_loop)
         app_inst.state.rt = rt
         rt.track_task(certificates)
+        # Cancellation-safe DB commits and backups own their completion deadlines.
+        activity.register("sleep-scheduler", rt.sleep_scheduler.close, timeout=None)
+        activity.register("turns", rt.drain_turns, timeout=None)
+
+        async def stop_voice():
+            async with rt.tts_switch_lock:
+                if rt.pipeline is not None:
+                    rt.retiring_pipeline = rt.pipeline
+                    rt.pipeline = None
+                if rt.tts_engine is not None:
+                    rt.retiring_engine = rt.tts_engine
+                    rt.tts_engine = None
+                rt.tts_ready = False
+                for _ in await release_retiring_voice(rt):
+                    _LOGGER.error("关闭语音资源失败")
+
+        async def interrupt_voice():
+            for engine in (rt.warming_engine, rt.tts_engine, rt.retiring_engine):
+                if stop := getattr(engine, "request_stop", None):
+                    await run_blocking(stop)
+
+        resources.register("voice", stop_voice, escalate=interrupt_voice)
 
         async def _forward_stage_frame(frame: dict) -> None:
             await app_inst.state.unity_stage.send_command(frame)
@@ -161,9 +228,21 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
             return resolve_audio_path(character_id, song_id, track)
 
         app_inst.state.unity_stage = stage_for_pack(rt.active_pack)
-        app_inst.state.stage_director = StageDirector(AUDIO_CACHE_DIR, _forward_stage_frame, extra_audio_resolver=song_audio)
+
+        # Character switching replaces the stage, so resolve its owner at teardown.
+        async def interrupt_stage():
+            stage = app_inst.state.unity_stage
+            stage.request_shutdown()
+            await stage._terminate_proc()
+
+        resources.register("unity", lambda: app_inst.state.unity_stage.close(), escalate=interrupt_stage)
+        app_inst.state.stage_director = _ManagedStageDirector(
+            resources, AUDIO_CACHE_DIR, _forward_stage_frame, extra_audio_resolver=song_audio
+        )
+        resources.register("director", app_inst.state.stage_director.close)
 
         rt.plugin_manager = app_inst.state.plugin_manager = plugin_manager
+        resources.register_thread("plugins", rt.plugin_manager.close)
         await rt.plugin_manager.start(app_inst)
 
         def _on_tts_yield_gpu(active: bool) -> None:
@@ -171,63 +250,47 @@ def create_app(init_tts: Optional[bool] = None, db_path: Optional[Path] = None) 
             if stage is None or main_loop.is_closed():
                 return
             try:
-                main_loop.call_soon_threadsafe(lambda: asyncio.create_task(stage.set_tts_yield(active)))
+                def schedule():
+                    if not shutting_down["flag"]:
+                        activity.track("stage-tts-yield", asyncio.create_task(stage.set_tts_yield(active)))
+
+                main_loop.call_soon_threadsafe(schedule)
             except RuntimeError:
                 pass
 
         rt.on_tts_yield_gpu = _on_tts_yield_gpu
 
-        shutting_down = {"flag": False}
         _pause_tts_for_songs, _resume_tts_after_songs = create_tts_song_pause_controller(
             rt, main_loop, shutting_down
         )
+        resources.register_thread("vocal-separator", app_inst.state.vocal_separator.close)
         app_inst.state.vocal_separator.bind_tts_controller(_pause_tts_for_songs, _resume_tts_after_songs)
 
         rt.tts_loading = load_tts
-        boot = asyncio.create_task(replace_engine(rt, None)) if load_tts else None
+        if load_tts:
+            resources.spawn("voice-boot", replace_engine(rt, None), cancel=False, escalate=interrupt_voice)
         config = load_user_config()
         app_inst.state.updates = UpdateManager(rt, config["update_settings"])
+        resources.register("remote", app_inst.state.remote_manager.close)
         await app_inst.state.remote_manager.auto_resume_on_startup(config)
         app_inst.state.remote_manager.proactive.start()
+        activity.register("proactive", app_inst.state.remote_manager.proactive.stop)
         rt.sleep_scheduler.start()
-        updater = asyncio.create_task(app_inst.state.updates.run(), name="ytavern-updates")
-        indexing = asyncio.create_task(asyncio.to_thread(backfill), name="ytavern-vec-backfill") if embedder else None
-        rt.indexing = indexing
-        try:
-            yield
-        finally:
-            shutting_down["flag"] = True
+        for name, task in (("proactive", app_inst.state.remote_manager.proactive._task),
+                           ("sleep-watch", rt.sleep_scheduler._watch)):
+            if task is not None:
+                activity.track(name, task)
+        activity.spawn("ytavern-updates", app_inst.state.updates.run())
+
+        async def begin_shutdown():
             rt.begin_shutdown()
-            stop_backfill.set()
-            updater.cancel()
-            await asyncio.gather(updater, return_exceptions=True)
-            await app_inst.state.remote_manager.proactive.stop()
-            await rt.drain_turns()
-            await rt.sleep_scheduler.close()
-            if indexing is not None:
-                await indexing
-            await asyncio.to_thread(mm.retriever_v2.close)
-            await app_inst.state.remote_manager.close()
-            await asyncio.to_thread(rt.plugin_manager.close)
-            await asyncio.to_thread(app_inst.state.song_installer.close)
-            await asyncio.to_thread(app_inst.state.lyrics_installer.close)
-            await asyncio.to_thread(app_inst.state.vocal_separator.close)
-            if boot is not None:
-                await boot
-            await app_inst.state.stage_director.close()
-            await app_inst.state.unity_stage.close()
-            async with rt.tts_switch_lock:
-                if rt.pipeline is not None:
-                    rt.retiring_pipeline = rt.pipeline
-                    rt.pipeline = None
-                if rt.tts_engine is not None:
-                    rt.retiring_engine = rt.tts_engine
-                    rt.tts_engine = None
-                rt.tts_ready = False
-                for error in await release_retiring_voice(rt):
-                    _LOGGER.error("%s", error)
-            if rt.asr_engine is not None:
-                await asyncio.to_thread(rt.asr_engine.unload)
+
+        activity.register("admission", begin_shutdown)
+        if embedder:
+            indexing_done.clear()
+            rt.indexing = resources.spawn("ytavern-vec-backfill", run_blocking(backfill), cancel=False)
+        else:
+            rt.indexing = None
 
     app_inst = FastAPI(title="YTavern", version="1.5.0", lifespan=lifespan)
 
@@ -321,8 +384,12 @@ def main() -> None:
         async def shutdown(self, sockets=None):
             # Uvicorn drains connections *before* lifespan teardown. Idle SSE
             # and a pending Unity handshake must be woken while still connected.
-            app.state.rt.begin_shutdown()
-            app.state.unity_stage.request_shutdown()
+            for name, callback in (("admission", app.state.rt.begin_shutdown),
+                                   ("unity", app.state.unity_stage.request_shutdown)):
+                try:
+                    callback()
+                except Exception as exc:
+                    _LOGGER.error("shutdown signal failed resource=%s error=%s", name, type(exc).__name__)
             await super().shutdown(sockets=sockets)
 
     server = TavernServer(uvicorn.Config(app, host=args.host, port=args.port, log_level="info", loop=loop,

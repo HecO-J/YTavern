@@ -21,7 +21,29 @@ def require(condition, message):
 def _date_stamp(value):
     dt = datetime.fromisoformat(value)
     require(dt.tzinfo is not None, "时间需要包含时区")
+    offset = dt.utcoffset().total_seconds()
+    if offset % 60 or abs(offset) > 14 * 3600:
+        return dt.astimezone(timezone.utc)
     return dt
+
+
+def _legacy_stamp(value):
+    try:
+        return _date_stamp(value)
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def normalize_promise_times(conn, character_id=None):
+    """Repair legacy ISO forms that SQLite cannot compare. Never guess a missing zone."""
+    for field in ("trigger_at", "expires_at"):
+        rows = conn.execute(f"""SELECT id,{field} FROM open_promises
+                               WHERE {field}<>'' AND julianday({field}) IS NULL
+                                 AND (? IS NULL OR character_id=?)""", (character_id, character_id)).fetchall()
+        for rid, value in rows:
+            stamp = _legacy_stamp(value)
+            if stamp is not None:
+                conn.execute(f"UPDATE open_promises SET {field}=? WHERE id=?", (stamp.isoformat(), rid))
 
 
 def reminder(values, prior):
@@ -32,11 +54,17 @@ def reminder(values, prior):
     end = fields.get("expires_at",prior.get("expires_at",""))
     try:
         new_time = _date_stamp(when)
-        if not prior or "trigger_at" in fields and when != prior.get("trigger_at"):
+        if "trigger_at" in fields or new_time.isoformat() != when:
+            fields["trigger_at"] = new_time.isoformat()
+        # Only a valid, explicit replacement can repair a damaged legacy date.
+        if not prior or ("trigger_at" in values and new_time != _legacy_stamp(prior.get("trigger_at"))):
             require(new_time > datetime.now(timezone.utc),"请设置将来的提醒时间")
             fields.update(status="pending",notified_count=0,last_notified_at="")
         if end:
-            require(_date_stamp(end)>new_time,"结束时间必须晚于提醒时间")
+            expiry = _date_stamp(end)
+            require(expiry>new_time,"结束时间必须晚于提醒时间")
+            if "expires_at" in fields or expiry.isoformat() != end:
+                fields["expires_at"] = expiry.isoformat()
     except (ValueError,OverflowError,TypeError) as e:
         raise ValueError("请检查提醒时间、结束时间和时区，改期请使用将来的时间") from e
     return fields
@@ -134,9 +162,18 @@ def _journal(lib,kind,rid,action,before):
         }
     c.execute("INSERT INTO memory_edits VALUES(?,?,?,?,?,?,?)",
               (*key,undo_id,action,clock(),json.dumps(before,ensure_ascii=False)))
-    c.execute("""DELETE FROM memory_edits WHERE character_id=? AND kind=? AND record_id=? AND id NOT IN
-               (SELECT id FROM memory_edits WHERE character_id=? AND kind=? AND record_id=?
-               ORDER BY created_at DESC,id DESC LIMIT 10)""", (*key,*key))
+    # Keep the most recent wake outside the ten visible undo slots. Its original
+    # created_at anchors the grace period, even after unrelated edits.
+    c.execute("""WITH entries AS (
+                   SELECT id,kind,created_at,before_json FROM memory_edits
+                   WHERE character_id=? AND kind=? AND record_id=?
+               )
+               DELETE FROM memory_edits WHERE character_id=? AND kind=? AND record_id=?
+               AND id NOT IN (SELECT id FROM entries ORDER BY created_at DESC,id DESC LIMIT 10)
+               AND id NOT IN (SELECT id FROM entries WHERE kind='live'
+                              AND json_extract(before_json,'$.restored_dormant')=1
+                              AND julianday(created_at)>julianday('now','-14 days')
+                              ORDER BY created_at DESC,id DESC LIMIT 1)""", (*key,*key))
     return undo_id
 
 
@@ -185,6 +222,9 @@ def _restore(lib,kind,rid,row,hid):
         fields=saved["fields"]
         if kind=="promise":
             require(row["last_notified_at"]==fields["last_notified_at"],"这条提醒的送达状态已变化，请手动核对")
+            for key in ("trigger_at", "expires_at"):
+                if fields[key]:
+                    fields[key] = _date_stamp(fields[key]).isoformat()
             if fields["status"]=="pending" and _date_stamp(fields["trigger_at"])<=datetime.now(timezone.utc):
                 fields["status"]="expired"
         if kind=="slot" and row["content"]!=fields["content"]:
@@ -345,6 +385,10 @@ def _operate(lib,values):
         if link:
             return _undo_evolution(lib,rid,row,json.loads(link[0]))
     before=_capture(lib,kind,rid,row)
+    if kind=="live" and row["is_archived_dormant"] and action in ("enable","restore"):
+        # Use the existing journal's created_at as the wake time. Source dates and
+        # automatic recall statistics must continue to describe the original event.
+        before["restored_dormant"]=True
     flags=_edit(lib,kind,rid,action,row,values)
     set_control(c,char,kind,rid,clock(),**flags)
     if kind=="slot":
