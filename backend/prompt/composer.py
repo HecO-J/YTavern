@@ -7,7 +7,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from backend.memory.types import CapsuleMatch
 from backend.services.singing_intent import PASSIVE_SONG_GUARD
@@ -58,11 +58,30 @@ class CompiledPromptResult:
     static_prefix_sha256: str = ""
     cache_lint: dict = field(default_factory=dict)
     world_constant_count: int = 0
+    l1_sha256: str = ""
+    l2_sha256: str = ""
+    stable_history_end_index: int | None = None
 
 
 def _prefix_digest(messages, count):
     raw = json.dumps(messages[:count], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _stable_history_end(messages, static_count):
+    """Inclusive compiled-message index of the last cacheable L3 reply, before L4 and the current user."""
+    end = None
+    for i in range(static_count, len(messages) - 1):
+        message = messages[i]
+        if message.get("_ephemeral_tail") or message.get("_ephemeral_vision"):
+            break
+        # Only legacy unmarked replies and explicitly completed swipes are stable.
+        # Keep interruption/failure details on the message for the wire adapter.
+        if message.get("reply_status") not in (None, "", "complete", "completed"):
+            continue
+        if message["role"] == "assistant" and isinstance(message["content"], str):
+            end = i
+    return end
 
 
 def _format_idle_duration(last_iso: str, now_dt: datetime) -> str:
@@ -281,7 +300,11 @@ def _living_layers(context, card, preset, persona, macro_ctx, history, history_c
     costs = {k: estimate_tokens_offline(v, scale) for k, v in
              (("l1", l1), ("l2", l2), ("l4", l4), ("song_context", song), ("plugin_context", plugin))}
     costs.update(l3=history_cost, author_and_director=sum(estimate_tokens_offline(v, scale) for v in notes))
-    return messages, n, costs
+    # Keep the layer digests independent of the optional system-message squash.
+    prefix_meta = dict(l1_sha256=hashlib.sha256(l1.encode("utf-8")).hexdigest(),
+                       l2_sha256=hashlib.sha256(l2.encode("utf-8")).hexdigest(),
+                       stable_history_end_index=_stable_history_end(messages, n))
+    return messages, n, costs, prefix_meta
 
 
 def compose_prompt(
@@ -311,6 +334,7 @@ def compose_prompt(
     living_memory: LivingMemoryContext | None = None,
     revisit_thought_enabled: bool = False,
     active_music: bool | None = None,
+    history_tokens: Callable[[str], int] | None = None,
 ) -> CompiledPromptResult:
     """按 ST Preset 槽位编排最终消息数组，同时保持静态基石严密置顶以保住 DeepSeek 前缀缓存。"""
     sources = PromptSources(preset)
@@ -446,6 +470,8 @@ def compose_prompt(
 
     history_inserted_idx = -1
     history_msgs: List[Dict[str, Any]] = []
+    if history_tokens is None:
+        history_tokens = estimate_world_tokens
     for hm in recent_history:
         role = str(hm.get("role", "user"))
         content = str(hm.get("raw_content") or hm.get("display_text") or "").strip()
@@ -463,15 +489,19 @@ def compose_prompt(
             blocks.extend(vision_blocks)
             history_msgs.append({"role": norm_role, "content": blocks})
             images = len(image_blocks) + sum(part["type"] == "image_url" for part in vision_blocks)
-            breakdown["history"] += estimate_tokens_offline(content, token_scale) + 512 * images
-            breakdown["history"] += sum(estimate_tokens_offline(part.get("text", ""), token_scale)
+            if vision_blocks:
+                history_msgs[-1]["_ephemeral_vision"] = True
+            breakdown["history"] += history_tokens(content) + 512 * images
+            breakdown["history"] += sum(history_tokens(part.get("text", ""))
                                         for part in vision_blocks if part.get("type") == "text")
         else:
             history_msgs.append({"role": norm_role, "content": content})
-            breakdown["history"] += estimate_tokens_offline(content, token_scale)
+            if norm_role == "assistant" and hm.get("reply_status"):
+                history_msgs[-1]["reply_status"] = hm["reply_status"]
+            breakdown["history"] += history_tokens(content)
 
     if living_memory is not None:
-        messages, count, costs = _living_layers(
+        messages, count, costs, prefix_meta = _living_layers(
             living_memory, c_data, preset, persona, macro_ctx, history_msgs, breakdown["history"], static_wi_text,
             dynamic_wi_lines, last_interaction_iso, turn_seed, token_scale, author_note, song_context, plugin_context,
             stage_performance, engine_norm, paralinguistic_enabled, thought_history, sources, revisit_thought_enabled,
@@ -481,7 +511,8 @@ def compose_prompt(
             world_constant_count=len(constant_wi),
             token_breakdown=costs, total_estimated_tokens=sum(costs.values()), static_prefix_tokens=costs["l1"] + costs["l2"],
             activated_world_info=[e["label"] for e in wi_details], activated_world_info_details=wi_details,
-            activated_capsules=[], cache_lint_warnings=[], cache_lint={"passed": True, "issues": []}, next_wi_state=next_wi_state)
+            activated_capsules=[], cache_lint_warnings=[], cache_lint={"passed": True, "issues": [], **prefix_meta},
+            next_wi_state=next_wi_state, **prefix_meta)
 
     for order_idx, item in enumerate(order):
         if item["identifier"] in disabled:

@@ -1,26 +1,32 @@
 # -*- coding: utf-8 -*-
-"""主流 AI 服务商协议模板库、开放协议注册表与标准 /models 拉取器。"""
+"""开放协议注册表、服务商模板与有界模型目录同步。"""
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Callable, Dict, List, Optional, Type
+from typing import Any, Callable, Dict, List, Optional, Type, get_args
+
+import httpx
 
 from backend.core.async_limits import timeout
-from backend.llm.failures import model_failure
+from backend.core.model_selection import ModelLabelFilter, ModelSelectionError
 from backend.llm.anthropic_compat import AnthropicAdapter
 from backend.llm.base import AdapterCapabilities, LLMAdapter
+from backend.llm.capabilities import extract_remote_capabilities
+from backend.llm.contracts import KnownProtocol, ThinkingMode
+from backend.llm.endpoints import models_endpoint_candidates
+from backend.llm.failures import model_failure
 from backend.llm.gemini_compat import GeminiAdapter
 from backend.llm.openai_compat import OpenAICompatAdapter
+from backend.llm.openai_responses import OpenAIResponsesAdapter
 from backend.llm.transport import build_async_client
-from backend.prompt.context_budget import positive_limit
+from backend.llm.vendors import list_vendor_templates
 
 _ADAPTER_REGISTRY: Dict[str, Type[LLMAdapter]] = {}
 
 
 def register_llm_adapter(protocol: str) -> Callable[[Type[LLMAdapter]], Type[LLMAdapter]]:
-    """开放协议装饰器：第三方或新增网关适配器无需改写 core/config 即可挂接。"""
-
+    """第三方适配器可通过装饰器直接注册。"""
     def _decorator(cls: Type[LLMAdapter]) -> Type[LLMAdapter]:
         _ADAPTER_REGISTRY[protocol] = cls
         return cls
@@ -29,236 +35,192 @@ def register_llm_adapter(protocol: str) -> Callable[[Type[LLMAdapter]], Type[LLM
 
 
 register_llm_adapter("openai_compat")(OpenAICompatAdapter)
+register_llm_adapter("openai_responses")(OpenAIResponsesAdapter)
 register_llm_adapter("anthropic")(AnthropicAdapter)
 register_llm_adapter("gemini")(GeminiAdapter)
 
-PROTOCOL_SPECS: List[Dict[str, Any]] = [
-    {
-        "protocol": "openai_compat",
-        "label": "OpenAI Chat Completions 兼容协议",
-        "supports_vision": True,
-        "supports_native_thinking": True,
-        "supports_system_role": True,
-        "auth_header": "Authorization: Bearer",
-    },
-    {
-        "protocol": "anthropic",
-        "label": "Anthropic Claude Messages 原生协议",
-        "supports_vision": True,
-        "supports_native_thinking": True,
-        "supports_system_role": True,
-        "auth_header": "x-api-key",
-    },
-    {
-        "protocol": "gemini",
-        "label": "Google Gemini Native REST 协议",
-        "supports_vision": True,
-        "supports_native_thinking": True,
-        "supports_system_role": True,
-        "auth_header": "x-goog-api-key",
-    },
+
+def _protocol_spec(protocol: str, label: str, auth_header: str) -> Dict[str, Any]:
+    cls = _ADAPTER_REGISTRY.get(protocol)
+    cap = getattr(cls, "capabilities", AdapterCapabilities(protocol=protocol))
+    return {
+        "protocol": protocol,
+        "label": label,
+        "available": cls is not None,
+        "supports_vision": cap.supports_vision,
+        "supports_native_thinking": cap.supports_native_thinking,
+        "supports_system_role": cap.supports_system_role,
+        "supported_modes": list(get_args(ThinkingMode)) if cap.supports_native_thinking else ["auto", "tag_fallback"],
+        "supports_effort": cap.supports_native_thinking and protocol in get_args(KnownProtocol),
+        "auth_header": auth_header,
+    }
+
+
+PROTOCOL_SPECS = [
+    _protocol_spec("openai_compat", "OpenAI Chat Completions 兼容协议", "Authorization: Bearer"),
+    _protocol_spec("anthropic", "Anthropic Claude Messages 原生协议", "x-api-key"),
+    _protocol_spec("gemini", "Google Gemini Native REST 协议", "x-goog-api-key"),
+    _protocol_spec("openai_responses", "OpenAI Responses 协议", "Authorization: Bearer"),
 ]
-
-PROVIDER_TEMPLATES: List[Dict[str, Any]] = [
-    {
-        "template": "deepseek",
-        "name": "DeepSeek 官方",
-        "protocol": "openai_compat",
-        "base_url": "https://api.deepseek.com",
-        "requires_key": True,
-        "default_models": [
-            {
-                "id": "deepseek-flash",
-                "name": "DeepSeek-V4.1-Flash (1M)",
-                "context_window": 1048576,
-                "thinking_mode": "auto",
-                "reasoning_effort": "low",
-                "supports_vision": False,
-                "enabled": True,
-            },
-            {
-                "id": "deepseek-v4-pro",
-                "name": "DeepSeek-V4-Pro",
-                "context_window": 1048576,
-                "thinking_mode": "auto",
-                "reasoning_effort": "low",
-                "supports_vision": False,
-                "enabled": True,
-            },
-        ],
-    },
-    {
-        "template": "openai",
-        "name": "OpenAI",
-        "protocol": "openai_compat",
-        "base_url": "https://api.openai.com/v1",
-        "requires_key": True,
-        "default_models": [
-            {"id": "gpt-4o-mini", "name": "GPT-4o mini", "context_window": 128000, "thinking_mode": "tag_fallback", "supports_vision": True, "enabled": True},
-        ],
-    },
-    {
-        "template": "anthropic",
-        "name": "Anthropic Claude",
-        "protocol": "anthropic",
-        "base_url": "https://api.anthropic.com",
-        "requires_key": True,
-        "default_models": [
-            {"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "context_window": 200000, "thinking_mode": "auto", "supports_vision": True, "enabled": True},
-        ],
-    },
-    {
-        "template": "gemini",
-        "name": "Google Gemini",
-        "protocol": "gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "requires_key": True,
-        "default_models": [
-            {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "context_window": 1048576, "thinking_mode": "auto", "supports_vision": True, "enabled": True},
-        ],
-    },
-    {
-        "template": "openrouter",
-        "name": "OpenRouter",
-        "protocol": "openai_compat",
-        "base_url": "https://openrouter.ai/api/v1",
-        "requires_key": True,
-        "default_models": [],
-    },
-    {
-        "template": "siliconflow",
-        "name": "SiliconFlow (硅基流动)",
-        "protocol": "openai_compat",
-        "base_url": "https://api.siliconflow.cn/v1",
-        "requires_key": True,
-        "default_models": [],
-    },
-    {
-        "template": "ollama",
-        "name": "Ollama (本地部署)",
-        "protocol": "openai_compat",
-        "base_url": "http://127.0.0.1:11434/v1",
-        "requires_key": False,
-        "default_models": [],
-    },
-    {
-        "template": "custom",
-        "name": "自定义兼容网关",
-        "protocol": "openai_compat",
-        "base_url": "",
-        "requires_key": True,
-        "default_models": [],
-    },
-]
+PROVIDER_TEMPLATES = list_vendor_templates()
 
 
-def create_llm_adapter(protocol: str) -> LLMAdapter:
-    cls = _ADAPTER_REGISTRY.get(protocol) or OpenAICompatAdapter
-    return cls()
+class UnsupportedProtocolError(ModelSelectionError):
+    def __init__(self, protocol: str):
+        self.notice = f"不支持的模型协议: {protocol}"
+        super().__init__()
+
+
+def require_protocol(protocol: str) -> Type[LLMAdapter]:
+    if not isinstance(protocol, str):
+        raise UnsupportedProtocolError("")
+    if protocol not in _ADAPTER_REGISTRY:
+        raise UnsupportedProtocolError(protocol)
+    return _ADAPTER_REGISTRY[protocol]
+
+
+def provider_protocol(provider: dict) -> str:
+    """A legacy profile can use provider_type. Only an omitted field has a default."""
+    return provider.get("protocol", provider.get("provider_type", "openai_compat"))
+
+
+def get_llm_adapter(protocol: str) -> LLMAdapter:
+    return require_protocol(protocol)()
+
+
+create_llm_adapter = get_llm_adapter
 
 
 def list_protocol_specs() -> List[Dict[str, Any]]:
-    registered: List[Dict[str, Any]] = []
-    known = {p["protocol"]: p for p in PROTOCOL_SPECS}
-    for proto, cls in _ADAPTER_REGISTRY.items():
-        if proto in known:
-            registered.append(known[proto])
-        else:
-            cap: AdapterCapabilities = getattr(cls, "capabilities", AdapterCapabilities(protocol=proto))
-            registered.append(
-                {
-                    "protocol": proto,
-                    "label": proto,
-                    "supports_vision": cap.supports_vision,
-                    "supports_native_thinking": cap.supports_native_thinking,
-                    "supports_system_role": cap.supports_system_role,
-                    "auth_header": "custom",
-                }
-            )
-    return registered
+    known = {p["protocol"] for p in PROTOCOL_SPECS}
+    specs = [{**p, "available": p["protocol"] in _ADAPTER_REGISTRY} for p in PROTOCOL_SPECS]
+    specs.extend(_protocol_spec(proto, proto, "custom") for proto in _ADAPTER_REGISTRY if proto not in known)
+    return specs
 
 
 _CATALOGUE_BYTES = 16 * 1024 * 1024
+_CATALOGUE_PAGES = 10
 
 
-async def _read_catalogue(client, url, headers, *, retry_404=False):
+async def _read_catalogue(client, url, headers, remaining, *, retry_404=False):
     async with client.stream("GET", url, headers=headers) as response:
         if retry_404 and response.status_code == 404:
             return None
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             raise RuntimeError(model_failure("", response.status_code).detail)
         body = bytearray()
         async for chunk in response.aiter_bytes():
-            if len(body) + len(chunk) > _CATALOGUE_BYTES:
+            if len(body) + len(chunk) > remaining:
                 raise RuntimeError(model_failure("catalog_size").notice)
             body.extend(chunk)
     return body
 
 
-def _parse_catalogue(body: bytearray, protocol: str) -> List[Dict[str, Any]]:
+def sanitize_catalogue(rows: list[dict], api_key: str) -> list[dict]:
+    """Treat remote labels as untrusted, even when they have the right JSON type."""
+    labels = ModelLabelFilter((api_key,))
+    safe = []
+    for row in rows:
+        if not labels.allows(row.get("id")):
+            continue
+        entry = dict(row)
+        if "name" in entry and not labels.allows(entry["name"]):
+            entry["name"] = entry["id"]
+        # These two capability lists also accept free-form vendor tokens.
+        caps = entry.get("remote_capabilities")
+        if caps and ("supported_efforts" in caps or "ignored_parameters" in caps):
+            caps = entry["remote_capabilities"] = dict(caps)
+            for field in ("supported_efforts", "ignored_parameters"):
+                if field in caps:
+                    caps[field] = [value for value in caps[field] if labels.allows(value)]
+        safe.append(entry)
+    return safe
+
+
+def _parse_page(body: bytearray, protocol: str, vendor: str, api_key: str = "") -> tuple[list[dict], str]:
     obj = json.loads(body)
-    models = obj.get("models" if protocol == "gemini" else "data") if isinstance(obj, dict) else None
+    gemini = protocol == "gemini"
+    models = obj.get("models" if gemini else "data") if isinstance(obj, dict) else None
     if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
         raise ValueError("format")
+    token = (obj.get("nextPageToken") or "") if gemini else ""
+    if protocol == "anthropic" and obj.get("has_more"):
+        token = obj.get("last_id")
+        if not token:
+            raise ValueError("format")
+    if not isinstance(token, str):
+        raise ValueError("format")
+
     out = {}
-    for m in models:
-        gemini = protocol == "gemini"
-        anthropic = protocol == "anthropic"
-        if gemini and "generateContent" not in (m.get("supportedGenerationMethods") or []):
+    for item in models:
+        methods = item.get("supportedGenerationMethods")
+        if gemini and methods is not None and "generateContent" not in methods:
             continue
-        mid = m.get("name" if gemini else "id")
+        mid = item.get("name" if gemini else "id")
         if not isinstance(mid, str):
             continue
         mid = mid.strip().removeprefix("models/") if gemini else mid.strip()
         if not mid or mid in out:
             continue
-        name = m.get("displayName" if gemini else "display_name" if anthropic else "name")
-        context = m.get("inputTokenLimit" if gemini else "context_window")
-        window = positive_limit(context)
+        name = item.get("displayName" if gemini else "display_name" if protocol == "anthropic" else "name")
+        remote = extract_remote_capabilities(protocol, vendor, item)
         entry = {
-            "id": mid, "name": str(name or mid),
-            "thinking_mode": "auto", "supports_vision": True, "enabled": True,
+            "id": mid, "name": name if isinstance(name, str) and name else mid,
+            "thinking_mode": "auto", "enabled": True, "remote_capabilities": remote,
         }
-        if window:
-            entry["context_window"] = window
-        if not gemini and not anthropic:
-            effort = m.get("effort")
-            levels = effort.get("supported_levels") if isinstance(effort, dict) else None
-            entry["reasoning_effort"] = "low" if effort else ""
-            entry["supported_efforts"] = [x for x in levels if isinstance(x, str)] if isinstance(levels, list) else []
-            entry["supports_vision"] = any(v in mid.lower() for v in ("vision", "4o", "claude", "gemini", "vl", "pixtral", "gpt-5"))
+        # Legacy consumers also read the shared window directly from the catalogue.
+        if "context_window" in remote:
+            entry["context_window"] = remote["context_window"]
         out[mid] = entry
-    return list(out.values())
+    return sanitize_catalogue(list(out.values()), api_key), token
 
 
-async def fetch_remote_models(
+def _parse_catalogue(body: bytearray, protocol: str, vendor: str = "") -> List[Dict[str, Any]]:
+    return _parse_page(body, protocol, vendor)[0]
+
+
+async def fetch_provider_models(
     protocol: str,
     base_url: str,
     api_key: str = "",
     proxy_url: Optional[str] = None,
+    *,
+    vendor: str = "",
 ) -> List[Dict[str, Any]]:
-    """按标准协议从 /models 拉取当前账号可用模型清单（支持 OpenAI / DeepSeek / Anthropic / Gemini / Ollama）。"""
-    clean = base_url.strip().rstrip("/")
-    if not clean:
-        raise ValueError("API 地址 (Base URL) 不能为空")
-
-    url = clean if clean.endswith("/models") else f"{clean}/models"
-    fallback = False
+    """Only follow opaque cursors on the selected endpoint, never a server-provided URL."""
+    require_protocol(protocol)
+    candidates = models_endpoint_candidates(protocol, base_url, vendor=vendor)
     if protocol == "gemini":
         headers = {"x-goog-api-key": api_key}
     elif protocol == "anthropic":
-        if not clean.endswith(("/v1", "/models")):
-            url = f"{clean}/v1/models"
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
     else:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        fallback = not clean.endswith(("/v1", "/models"))
+
+    remaining = _CATALOGUE_BYTES
+    models: dict[str, dict] = {}
+    url = candidates[0]
     async with timeout(30):
         async with await asyncio.to_thread(build_async_client, timeout_s=15.0, proxy_url=proxy_url) as client:
-            body = await _read_catalogue(client, url, headers, retry_404=fallback)
-            if body is None:
-                body = await _read_catalogue(client, f"{clean}/v1/models", headers)
-        try:
-            return await asyncio.to_thread(_parse_catalogue, body, protocol)
-        except (ValueError, TypeError, RecursionError):
-            raise RuntimeError(model_failure("format").notice) from None
+            for page in range(_CATALOGUE_PAGES):
+                body = await _read_catalogue(client, url, headers, remaining,
+                                             retry_404=page == 0 and len(candidates) > 1)
+                if body is None:
+                    url = candidates[1]
+                    body = await _read_catalogue(client, url, headers, remaining)
+                remaining -= len(body)
+                try:
+                    entries, token = await asyncio.to_thread(_parse_page, body, protocol, vendor, api_key)
+                except (ValueError, TypeError, RecursionError):
+                    raise RuntimeError(model_failure("format").notice) from None
+                for entry in entries:
+                    models.setdefault(entry["id"], entry)
+                if not token:
+                    return list(models.values())
+                field = "pageToken" if protocol == "gemini" else "after_id"
+                url = str(httpx.URL(url).copy_set_param(field, token))
+    # Never merge a partial catalogue as if the refresh had succeeded.
+    raise RuntimeError(model_failure("catalog_size").notice)
+
+
+fetch_remote_models = fetch_provider_models

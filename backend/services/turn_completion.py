@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from logging import Logger
+import secrets
+import time
 from typing import Callable
 
 from backend.core.events import AvatarStateEvent
 from backend.core.model_selection import ModelSelectionError
-from backend.llm.base import ConnectionProfile
+from backend.llm.base import ConnectionProfile, StreamChunk
+from backend.llm.contracts import StreamStatus
 from backend.llm.failures import ModelFailure, model_failure
 from backend.prompt.context_budget import ContextBudgetError
 from backend.prompt.regex_pipeline import RuleLimitError
@@ -37,8 +40,16 @@ class TurnStream:
     usage_info: dict[str, int] = field(default_factory=lambda: {
         "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
     })
+    usage_meta: dict[str, int] = field(default_factory=dict)
     speech: TurnSpeech | None = None
     retry_swipe_id: str | None = None
+    request_id: str = field(default_factory=lambda: secrets.token_hex(12))
+    started_at: float = field(default_factory=time.monotonic)
+    last_status: StreamStatus | None = None
+    model_started: bool = False
+    usage_incomplete: bool = False
+    finish_reason: str = ""
+    error_phase: str = ""
 
     def __post_init__(self) -> None:
         # A foreground send already has an acknowledged placeholder while prompt
@@ -69,10 +80,41 @@ class TurnStream:
                                      extras={"playback_client": ctx.playback_client}).to_dict(),
         })
 
+    def on_status(self, status: StreamStatus) -> None:
+        """UI-only observer. No model acceptance, persistence or speech on a heartbeat."""
+        ctx = self.ctx
+        if not self.stream_open or self.model_started or ctx.cancelled():
+            return
+        if (status.phase not in ("waiting_headers", "waiting_first_token", "queued", "reasoning")
+                or type(status.elapsed_ms) is not int or status.elapsed_ms < 0):
+            return
+        previous = self.last_status
+        if previous and previous.phase == status.phase and status.elapsed_ms - previous.elapsed_ms < 5000:
+            return
+        self.last_status = status
+        ctx.publish({
+            "type": "turn_status", "turn_id": ctx.turn_id, "epoch": ctx.epoch, "branch_id": ctx.branch_id,
+            "message_id": ctx.asst_msg_id, "swipe_id": ctx.asst_swipe_id,
+            "phase": status.phase, "elapsed_ms": status.elapsed_ms,
+        })
+
     def publish_delta(self, delta: str) -> None:
         ctx = self.ctx
         ctx.publish({"type": "content_delta", "turn_id": ctx.turn_id, "message_id": ctx.asst_msg_id,
                      "swipe_id": ctx.asst_swipe_id, "delta": delta})
+
+    def record_usage(self, chunk: StreamChunk) -> None:
+        # Only the three persisted columns may be unpacked into update_swipe_result.
+        self.usage_info.update(prompt_tokens=chunk.prompt_tokens, cached_tokens=chunk.cached_tokens,
+                               completion_tokens=chunk.completion_tokens)
+        self.usage_meta.update(cache_write_tokens=chunk.cache_write_tokens, reasoning_tokens=chunk.reasoning_tokens)
+        self.usage_incomplete = chunk.usage_incomplete
+        ctx = self.ctx
+        ctx.publish({
+            "type": "usage", "turn_id": ctx.turn_id, "epoch": ctx.epoch, "branch_id": ctx.branch_id,
+            "message_id": ctx.asst_msg_id, "swipe_id": ctx.asst_swipe_id,
+            "usage": {**self.usage_info, **self.usage_meta}, "usage_incomplete": self.usage_incomplete,
+        })
 
     def publish_cancelled(self) -> None:
         ctx = self.ctx
@@ -114,7 +156,9 @@ class TurnStream:
             "thought_text": text.full_thought,
             "raw_content": text.full_raw,
             "display_text": text.full_disp,
-            "usage": self.usage_info,
+            "usage": {**self.usage_info, **self.usage_meta},
+            "usage_incomplete": self.usage_incomplete,
+            **({"finish_reason": self.finish_reason} if self.finish_reason else {}),
             "tts_expected": speech.want_tts,
             "last_voice_seg_idx": max(speech.speech_plan, default=0),
             "speech_plan": speech.speech_plan,
@@ -166,6 +210,10 @@ class TurnStream:
         if self.reply_committed and not self.stream_open:
             logger.warning("回复已保存，后续任务未完成 (turn=%s): %s", ctx.turn_id, type(e).__name__)
             return
+        # Report the actual failure before an interrupted-reply writer can block or fail.
+        logger.error("对话生成流异常 (req_id=%s, turn=%s, type=%s, code=%s, phase=%s, elapsed_ms=%s)",
+                     self.request_id, ctx.turn_id, type(e).__name__, failure.code, self.error_phase,
+                     int((time.monotonic() - self.started_at) * 1000))
         partial = ""
         if not stopped_commit and not self.reply_committed and (ctx.track_playback or not ctx.automatic):
             try:
@@ -181,13 +229,15 @@ class TurnStream:
                 failure = model_failure("storage")
         # A failing stream can already have queued speech. Revoke only this producer.
         ctx.cancel_ev.set()
-        logger.error("对话生成流异常 (session=%s, turn=%s, type=%s): %s",
-                      ctx.session_id, ctx.turn_id, type(e).__name__, failure.detail)
         self.stream_open = False
         ctx.publish({
             "type": "turn_error", "turn_id": ctx.turn_id, "epoch": ctx.epoch, "branch_id": ctx.branch_id,
             "message_id": ctx.asst_msg_id, "swipe_id": ctx.asst_swipe_id, "error": failure.detail,
             "retry_swipe_id": self.retry_swipe_id, "notice": failure.notice, "code": failure.code,
+            "retryable": failure.code in ("limit", "timeout", "reasoning_timeout", "connection", "interrupted",
+                                         "empty", "storage_busy", "memory_updated"),
+            **({"phase": self.error_phase} if self.error_phase else {}),
+            **({"finish_reason": self.finish_reason} if self.finish_reason else {}),
             **({"display_text": partial} if partial else {}),
         })
         ctx.publish({

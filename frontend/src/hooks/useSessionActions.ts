@@ -1,8 +1,9 @@
 import { batch } from "@preact/signals";
+import { createContext } from "preact";
 import { uiError } from "../utils/uiError";
-import { api, playbackClient, type CompanionTurn } from "../services/api";
+import { api, enqueueConfigWrite, playbackClient, type CompanionTurn } from "../services/api";
 import type { VisionFrame } from "../services/apiVision";
-import type { MessageEdit, MessageItem } from "../types";
+import type { MessageEdit, MessageItem, SessionInfo } from "../types";
 import { clearSentDraft, composerDraft, confirmSentDraft, dismissFailedSend, flushConversationDraft,
   rememberFailedSend, restoreSentDraft, updateComposerDraft, type Draft } from "../state/conversationDraft";
 import { needsConversationSetup } from "../utils/modelSetup";
@@ -18,8 +19,11 @@ import {
   applySessionDetailToStore,
   captureCharacterContext,
   clearReplyFailure,
+  clearTurnWaiting,
+  configAccessRevision,
   configSignal,
   endStreaming,
+  forgetUsage,
   healthSignal,
   isBusySignal,
   loadedHistory,
@@ -38,9 +42,13 @@ interface SessionActionsOpts {
   captureVision?: () => Promise<VisionFrame[]>;
   onAuthorNoteLoaded: (note: string) => void;
   onModelSetup?: () => void;
+  verifyModelAccess?: () => Promise<boolean>;
   onVoiceSetup?: () => void;
   onAwaitingReply?: (waiting: boolean) => void;
 }
+
+export const ModelActionsContext = createContext<Pick<ReturnType<typeof createSessionActions>,
+  "setSessionModel" | "verifyModelAccess"> | null>(null);
 
 // Server turns are positive. Local replay must never collide with a stopped server turn.
 let replayTurnSeq = -1;
@@ -54,6 +62,9 @@ export function createSessionActions(opts: SessionActionsOpts) {
   let selection = 0;
   let pendingSend = 0;
   let refresh = 0;
+  let modelRevision = 0;
+  const modelRevisions = new Map<string, number>();
+  const modelWrites = new Map<string, {sequence: number; confirmed?: string}>();
   let opening: AbortController | undefined;
   let refreshing: AbortController | undefined;
   let listRequest = 0;
@@ -89,6 +100,15 @@ export function createSessionActions(opts: SessionActionsOpts) {
     refreshing = undefined;
   }
 
+  // Keep history and branch changes from late snapshots, but never borrow
+  // the active model of a different session when switching back.
+  function preserveSessionModel(session: SessionInfo, atRead: number) {
+    if ((modelRevisions.get(session.id) ?? 0) <= atRead && !modelWrites.has(session.id)) return;
+    const active = activeSessionSignal.peek();
+    const latest = active?.id === session.id ? active : sessionsSignal.peek().find(item => item.id === session.id);
+    if (latest) session.profile_id = latest.profile_id;
+  }
+
   // True = opened, false = read failed, undefined = superseded.
   async function selectSession(sessionId: string, characterId?: string): Promise<boolean | undefined> {
     const current = captureCharacterContext();
@@ -102,9 +122,11 @@ export function createSessionActions(opts: SessionActionsOpts) {
     const request = new AbortController();
     opening = request;
     openingSessionSignal.value = sessionId;
+    const modelAtRead = modelRevision;
     try {
       const detail = await api.getSession(sessionId, undefined, undefined, request.signal);
       if (!current() || request !== opening) return;
+      preserveSessionModel(detail.session, modelAtRead);
       if (detail.session.id !== sessionId || !applySessionDetailToStore(detail)) {
         statusNoticeSignal.value = "对话不属于当前角色，请重新选择。";
         return false;
@@ -130,6 +152,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
     const current = captureCharacterContext(sessionId);
     if (!current()) return;
     const request = ++refresh;
+    const modelAtRead = modelRevision;
     const latest = () => current() && request === refresh;
     refreshing?.abort();
     const read = new AbortController();
@@ -137,6 +160,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
     try {
       const detail = await api.getSession(sessionId, undefined, loadedHistory(sessionId), read.signal);
       if (!latest()) return;
+      preserveSessionModel(detail.session, modelAtRead);
       const previousNote = activeSessionSignal.peek()?.author_note || "";
       if (detail.session.id !== sessionId || !applySessionDetailToStore(detail)) return;
       if (previousNote !== (detail.session.author_note || "")) onAuthorNoteLoaded(detail.session.author_note || "");
@@ -145,6 +169,53 @@ export function createSessionActions(opts: SessionActionsOpts) {
       if (latest()) statusNoticeSignal.value = uiError("刷新对话失败，请重试。", e);
     } finally {
       if (refreshing === read) refreshing = undefined;
+    }
+  }
+
+  async function verifyModelAccess() {
+    if (opts.verifyModelAccess && !await opts.verifyModelAccess()) {
+      throw new DOMException("未确认完整控制权限，无法更改模型。", "NotAllowedError");
+    }
+  }
+
+  async function setSessionModel(sessionId: string, profileId: string) {
+    const current = captureCharacterContext(sessionId);
+    const sameCharacter = captureCharacterContext();
+    const access = configAccessRevision;
+    if (!current() || openingSessionSignal.peek()) return;
+    const queue = modelWrites.get(sessionId) ?? {sequence: 0};
+    modelWrites.set(sessionId, queue);
+    const request = ++queue.sequence;
+    const valid = () => sameCharacter() && access === configAccessRevision;
+    const write = enqueueConfigWrite(async () => {
+      if (!current() || !valid()) return;
+      const detail = await api.patchSession(sessionId, {profile_id: profileId});
+      if (!valid()) return;
+      if (detail.session?.id !== sessionId) throw new Error("切换模型时对话已变更");
+      queue.confirmed = profileId;
+    }, verifyModelAccess);
+    try {
+      await write;
+    } finally {
+      if (request === queue.sequence) {
+        modelWrites.delete(sessionId);
+        // Only publish when the newest request settles. If it failed, show
+        // the last successful write, never a PATCH's stale history snapshot.
+        const confirmed = queue.confirmed;
+        if (valid() && confirmed !== undefined) {
+          modelRevisions.set(sessionId, ++modelRevision);
+          const active = activeSessionSignal.peek();
+          if (active?.id === sessionId) {
+            batch(() => {
+              activeSessionSignal.value = {...active, profile_id: confirmed};
+              syncCurrentSummary();
+            });
+          } else {
+            sessionsSignal.value = sessionsSignal.peek().map(item =>
+              item.id === sessionId ? {...item, profile_id: confirmed} : item);
+          }
+        }
+      }
     }
   }
 
@@ -189,6 +260,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
     const current = captureCharacterContext();
     if (!current()) return;
     const request = ++listRequest;
+    const modelAtRead = modelRevision;
     const selected = selection;
     try {
       const sl = await api.listSessions();
@@ -196,6 +268,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
       // Recycled sessions are absent too. Only a confirmed permanent deletion clears a draft.
       if (sl.sessions.some(item => item.character_id && item.character_id !== activeCharacterSignal.peek()?.id)) return;
       const cur = activeSessionSignal.peek();
+      for (const item of sl.sessions) preserveSessionModel(item, modelAtRead);
       const activeSummary = !switchIfDeleted && cur ? sessionsSignal.peek().find(item => item.id === cur.id) : undefined;
       sessionsSignal.value = activeSummary && !sl.sessions.some(s => s.id === activeSummary.id)
         ? [activeSummary, ...sl.sessions] : sl.sessions;
@@ -307,6 +380,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
     const detach = usingDraft && draft === composerDraft.peek();
     batch(() => {
       admissionPendingSignal.value = true;
+      clearTurnWaiting();
       prepareReplyAudio();
       clearReplyFailure();
       streamingTurnIdSignal.value = null;
@@ -390,6 +464,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
 
   async function handleAbort(liveBargeIn = false) {
     if (stoppingSignal.peek()) return;
+    clearTurnWaiting();
     if (admitting?.cancelCapture && !admitting.result && admitting.current() && streamingTurnIdSignal.peek() === null) {
       stopMedia();
       admitting.cancelCapture();
@@ -455,6 +530,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
     const request = ++pendingSend;
     prepareReplyAudio();
     clearReplyFailure();
+    clearTurnWaiting();
     streamingTurnIdSignal.value = null;
     isBusySignal.value = true;
     admissionPendingSignal.value = true;
@@ -579,6 +655,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
       if (!current()) return;
       try {
         const sameTimeline = captureCharacterContext(id);
+        const modelAtRead = modelRevision;
         const result = await api.createBranch(id, {
           name, source_branch_id, fork_from_message_id: msgId, is_checkpoint: isCheckpoint, switch_to: !isCheckpoint,
         });
@@ -589,6 +666,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
           await refreshSession(id);
           return;
         }
+        preserveSessionModel(result.session, modelAtRead);
         if (!applySessionDetailToStore(result)) return;
         ++refresh;
         refreshing?.abort();
@@ -655,7 +733,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
       onDelete: (id: string, truncate: boolean) =>
         mutate(id, () => api.deleteMessage(id, truncate), (_, __, index) => {
           const rows = messagesSignal.peek().slice();
-          rows.splice(index, truncate ? rows.length - index : 1);
+          forgetUsage(rows.splice(index, truncate ? rows.length - index : 1));
           messagesSignal.value = rows;
         }, "删除消息失败，请重试。"),
       onRegenerate: handleRegenerate,
@@ -666,7 +744,7 @@ export function createSessionActions(opts: SessionActionsOpts) {
   }
 
   return {
-    createSession, selectSession, refreshSession, cancelSessionReads, syncSessionsList, messageActions,
+    createSession, selectSession, refreshSession, setSessionModel, verifyModelAccess, cancelSessionReads, syncSessionsList, messageActions,
     handleSend, retrySend, restoreFailedSend, handleAbort, handleRegenerate, handleSynthesize, handleReplayAudio, handleBranchFrom,
   };
 }

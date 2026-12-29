@@ -1,12 +1,13 @@
 import { useRef } from "preact/hooks";
 import { uiError } from "../../utils/uiError";
 import { conversationTarget } from "../../utils/modelSetup";
-import type { PresetDetail, PresetSummary, SessionInfo } from "../../types";
+import type { PresetDetail, PresetSummary, ProviderModelItem, SessionInfo } from "../../types";
 import { api } from "../../services/api";
 import { characterAssetUrl } from "../../services/apiAssets";
 import { activeCharacterSignal, captureCharacterContext } from "../../state/appStore";
 import { AppleSelect } from "../AppleSelect";
 import { TermTip } from "../TermTip";
+import { presetRevision } from "../context/useContextPreview";
 import { ConfirmDeleteButton, type SettingsTabContextProps } from "./SettingsShared";
 
 // Translate only the original marker labels, leaving saved preset data intact.
@@ -15,6 +16,74 @@ const markerLabels = new Map([
   ["角色卡设定（{{char}}）", "角色档案（{{char}}）"],
   ["按需触发世界书 & 相关记忆", "按需触发的世界设定与相关记忆"],
 ]);
+
+function parameterHint(protocol?: string, model?: ProviderModelItem, dialect?: string) {
+  if (!protocol) return "尚未选择可用模型，连接后可查看当前协议使用的参数。";
+  const caps = model?.capabilities;
+  const mode = model?.thinking_mode ?? "auto";
+  const required = caps?.thinking === "required";
+  const unsupported = caps?.thinking === "unsupported";
+  const effort = model?.reasoning_effort?.trim().toLowerCase();
+  const efforts = caps?.supported_efforts ?? model?.supported_efforts;
+  const useEffort = !!effort && effort !== "none" && (!efforts || efforts.includes(effort));
+  const thinking = required || (!unsupported && (mode === "native_on" || (mode === "auto" && useEffort)));
+  const reasoning = required ? "当前模型强制思考，无法关闭。"
+    : unsupported ? "当前模型不支持原生思考。"
+    : thinking ? "已开启原生思考。"
+    : mode === "auto" && effort !== "none" ? "自动推理模式下，是否思考及采样限制由模型和服务端配置决定。"
+    : "未启用原生思考。";
+  const ignored = new Set(caps?.ignored_parameters);
+  const forced = {...caps?.forced_parameters};
+  const samplingKeys = ["temperature","top_p","frequency_penalty","presence_penalty"];
+  const modelId = model?.id ?? "";
+  const kimi = dialect === "kimi" || /(?:^|\/)kimi-/i.test(modelId);
+  const fixedKimiSampling = kimi && samplingKeys.every(key => ignored.has(key) || Object.hasOwn(forced, key));
+  let description: string;
+  let known = true;
+  switch (protocol) {
+    case "openai_compat":
+      description = "OpenAI 兼容协议按模型能力发送最长回复和采样参数。";
+      if (thinking && (dialect === "openai" || /(?:^|\/)gpt-5(?:[.-]|$)/i.test(modelId))) {
+        for (const key of samplingKeys) ignored.add(key);
+        ignored.add("stop");
+      } else if (thinking && dialect === "deepseek") {
+        ignored.add("temperature").add("presence_penalty").add("frequency_penalty");
+      } else if (thinking && dialect === "xai") {
+        ignored.add("presence_penalty").add("frequency_penalty").add("stop");
+      } else if (dialect === "kimi" && thinking && caps?.thinking_control === "thinking_toggle") {
+        for (const key of samplingKeys) ignored.add(key);
+      }
+      break;
+    case "openai_responses":
+      description = "OpenAI Responses 使用 max_output_tokens 控制最长回复。";
+      ignored.add("frequency_penalty").add("presence_penalty").add("stop");
+      if (thinking) ignored.add("temperature").add("top_p");
+      break;
+    case "anthropic":
+      description = "Anthropic 使用 max_tokens 控制最长回复。";
+      ignored.add("frequency_penalty").add("presence_penalty").add("top_p");
+      if (thinking) {
+        forced.temperature = 1;
+      } else description += "不思考时 temperature 与 top_p 互斥，默认保留 temperature，移除 top_p。";
+      break;
+    case "gemini":
+      description = "Gemini 通过 generationConfig 发送最长回复和支持的采样参数。";
+      break;
+    default:
+      known = false;
+      description = "自定义协议的发送参数以服务端适配和模型能力为准。";
+  }
+  if (fixedKimiSampling) {
+    description += "当前 Kimi 模型的采样与惩罚参数由厂商锁定。";
+  }
+  const fixed = Object.entries(forced).filter(([key]) => !ignored.has(key));
+  const sampling = samplingKeys
+    .filter(key => !ignored.has(key) && !Object.hasOwn(forced,key));
+  return description + reasoning
+    + (known && sampling.length ? "支持时按设置发送 " + sampling.join("、") + "。" : "")
+    + (ignored.size ? "忽略参数 " + [...ignored].join("、") + "。" : "")
+    + (fixed.length ? "固定参数 " + fixed.map(([key,value]) => key + " = " + value).join("、") + "。" : "");
+}
 
 interface PresetTabProps extends Pick<SettingsTabContextProps, "config" | "updateCfg" | "flashStatus"> {
   session: SessionInfo | null;
@@ -53,7 +122,7 @@ export function PresetTab(props: PresetTabProps) {
   const slotOrder = activePreset?.prompt_order?.[0]?.order || [];
   const hasCacheWarnings = Boolean(activePreset?.cache_lint_warnings?.length);
   const {provider, modelId, unavailable} = conversationTarget(config, session);
-  const thinking = provider?.models?.find(model => model.id === modelId)?.thinking_mode === "native_on";
+  const model = provider?.models?.find(model => model.id === modelId);
   const protocol = unavailable ? undefined : provider?.protocol;
   const retained = ["seed", "top_k", "min_p", "top_a", "repetition_penalty"]
     .filter(key => Object.hasOwn(activePreset?.raw_st_extras ?? {}, key));
@@ -71,6 +140,7 @@ export function PresetTab(props: PresetTabProps) {
     const latest = capturePresetChoice();
     try {
       const saved = await api.savePreset(activePreset.id, activePreset, characterId);
+      presetRevision.value++;
       if (!current()) return;
       if (latest()) { setActivePreset(saved); flashStatus("预设已保存"); }
       await refreshPresets();
@@ -98,6 +168,7 @@ export function PresetTab(props: PresetTabProps) {
                 const latest = beginPresetChoice();
                 try {
                   const imported = await api.importStPresetFile(file, characterId);
+                  presetRevision.value++;
                   if (!current()) return;
                   await Promise.all([refreshPresets(), activatePreset(imported, latest)]);
                   if (latest()) flashStatus(`已导入「${imported.name}」`);
@@ -125,6 +196,7 @@ export function PresetTab(props: PresetTabProps) {
                 const latest = capturePresetChoice();
                 try {
                   const reset = await api.resetPresetOverride(activePreset.id, characterId);
+                  presetRevision.value++;
                   if (!current()) return;
                   if (latest()) { setActivePreset(reset); flashStatus("已恢复默认预设"); }
                   await refreshPresets();
@@ -142,6 +214,7 @@ export function PresetTab(props: PresetTabProps) {
                 const latest = beginPresetChoice();
                 try {
                   await api.deletePreset(activePreset.id, characterId);
+                  presetRevision.value++;
                   if (!current()) return;
                   const list = await refreshPresets();
                   if (!latest()) return;
@@ -192,6 +265,7 @@ export function PresetTab(props: PresetTabProps) {
                   const latest = capturePresetChoice();
                   try {
                     const opt = await api.autoOptimizePresetCache(activePreset.id, characterId);
+                    presetRevision.value++;
                     if (!latest()) return;
                     setActivePreset(opt);
                     flashStatus("已重排至缓存友好顺序");
@@ -255,13 +329,7 @@ export function PresetTab(props: PresetTabProps) {
           <details class="advanced-details">
             <summary class="advanced-summary">哪些参数会发送给模型？</summary>
             <p class="panel-note">
-              {protocol === "openai_compat"
-                ? "OpenAI 兼容协议发送温度、top_p、最长回复，以及已设置的频率和存在惩罚。"
-                : protocol === "anthropic" && thinking
-                  ? "Anthropic 原生思考模式下，温度固定为 1，发送最长回复，跳过 top_p 和两项惩罚。"
-                  : protocol
-                    ? `${protocol === "gemini" ? "Gemini" : "Anthropic"} 发送温度、top_p 和最长回复，跳过频率和存在惩罚。`
-                    : "尚未选择可用模型，连接后可查看当前协议使用的参数。"}
+              {parameterHint(protocol, model, provider?.vendor_dialect || provider?.dialect || provider?.vendor || provider?.template)}
               口语字数上限由本地控制。服务商可能另有限制。
             </p>
             {retained.length > 0 && <p class="panel-note">仅保留供导出，不随预设发送的参数有 {retained.join("、")}。</p>}

@@ -1,4 +1,4 @@
-import { useEffect } from "preact/hooks";
+import { useLayoutEffect } from "preact/hooks";
 import type { RefObject } from "preact";
 
 let nativePopover: boolean | undefined;
@@ -56,9 +56,14 @@ export function positionFallback(el: HTMLElement, trigger: HTMLElement): void {
   const r = trigger.getBoundingClientRect();
   Object.assign(el.style, { position: "fixed", inset: "0 auto auto 0", margin: "0", zIndex: "80" });
   const origin = el.getBoundingClientRect();
-  const left = Math.max(10, Math.min(window.innerWidth - el.offsetWidth - 10, r.left));
+  const style = getComputedStyle(el);
+  const inset = (side: string) => parseFloat(style.getPropertyValue("--menu-safe-" + side)) || 0;
+  const view = window.visualViewport;
+  const minTop = (view?.offsetTop ?? 0) + inset("top") + 12;
+  const maxBottom = (view?.offsetTop ?? 0) + (view?.height ?? window.innerHeight) - inset("bottom") - 12;
+  const left = Math.max(10 + inset("left"), Math.min(window.innerWidth - el.offsetWidth - 10 - inset("right"), r.left));
   const above = r.top - el.offsetHeight - 8;
-  const top = above >= 12 ? above : Math.max(12, Math.min(r.bottom + 8, window.innerHeight - el.offsetHeight - 12));
+  const top = Math.max(minTop, Math.min(above >= minTop ? above : r.bottom + 8, maxBottom - el.offsetHeight));
   el.style.left = `${left - origin.left}px`;
   el.style.top = `${top - origin.top}px`;
 }
@@ -92,15 +97,20 @@ export function closePopoverMenu(
 export function usePopoverMenu(
   triggerRef: RefObject<HTMLButtonElement>,
   menuRef: RefObject<HTMLDivElement>,
-  groupRef: RefObject<HTMLDivElement>
+  groupRef: RefObject<HTMLDivElement>,
+  // A menu mounted on demand can be opened from more than one control.
+  dismissOnClose?: () => void,
 ): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const triggerEl = triggerRef.current;
     const menuEl = menuRef.current;
     const focusgroupEl = groupRef.current;
     if (!triggerEl || !menuEl) return;
 
-    const cleanups = [registerPopoverEscape(menuEl, () => closePopoverMenu(menuEl, triggerEl, false))];
+    const cleanups = [registerPopoverEscape(menuEl, () => {
+      closePopoverMenu(menuEl, triggerEl, false);
+      dismissOnClose?.();
+    })];
     const hasPopover = supportsNativePopover();
     const hasInvoker = hasPopover && "commandForElement" in HTMLButtonElement.prototype;
     const hasFocusGroup = "focusGroup" in HTMLElement.prototype;
@@ -112,18 +122,20 @@ export function usePopoverMenu(
       const setOpen = (open: boolean) => {
         setFallbackOpen(menuEl, open, dock);
         triggerEl.setAttribute("aria-expanded", open ? "true" : "false");
-        if (open) positionFallback(menuEl, triggerEl);
+        if (open && !dismissOnClose) positionFallback(menuEl, triggerEl);
       };
       const onOutside = (e: PointerEvent | FocusEvent) => {
         if (menuEl.classList.contains("is-open") && !menuEl.contains(e.target as Node) && !triggerEl.contains(e.target as Node)) {
           setOpen(false);
+          dismissOnClose?.();
         }
       };
       const onTriggerClick = (e: MouseEvent) => {
         e.preventDefault();
         setOpen(!menuEl.classList.contains("is-open"));
       };
-      triggerEl.addEventListener("click", onTriggerClick);
+      if (dismissOnClose) setOpen(true);
+      else triggerEl.addEventListener("click", onTriggerClick);
       document.addEventListener("pointerdown", onOutside);
       document.addEventListener("focusin", onOutside);
       cleanups.push(() => {
@@ -136,20 +148,23 @@ export function usePopoverMenu(
       const onToggle = () => {
         const isOpen = isPopoverOpen(menuEl);
         triggerEl.setAttribute("aria-expanded", isOpen ? "true" : "false");
-        if (isOpen && !hasAnchorPos) positionFallback(menuEl, triggerEl);
+        if (!isOpen) dismissOnClose?.();
+        else if (!hasAnchorPos && !dismissOnClose) positionFallback(menuEl, triggerEl);
       };
       menuEl.addEventListener("toggle", onToggle);
       cleanups.push(() => menuEl.removeEventListener("toggle", onToggle));
 
-      if (!hasInvoker) {
+      const show = () => (menuEl as HTMLElement & { showPopover: (opts: {source: HTMLElement}) => void })
+        .showPopover({source: triggerEl});
+      if (dismissOnClose) {
+        show();
+      } else if (!hasInvoker) {
         const onClick = (ev: MouseEvent) => {
           ev.preventDefault();
           if (isPopoverOpen(menuEl)) {
             menuEl.hidePopover();
           } else {
-            (menuEl as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }).showPopover({
-              source: triggerEl,
-            });
+            show();
           }
         };
         triggerEl.addEventListener("click", onClick);
@@ -157,12 +172,36 @@ export function usePopoverMenu(
       }
     }
 
+    if (dismissOnClose) {
+      const place = () => {
+        if (!triggerEl.getClientRects().length) return dismissOnClose();
+        if (isPopoverOpen(menuEl)) positionFallback(menuEl, triggerEl);
+      };
+      place();
+      const checked = focusgroupEl?.querySelector<HTMLElement>('[aria-checked="true"]:not(:disabled)');
+      (checked ?? menuEl.querySelector<HTMLElement>("[autofocus]"))?.focus();
+      const observer = new ResizeObserver(place);
+      observer.observe(menuEl);
+      observer.observe(triggerEl);
+      window.addEventListener("resize", place);
+      window.visualViewport?.addEventListener("resize", place);
+      window.visualViewport?.addEventListener("scroll", place);
+      cleanups.push(() => {
+        observer.disconnect();
+        window.removeEventListener("resize", place);
+        window.visualViewport?.removeEventListener("resize", place);
+        window.visualViewport?.removeEventListener("scroll", place);
+        triggerEl.setAttribute("aria-expanded", "false");
+      });
+    }
+
     if (!hasFocusGroup && focusgroupEl) {
       focusgroupEl.setAttribute("role", "menu");
       focusgroupEl.querySelectorAll("button:not([role])").forEach((b) => b.setAttribute("role", "menuitem"));
       const onKeyDown = (event: KeyboardEvent) => {
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-        const items = Array.from(focusgroupEl.querySelectorAll<HTMLButtonElement>("button")).filter((b) => !b.disabled);
+        const items = Array.from(focusgroupEl.querySelectorAll<HTMLButtonElement>("button"))
+          .filter(b => !b.disabled && b.getClientRects().length);
         if (!items.length) return;
         const idx = items.indexOf(document.activeElement as HTMLButtonElement);
         const nextIdx =
@@ -181,5 +220,5 @@ export function usePopoverMenu(
     }
 
     return () => cleanups.forEach((fn) => fn());
-  }, [triggerRef, menuRef, groupRef]);
+  }, [triggerRef, menuRef, groupRef, dismissOnClose]);
 }

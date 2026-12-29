@@ -18,7 +18,7 @@ import type {
   UserConfig,
 } from "../types";
 import { getDesktopApi } from "../utils/desktopBridge";
-import { apiAssets, characterAssetUrl } from "./apiAssets";
+import { apiAssets, characterAssetUrl, enqueueConfigWrite } from "./apiAssets";
 import { requestJson } from "./apiHttp";
 import { livingMemoryApi } from "./apiLivingMemory";
 import type { VisionFrame } from "./apiVision";
@@ -35,14 +35,17 @@ export const playbackClient = globalThis.crypto?.randomUUID?.() ?? Math.random()
 let playbackRevision = 0;
 export function invalidatePlaybackDetail() { playbackRevision++; }
 
-let configWrites = Promise.resolve();
-function patchConfig(payload: Record<string, unknown>, characterId?: string) {
+export { enqueueConfigWrite };
+
+function patchConfig(payload: Record<string, unknown>, characterId?: string, onDispatch?: () => void,
+    verify?: () => Promise<void>) {
   const body = JSON.stringify({...payload, expected_character_id: characterId});
-  const result = configWrites.then(() => requestJson<UserConfig>("/api/config", {
-    method: "PATCH", headers: {"Content-Type": "application/json"}, body,
-  }));
-  configWrites = result.then(() => {}, () => {});
-  return result;
+  return enqueueConfigWrite(() => {
+    onDispatch?.();
+    return requestJson<UserConfig>("/api/config", {
+      method: "PATCH", headers: {"Content-Type": "application/json"}, body,
+    });
+  }, verify);
 }
 
 export interface LogSource { id: string; name: string; recent_errors: number; exists?: boolean; last_updated?: string }
@@ -418,8 +421,5 @@ export const api = {
     ),
 
   ...apiAssets,
-  switchActiveCharacter: async (characterId: string) => {
-    await configWrites;
-    return apiAssets.switchActiveCharacter(characterId);
-  },
+  switchActiveCharacter: (characterId: string) => enqueueConfigWrite(() => apiAssets.switchActiveCharacter(characterId)),
 };

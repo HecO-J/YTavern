@@ -315,9 +315,18 @@ class _LiveReply:
     start: dict
     thought: list[str] = field(default_factory=list)
     content: list[str] = field(default_factory=list)
+    waiting_phase: str = ""
+    waiting_elapsed_ms: int = 0
+    usage: dict[str, int] | None = None
+    usage_incomplete: bool = False
 
     def snapshot(self) -> dict:
-        return {**self.start, "thought_text": "".join(self.thought), "display_text": "".join(self.content)}
+        state = {**self.start, "thought_text": "".join(self.thought), "display_text": "".join(self.content)}
+        if self.waiting_phase:
+            state.update(waiting_phase=self.waiting_phase, waiting_elapsed_ms=self.waiting_elapsed_ms)
+        if self.usage is not None:
+            state.update(usage=dict(self.usage), usage_incomplete=self.usage_incomplete)
+        return state
 
 
 class SessionEventBroker:
@@ -371,7 +380,15 @@ class SessionEventBroker:
         if kind == "turn_started":
             self._live[session_id] = _LiveReply(payload)
         elif live and payload.get("turn_id") == live.start.get("turn_id"):
-            if kind in _DELTAS:
+            if kind == "turn_status" and not live.thought and not live.content:
+                live.waiting_phase = payload["phase"]
+                live.waiting_elapsed_ms = payload.get("elapsed_ms", 0)
+            elif kind == "usage" and isinstance(payload.get("usage"), dict):
+                live.usage = dict(payload["usage"])
+                live.usage_incomplete = payload.get("usage_incomplete", False)
+            elif kind in _DELTAS:
+                live.waiting_phase = ""
+                live.waiting_elapsed_ms = 0
                 parts = live.thought if kind == "thought_delta" else live.content
                 parts.append(payload["delta"])
             elif kind in {"turn_completed", "turn_error", "turn_skipped", "turn_aborted", "message_truncated"}:

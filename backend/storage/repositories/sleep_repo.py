@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from contextlib import contextmanager
+from itertools import groupby
 import json
 import sqlite3
 import threading
 from typing import TYPE_CHECKING
 
+from backend.storage.history import VISIBLE_SWIPE_ID
 from backend.storage.repositories.playback import has_pending_playback
 from backend.storage.repositories.library_schema import library_revision
 from backend.storage.repositories.promise_delivery import PRIMARY_PROMISE_SCOPE, consolidate_promises
@@ -119,10 +121,10 @@ def _sources(conn, snap, ids):
 
 
 def _source_messages(conn, character, ids, session="", branch="", end=-1):
-    return {row["id"]: row for row in _rows(conn, """
+    return {row["id"]: row for row in _rows(conn, f"""
         SELECT m.id,m.session_id,m.branch_id,m.seq,m.role,m.created_at,w.id AS swipe_id,
                w.display_text,w.raw_content,w.attachments_json
-        FROM messages m JOIN swipes w ON w.message_id=m.id AND w.swipe_index=m.active_swipe_index
+        FROM messages m JOIN swipes w ON w.id={VISIBLE_SWIPE_ID}
         JOIN sessions s ON m.session_id=s.id
         WHERE s.character_id=? AND m.is_hidden=0 AND (m.session_id<>? OR m.branch_id<>? OR m.seq<=?)
           AND m.id IN (SELECT value FROM json_each(?))
@@ -188,13 +190,20 @@ def _state(conn, char, session, branch):
 
 
 def iter_sleep_messages(conn, session, branch, start, end=2**63 - 1):
-    """Stream only eligible rows. The scheduler stops after its first complete window."""
-    rows = conn.execute("""SELECT m.id,m.seq,m.role,m.source,m.created_at,m.active_swipe_index,
+    """A missing visible swipe blocks its entire sequence and everything after it."""
+    rows = conn.execute(f"""SELECT m.id,m.seq,m.role,m.source,m.created_at,s.swipe_index AS active_swipe_index,
         s.id AS swipe_id,s.display_text,s.raw_content,s.attachments_json
-        FROM messages m JOIN swipes s ON s.message_id=m.id AND s.swipe_index=m.active_swipe_index
-        WHERE m.session_id=? AND m.branch_id=? AND m.is_hidden=0 AND m.role IN ('user','assistant')
-        AND m.seq>? AND m.seq<=? ORDER BY m.seq""", (session, branch, start, end))
-    return (dict(row) for row in rows)
+        FROM messages m LEFT JOIN swipes s ON s.id={VISIBLE_SWIPE_ID}
+        WHERE m.session_id=? AND m.branch_id=? AND m.is_hidden=0
+        AND m.seq>? AND m.seq<=? ORDER BY m.seq,m.id""", (session, branch, start, end))
+    for _, sequence in groupby(rows, key=lambda row: row["seq"]):
+        pending = []
+        for row in sequence:
+            if row["swipe_id"] is None:
+                return
+            if row["role"] in ("user", "assistant"):
+                pending.append(dict(row))
+        yield from pending
 
 
 def _fragment(conn, session, branch, start, end):
@@ -270,7 +279,7 @@ class SleepRepository:
                 raise StaleFragment()
             rows = _fragment(conn, session, branch, start, end)
             inputs = [r for r in supplied if r["seq"] > start]
-            if not rows or len(rows) != len(inputs) or any(
+            if not rows or rows[-1]["seq"] != end or len(rows) != len(inputs) or any(
                 any(a[k] != b[k] for k in a.keys() & b.keys()) for a,b in zip(rows, inputs)
             ):
                 raise StaleFragment()

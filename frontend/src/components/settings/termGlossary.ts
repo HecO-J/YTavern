@@ -12,7 +12,23 @@ export const TERM_GLOSSARY = {
   },
   protocol: {
     label: "接口类型",
-    description: "不同模型服务的通信协议格式。大多数兼容中转站与开源服务选择「OpenAI 兼容」，官方 Claude 或 Gemini 选择对应项。",
+    description: "按服务商说明选择。Chat Completions 对应「OpenAI 兼容」，Responses API 对应「OpenAI Responses」。直连 Claude 或 Gemini 的原生接口时选「Anthropic」或「Gemini」。",
+  },
+  openai_responses: {
+    label: "OpenAI Responses API",
+    description: "服务商支持 Responses 时可选这个接口。酒馆每轮从本机带上需要的历史，关闭服务端对话状态存储。服务商仍可能保留安全监控日志。",
+  },
+  vendor_dialect: {
+    label: "厂商方言",
+    description: "同样是开启思考，不同厂商要求的写法可能不同。自定义网关可按网关说明选择对应厂商，不确定时先用「标准兼容」。",
+  },
+  capability_source: {
+    label: "能力来源",
+    description: "「远端拉取」是服务商返回的资料，缺项会参考内置的「厂商规则」。你核实后填入的「手动覆盖」值优先使用。",
+  },
+  connection_test: {
+    label: "测试连接",
+    description: "「快速测连」只检查能否接通，模型允许时会关闭思考。「按当前配置实测」会带上已保存的思考设置。两种测试都可能收费，实际聊天耗时还会随思考深度变化。",
   },
   base_url: {
     label: "接口地址",
@@ -67,6 +83,14 @@ export const TERM_GLOSSARY = {
   memory_archive: {
     label: "整理旧对话",
     description: "当对话轮数变长时，将较早的聊天内容提炼为简短摘要保存，既减少模型用量，也让角色能够记住更久以前的往事。",
+  },
+  watermark: {
+    label: "高低水位分段封窗",
+    description: "原话长度或轮数达到上限的 85% 时，后台开始分批整理较早的问答，目标是让两项都回到 65% 以内。这样能少改动每轮开头的内容，方便服务商复用缓存。原记录会保留。",
+  },
+  summary_budget: {
+    label: "后台记忆整理预算",
+    description: "单独限制后台每次整理时发给摘要模型的内容，默认 32K。聊天切到 1M 时，这项预算不会跟着增加。分批整理可能产生多次费用。",
   },
   recall_mode: {
     label: "回忆方式",

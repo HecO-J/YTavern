@@ -1,4 +1,5 @@
 import type { PromptInspectResponse, RetrievalCandidate } from "./chat";
+export type { ContextBudgetSummary } from "./chat";
 
 export type NodeType = "source" | "sink" | "score" | "limit" | "kind" | "category";
 export interface RecallNode {
@@ -14,6 +15,8 @@ export interface ContextDraft {
   max_window_tokens: number;
   max_window_turns: number;
   recall_flow: RecallFlow;
+  window_strategy?: "legacy_half" | "watermark";
+  summarizer_max_context_tokens?: number;
 }
 
 export interface RecallTrace {

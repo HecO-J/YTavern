@@ -23,7 +23,7 @@ import { useWorkspaceBootstrap } from "./hooks/useWorkspaceBootstrap";
 import type { VisionFrame } from "./services/apiVision";
 import { stageListeningState, useAvatarStage, useNarrowViewport } from "./hooks/useAvatarStage";
 import { useTavernAudio } from "./hooks/useTavernAudio";
-import { createSessionActions } from "./hooks/useSessionActions";
+import { createSessionActions, ModelActionsContext } from "./hooks/useSessionActions";
 import { DEFAULT_APPEARANCE, currentScene, selectedWallpaper } from "./utils/appearance";
 import { needsConversationSetup, needsModelKey } from "./utils/modelSetup";
 import { useVisibleViewport } from "./hooks/useVisibleViewport";
@@ -37,7 +37,7 @@ import { composerDraft, draftStorageWarning, updateComposerDraft } from "./state
 import {
   activeCharacterSignal, activeSegmentSignal, activeSessionSignal, avatarManifestsSignal,
   branchesSignal, captureCharacterContext, characterDisplayName, characterGeneration, openingSessionSignal,
-  configSignal, healthSignal, isBusySignal, isSpeakingSignal, pendingSpeechSignal, isSingingSignal,
+  configAccessRevision, configAccessSignal, configAccessUnverified, configSignal, healthSignal, isBusySignal, isSpeakingSignal, pendingSpeechSignal, isSingingSignal,
   mascotStateHintSignal, messagesSignal, normalizeQuickReplies, patchCurrentConfig, patchVisualConfigOptimistic,
   sessionsSignal, statusNoticeSignal, streamingMsgIdSignal, switchingCharacterSignal, themesSignal, timelineGeneration,
 } from "./state/appStore";
@@ -62,7 +62,8 @@ export function App() {
   useVisibleViewport();
   const [authorNoteOpen, setAuthorNoteOpen] = useState(false);
   const [authorNoteDraft, setAuthorNoteDraft] = useState("");
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorAccess, setInspectorAccess] = useState<number | null>(null);
+  const setInspectorOpen = useCallback((open: boolean) => setInspectorAccess(open ? configAccessRevision : null), []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("interface");
   const leaveGuard = useRef<((proceed: () => void) => void) | null>(null);
@@ -82,6 +83,10 @@ export function App() {
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const remote = useRemoteLock();
   const { remoteSession, remoteLocked, lockRemote, isRemote, canManageHistory, mobileRemote } = remote;
+  const accessRevision = configAccessSignal.value;
+  useLayoutEffect(() => {
+    if (inspectorAccess !== accessRevision) setInspectorOpen(false);
+  }, [inspectorAccess, accessRevision]);
   const isMiniMode = useDesktopMode();
   const { portrait3dLayout, setPortrait3dLayout, effectiveLayoutMode, resolvedMode, toggleLayoutMode } =
     useDeviceLayout(isMiniMode, mobileRemote.isRemoteOrMobile);
@@ -153,13 +158,14 @@ export function App() {
   const captureVision = useRef<() => Promise<VisionFrame[]>>(async () => []);
   const actions = useMemo(() => createSessionActions({
     audioPlayer, stopAllMedia,
+    verifyModelAccess: remote.verifyModelAccess,
     captureVision: () => captureVision.current(),
     isLiveCall: () => liveCall.current,
     onAuthorNoteLoaded: setAuthorNoteDraft,
     onModelSetup: () => { setSettingsTab("model"); setSettingsOpen(true); },
     onVoiceSetup: () => { setSettingsTab("voice"); setSettingsOpen(true); },
     onAwaitingReply: waiting => avatarAdapterRef.current?.onAwaitingReply?.(waiting),
-  }), [audioPlayer, avatarAdapterRef, stopAllMedia]);
+  }), [audioPlayer, avatarAdapterRef, stopAllMedia, remote.verifyModelAccess]);
   useEffect(() => actions.cancelSessionReads, [actions]);
 
   const workspace = useWorkspaceBootstrap({
@@ -320,6 +326,7 @@ export function App() {
   const isStaticPortrait = showCutoutLayer && effectiveAdapterId === "portrait_2d";
 
   return (
+    <ModelActionsContext.Provider value={canManageHistory ? actions : null}>
     <div
       class="app-shell"
       data-illustrated={Boolean(wallpaperUrl)}
@@ -388,9 +395,9 @@ export function App() {
             ))}
           </div>
         )}
-        {workspaceError && <div class="top-banner-warn">
-          {!!messages.length && <><span role="alert">{workspaceError}</span>
-            <button type="button" onClick={retryHistory}>重试</button></>}
+        {workspaceError && <div class="top-banner-warn" role="alert">
+          <span>{workspaceError}</span>
+          <button type="button" onClick={retryHistory}>重试</button>
           <button type="button" onClick={openDiagnostics}>查看日志</button>
         </div>}
         {!isRemote && !remoteLocked && !isMiniMode && !workspaceError && !showAsciiPathWarn && !switchTarget && !extrasFailed.length
@@ -431,7 +438,8 @@ export function App() {
             onOpen={() => { setSettingsTab("model"); setSettingsOpen(true); }} />
         )}
 
-        {effectiveLayoutMode === "galgame" ? (
+        {/* The banner owns recovery while there is no history to display. */}
+        {workspaceError && !messages.length ? <div class="chat-scroll" aria-hidden="true" /> : effectiveLayoutMode === "galgame" ? (
           <GalgameStageView key={`galgame-${scope}`} {...messageProps} onExitGalgame={toggleLayoutMode} />
         ) : (
           <MessageList key={scope} {...messageProps} autoCollapseThought={ts?.auto_collapse_thought ?? true} />
@@ -466,8 +474,9 @@ export function App() {
           quickReplies={quickReplies}
           onRetrySend={actions.retrySend}
           onRestoreSend={actions.restoreFailedSend}
-          activeModelId={modelUnavailable ? "重新选择模型" : modelId || ""}
-          needsModelKey={!modelUnavailable && needsModelKey(provider)}
+          activeModelId={canManageHistory && modelUnavailable ? "重新选择模型" : modelId || ""}
+          needsModelKey={canManageHistory && needsModelKey(provider)}
+          onSetSessionModel={canManageHistory && remoteSession.authenticated ? actions.setSessionModel : undefined}
           authorNoteOpen={authorNoteOpen}
           authorNoteDraft={authorNoteDraft}
           hasAuthorNote={Boolean(activeSession?.author_note)}
@@ -507,7 +516,7 @@ export function App() {
             }
           }}
           onToggleAuthorNote={() => setAuthorNoteOpen(!authorNoteOpen)}
-          onOpenInspector={() => setInspectorOpen(true)}
+          onOpenInspector={() => { if (accessRevision === configAccessRevision) setInspectorOpen(true); }}
           onToggleAutoPlayTts={async (nextVal) => {
             if (!config) return;
             try {
@@ -525,8 +534,8 @@ export function App() {
         />
       </main>
 
-      {inspectorOpen && activeSession && (
-        <PromptInspectorModal open sessionId={activeSession.id} onClose={() => setInspectorOpen(false)} />
+      {inspectorAccess === accessRevision && remoteSession.authenticated && !configAccessUnverified.value && activeSession && (
+        <PromptInspectorModal open sessionId={activeSession.id} includeMessages={canManageHistory} onClose={() => setInspectorOpen(false)} />
       )}
 
       {activeSession && activeMemorySource &&
@@ -632,5 +641,6 @@ export function App() {
         />
       )}
     </div>
+    </ModelActionsContext.Provider>
   );
 }

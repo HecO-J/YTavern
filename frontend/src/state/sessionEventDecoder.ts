@@ -1,4 +1,10 @@
-import type { SessionEvent } from "../types/sessionEvents";
+import type { SessionEvent as BaseSessionEvent, TurnStatus } from "../types/sessionEvents";
+import type { Usage } from "../types/chat";
+
+type Completed = Extract<BaseSessionEvent, {type: "turn_completed"}>;
+type UsageEvent = Pick<Completed, "turn_id" | "message_id" | "branch_id" | "epoch" | "playback_client" | "usage">
+  & Partial<Usage> & {type: "usage"; swipe_id: string};
+export type SessionEvent = Exclude<BaseSessionEvent, Completed> | (Completed & Partial<Usage>) | UsageEvent;
 
 type Packet = Record<string, unknown>;
 type Check = (value: unknown) => boolean;
@@ -14,6 +20,8 @@ const indices = (v: unknown) => Array.isArray(v) && v.every(index);
 const audio = (v: unknown) => string(v) && v.startsWith("/api/audio/");
 const optional = (v: unknown, check: Check) => v === undefined || check(v);
 const nullableString = (v: unknown) => v === null || string(v);
+const waitingPhase = (v: unknown): v is TurnStatus["phase"] =>
+  v === "waiting_headers" || v === "waiting_first_token" || v === "queued" || v === "reasoning";
 
 function envelope(p: Packet) {
   return optional(p.turn_id, index) && optional(p.epoch, index) && optional(p.branch_id, string)
@@ -23,6 +31,7 @@ function envelope(p: Packet) {
 function start(p: Packet) {
   return positive(p.turn_id) && id(p.message_id) && optional(p.source, string)
     && optional(p.tts_expected, boolean) && optional(p.track_playback, boolean)
+    && optional(p.waiting_phase, waitingPhase) && optional(p.waiting_elapsed_ms, index)
     && optional(p.thought_text, string) && optional(p.display_text, string);
 }
 
@@ -73,13 +82,17 @@ function song(p: Packet) {
       Array.isArray(pair) && pair.length === 2 && pair.every(number)));
 }
 
+function usage(v: unknown) {
+  return record(v) && optional(v.prompt_tokens, index) && optional(v.cached_tokens, index)
+    && optional(v.completion_tokens, index) && optional(v.cache_write_tokens, index) && optional(v.reasoning_tokens, index);
+}
+
 function completed(p: Packet) {
   return positive(p.turn_id) && optional(p.cancelled, boolean) && optional(p.singing_notice, string)
     && optional(p.last_voice_seg_idx, index) && optional(p.speech_plan, indices)
     && optional(p.display_text, string) && optional(p.thought_text, string) && optional(p.raw_content, string)
     && optional(p.reply_status, s => s === "stopped" || s === "interrupted" || s === "failed" || s === "retry_failed")
-    && optional(p.usage, v => record(v) && optional(v.prompt_tokens, index) && optional(v.cached_tokens, index)
-      && optional(v.completion_tokens, index));
+    && optional(p.usage, usage);
 }
 
 const validators: Record<SessionEvent["type"], (p: Packet) => boolean> = {
@@ -92,6 +105,10 @@ const validators: Record<SessionEvent["type"], (p: Packet) => boolean> = {
   memory_sleep_paused: p => string(p.notice),
   plugins_changed: p => optional(p.active_character_id, string),
   turn_started: start,
+  usage: p => positive(p.turn_id) && id(p.swipe_id) && usage(p) && optional(p.usage, usage)
+    && (p.usage !== undefined || p.cache_write_tokens !== undefined || p.reasoning_tokens !== undefined
+      || p.prompt_tokens !== undefined || p.completion_tokens !== undefined || p.cached_tokens !== undefined),
+  turn_status: p => positive(p.turn_id) && waitingPhase(p.phase) && optional(p.elapsed_ms, index),
   reading_started: p => positive(p.turn_id) && id(p.playback_client),
   speech_plan: p => positive(p.turn_id) && indices(p.segments),
   thought_delta: p => positive(p.turn_id) && string(p.delta),
@@ -105,11 +122,12 @@ const validators: Record<SessionEvent["type"], (p: Packet) => boolean> = {
   segment_ready: p => segmentAudio(p) && id(p.swipe_id),
   message_truncated: p => positive(p.turn_id) && id(p.message_id) && id(p.swipe_id)
     && (index(p.last_completed_seg_idx) || p.last_completed_seg_idx === -1) && string(p.display_text) && string(p.raw_content),
-  turn_completed: completed,
+  turn_completed: p => completed(p) && usage(p),
   turn_skipped: completed,
   turn_aborted: p => optional(p.keep_generated, boolean),
   tts_error: p => optional(p.seg_idx, index) && optional(p.code, string),
-  turn_error: p => completed(p) && optional(p.code, string) && optional(p.notice, string) && optional(p.retry_swipe_id, nullableString),
+  turn_error: p => completed(p) && optional(p.code, string) && optional(p.notice, string) && optional(p.retry_swipe_id, nullableString)
+    && optional(p.phase, string) && optional(p.retryable, boolean) && optional(p.finish_reason, string),
 };
 
 function knownType(v: unknown): v is SessionEvent["type"] {
@@ -138,6 +156,14 @@ export function terminalEnvelope(value: unknown, branch?: string | null) {
   }
 }
 
+const SAFE_ERROR_CODES = new Set([
+  "timeout", "reasoning_timeout", "reasoning_limit", "credential", "billing", "model", "limit",
+  "blocked", "empty", "interrupted", "protocol", "vision", "context_budget", "network", "unknown",
+  "connection", "context", "format", "storage_busy", "preset_rule", "world_rule", "key_missing",
+  "selection", "catalog_size", "unsupported_tool", "request", "memory_updated", "storage",
+]);
+const SAFE_ERROR_PHASES = new Set(["connect", "headers", "first_token", "stream", "tail"]);
+
 // Never serialize an arbitrary error name, payload, stack, URL or message.
 export function eventErrorContext(value: unknown, error: unknown) {
   const p = record(value) ? value : {};
@@ -145,6 +171,8 @@ export function eventErrorContext(value: unknown, error: unknown) {
   const name = error instanceof Error ? error.name : "";
   return {
     type: knownType(p.type) ? p.type : "unknown",
+    code: string(p.code) && SAFE_ERROR_CODES.has(p.code) ? p.code : undefined,
+    phase: string(p.phase) && (waitingPhase(p.phase) || SAFE_ERROR_PHASES.has(p.phase)) ? p.phase : undefined,
     error: ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "AbortError", "InvalidStateError"].includes(name)
       ? name : "Error",
     turn_id: index(data.turn_id) ? data.turn_id : undefined,

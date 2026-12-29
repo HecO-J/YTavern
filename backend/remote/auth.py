@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from backend.core.local_data import LocalDataError, read_document, write_document
+from backend.core.model_selection import ModelLabelFilter
 from backend.core.paths import REMOTE_DEVICES_FILE, SECRETS_FILE
-from backend.core.security import edit_secrets
+from backend.core.security import edit_secrets, load_secrets
 from backend.remote.models import PairingTicket, PermissionLevel, RemoteDevice
 
 REMOTE_TOKEN_COOKIE = "tavern_remote_token"
@@ -30,8 +31,6 @@ _LAST_SEEN_THROTTLE_SECONDS = 60.0
 _MAX_CONFIG_PATCH_BYTES = 1024 * 1024
 
 _CHAT_ONLY_CONFIG_KEYS = frozenset({
-    "active_provider_id",
-    "active_model_id",
     "active_preset_id",
     "active_character_id",
     "expected_character_id",
@@ -410,6 +409,45 @@ def _is_chat_only_config_keys(body_keys: set[str]) -> bool:
     return True
 
 
+_CAPABILITY_LABELS = {
+    "vision": ("supported", "unsupported", "unknown"),
+    "thinking": ("optional", "required", "unsupported", "unknown"),
+    "cache": ("automatic", "explicit", "none", "unknown"),
+    "long_context_mode": ("standard", "native_1m", "gateway_beta"),
+}
+_CAPABILITY_CHOICES = {
+    "supported_modes": ("auto", "native_on", "native_off", "tag_fallback"),
+    "supported_efforts": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+}
+_TOKEN_LIMITS = ("context_window", "input_token_limit", "output_token_limit")
+
+
+def _public_limits(row: dict, fields: tuple[str, ...]) -> dict:
+    return {k: row[k] for k in fields if type(row.get(k)) is int and 0 < row[k] < 2**53}
+
+
+def _chat_model_summary(model: dict, labels: ModelLabelFilter) -> dict:
+    # Catalogue data is untrusted. Only protocol vocabulary and scalar limits
+    # may cross this boundary, never arbitrary dictionaries or vendor strings.
+    visible = {"id": model["id"]}
+    if labels.allows(model.get("name")):
+        visible["name"] = model["name"]
+    visible.update({k: model[k] for k in ("enabled", "supports_vision", "vision_override")
+                    if type(model.get(k)) is bool})
+    visible.update(_public_limits(model, (*_TOKEN_LIMITS, "context_window_override")))
+    caps = model.get("capabilities")
+    if isinstance(caps, dict):
+        safe = _public_limits(caps, _TOKEN_LIMITS)
+        for key, values in _CAPABILITY_LABELS.items():
+            if caps.get(key) in values:
+                safe[key] = caps[key]
+        for key, choices in _CAPABILITY_CHOICES.items():
+            if isinstance(caps.get(key), list):
+                safe[key] = list(dict.fromkeys(v for v in caps[key] if v in choices))
+        visible["capabilities"] = safe
+    return visible
+
+
 def remote_settings_view(cfg: dict, *, full_control: bool) -> dict:
     """Apply the same capability boundary to both reads and PATCH responses."""
     # Remote network configuration and installed engine paths are PC-only.
@@ -423,20 +461,40 @@ def remote_settings_view(cfg: dict, *, full_control: bool) -> dict:
     if full_control:
         return cfg
     view = {key: cfg[key] for key in _CHAT_ONLY_CONFIG_KEYS if key in cfg}
-    for key in ("version", "storage_warning", "summarizer_provider_id", "summarizer_model_id"):
+    revision = cfg.get("providers_revision")
+    if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{16}", revision):
+        view["providers_revision"] = revision
+    for key in ("version", "storage_warning"):
         if key in cfg:
             view[key] = cfg[key]
     view["memory_settings"] = {k: v for k, v in cfg.get("memory_settings", {}).items() if k != "summarizer_prompt"}
-    view["vision_settings"] = {k: v for k, v in cfg.get("vision_settings", {}).items()
-                               if k in ("vision_provider_id", "vision_model_id")}
+    view["vision_settings"] = {}
     view["providers"] = []
+    # Older saved catalogues may predate the fetch filter. Check both labels and
+    # references independently here, including in a PATCH response.
+    try:
+        stored = load_secrets()
+    except LocalDataError as exc:
+        view.setdefault("storage_warning", str(exc))
+        return view
+    labels = ModelLabelFilter(
+        entry["api_key"] for group in ("providers", "profiles") for entry in stored[group].values()
+        if isinstance(entry.get("api_key"), str)
+    )
+    for key in ("active_provider_id", "active_model_id", "summarizer_provider_id", "summarizer_model_id"):
+        if cfg.get(key) == "" or labels.allows(cfg.get(key)):
+            view[key] = cfg[key]
+    view["vision_settings"] = {k: v for k, v in cfg.get("vision_settings", {}).items()
+                               if k in ("vision_provider_id", "vision_model_id") and (v == "" or labels.allows(v))}
     for provider in cfg.get("providers", []):
-        summary = {k: v for k, v in provider.items() if k in ("id", "name", "protocol", "enabled", "requires_key")}
-        summary["models"] = [
-            {k: v for k, v in model.items() if k in ("id", "name", "enabled", "supports_vision", "context_window",
-                                                     "context_window_override")}
-            for model in provider.get("models", [])
-        ]
+        if not labels.allows(provider.get("id")):
+            continue
+        summary = {"id": provider["id"]}
+        summary.update({k: provider[k] for k in ("name", "protocol") if labels.allows(provider.get(k))})
+        summary.update({k: provider[k] for k in ("enabled", "requires_key", "catalog_emptied")
+                        if type(provider.get(k)) is bool})
+        summary["models"] = [_chat_model_summary(model, labels) for model in provider.get("models", [])
+                             if labels.allows(model.get("id"))]
         view["providers"].append(summary)
     return view
 

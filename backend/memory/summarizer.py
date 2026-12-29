@@ -2,6 +2,7 @@
 """异步事件胶囊总结器：单飞保护 + 附件文本感知 + 长对话 Map-Reduce + 分支快照校验。"""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import re
 from typing import Any, Dict, List, Optional
@@ -9,10 +10,14 @@ from typing import Any, Dict, List, Optional
 from backend.attachments.registry import hydrate_message_attachments
 from backend.core.config_manager import DEFAULT_SUMMARIZER_PROMPT
 from backend.core.logging_setup import get_logger
-from backend.core.security import get_profile_api_key, is_local_model_url
-from backend.llm.base import ConnectionProfile, GenerationParams
+from backend.core.security import get_profile_api_key
+from backend.llm.base import GenerationParams
+from backend.llm.failures import model_failure
+from backend.llm.generation import resolve_generation
 from backend.llm.registry import create_llm_adapter
 from backend.memory.manager import MemoryManager
+from backend.prompt.context_budget import without_tools
+from backend.services.connection_resolver import resolve_connection_from_config
 
 _LOGGER = get_logger("memory.summarizer")
 
@@ -61,21 +66,28 @@ async def summarize_block_async(
         if not lines:
             return None
 
-        prof = ConnectionProfile(
-            id=str(profile_dict["id"]),
-            name=str(profile_dict["name"]),
-            provider_type=profile_dict.get("provider_type", "openai_compat"),
-            base_url=profile_dict["base_url"],
-            model_id=profile_dict["model_id"],
-            thinking_mode="native_off",
+        # The job owns its selected destination. Do not reload a newer global
+        # selection after a conversation has been queued for summarization.
+        _, prof = resolve_connection_from_config(
+            {"providers": [profile_dict]}, profile_dict["id"], profile_dict["model_id"],
         )
+        prof = replace(prof, extra_body=without_tools(prof.extra_body))
         api_key = get_profile_api_key(prof.id, base_url=prof.base_url)
-        if not api_key and not is_local_model_url(prof.base_url):
+        if prof.requires_key and not api_key:
             _LOGGER.warning("跳过自动记忆总结：渠道 [%s] 未配置 API Key", prof.id)
             return None
 
         adapter = create_llm_adapter(prof.provider_type)
         sys_prompt = (custom_prompt or "").strip() or DEFAULT_SUMMARIZER_PROMPT
+
+        async def complete(text: str, limit: int) -> dict:
+            params = GenerationParams(temperature=0.2, max_tokens=limit, purpose="summary")
+            params.resolved = resolve_generation(prof, params, purpose="summary")
+            return await adapter.complete_once(
+                prof, api_key,
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": text}],
+                params,
+            )
 
         # 长段落 Map-Reduce 分段归并，不再直接丢弃较早对话行
         if len(lines) > 32:
@@ -83,15 +95,7 @@ async def summarize_block_async(
             chunk_size = 24
             for i in range(0, len(lines), chunk_size):
                 chunk_lines = lines[i : i + chunk_size]
-                res_part = await adapter.complete_once(
-                    prof,
-                    api_key,
-                    [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": "\n".join(chunk_lines)},
-                    ],
-                    GenerationParams(temperature=0.2, max_tokens=360),
-                )
+                res_part = await complete("\n".join(chunk_lines), 360)
                 part_sum, part_kws = _parse_summary_json(res_part.get("content", ""))
                 if part_sum:
                     kw_s = ("[" + ",".join(part_kws) + "]") if part_kws else ""
@@ -100,15 +104,7 @@ async def summarize_block_async(
         else:
             reduce_input = "\n".join(lines)
 
-        res = await adapter.complete_once(
-            prof,
-            api_key,
-            [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": reduce_input},
-            ],
-            GenerationParams(temperature=0.2, max_tokens=420),
-        )
+        res = await complete(reduce_input, 420)
         summary_txt, kws = _parse_summary_json(res.get("content", ""))
         if summary_txt:
             return mm.commit_capsule_if_snapshot_valid(
@@ -116,7 +112,7 @@ async def summarize_block_async(
             )
         return None
     except Exception as exc:
-        _LOGGER.error("事件胶囊异步总结失败 (session=%s, branch=%s): %s", session_id, branch_id, exc)
+        _LOGGER.error("事件胶囊异步总结失败 (session=%s, branch=%s): %s", session_id, branch_id, model_failure(exc).code)
         return None
     finally:
         mm.release_summarize(branch_id)

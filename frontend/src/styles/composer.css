@@ -500,6 +500,11 @@
 
 /* Native Popover 菜单 + 安全降级类 (.is-open) */
 .composer-popover-menu {
+  --menu-safe-top: env(safe-area-inset-top, 0px);
+  --menu-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --menu-safe-left: env(safe-area-inset-left, 0px);
+  --menu-safe-right: env(safe-area-inset-right, 0px);
+  --menu-height: calc(var(--visible-height, 100dvh) - var(--menu-safe-top) - var(--menu-safe-bottom));
   display: none;
   margin: 0;
   padding: 5px;
@@ -518,7 +523,8 @@
 }
 
 @supports (position-area: block-start) {
-  [popover].composer-popover-menu:has(> [focusgroup~="menu"]) {
+  /* The model menu is measured against whichever of its two triggers opened it. */
+  [popover].composer-popover-menu:where(:not(.model-quick-menu)):has(> [focusgroup~="menu"]) {
     position-area: block-start span-inline-end;
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
     inset: auto;
@@ -544,11 +550,11 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  [popover].composer-popover-menu:has(> [focusgroup~="menu"]) {
+  [popover].composer-popover-menu:where(:not(.model-quick-menu)):has(> [focusgroup~="menu"]) {
     translate: 0 4px;
     scale: 0.98;
   }
-  [popover].composer-popover-menu:has(> [focusgroup~="menu"]):popover-open {
+  [popover].composer-popover-menu:where(:not(.model-quick-menu)):has(> [focusgroup~="menu"]):popover-open {
     translate: 0 0;
     scale: 1;
     @starting-style {
@@ -609,6 +615,81 @@
   border: none;
   border-top: 1px solid var(--border-hairline);
   margin: 3px 6px;
+}
+
+#composer-fn-menu, .composer-popover-menu.model-quick-menu {
+  max-height: calc(100vh - 84px);
+  max-height: max(96px, calc(var(--menu-height) - 84px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (min-width: 769px) and (min-height: 521px) {
+  #composer-fn-menu .composer-model-entry { display: none; }
+}
+.composer-popover-menu.model-quick-menu {
+  min-width: 0;
+  width: min(342px, calc(100vw - 24px - var(--menu-safe-left) - var(--menu-safe-right)));
+  padding: 0 10px 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.model-quick-head, .model-quick-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.model-quick-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-menu);
+  padding: 4px 0 0 5px;
+}
+.model-quick-head strong { font-size: 14px; }
+.model-quick-menu p, .model-quick-current { margin: 3px 5px 8px; }
+.model-quick-menu p, .model-quick-info small { color: var(--text-muted); }
+.model-quick-menu p[role="alert"] { color: var(--text-danger); }
+.model-quick-menu button { font-size: inherit; white-space: normal; min-height: 36px; }
+.model-quick-menu > button, .model-quick-head button {
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 8px;
+}
+.model-quick-menu > button { width: 100%; }
+.model-quick-menu button:hover:not(:disabled) { background: var(--accent-soft); }
+.model-quick-menu .model-quick-manage { color: var(--accent-primary); }
+.model-quick-menu .model-quick-list {
+  max-height: 320px;
+  max-height: clamp(90px, calc(var(--menu-height) - 300px), 320px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  padding-block: 3px;
+  border-block: 1px solid var(--border-hairline);
+}
+.model-quick-menu .model-quick-list > button { flex: none; padding-block: 8px; }
+.model-quick-menu button:focus-visible { outline-offset: -2px; }
+.model-quick-list button[aria-checked="true"] { background: var(--accent-soft); }
+.model-quick-list button:is([aria-checked="true"], :hover) .model-quick-info small { color: var(--text-primary); }
+.model-quick-info { display: grid; min-width: 0; gap: 1px; }
+.model-quick-info > :is(.mono, small) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.model-quick-info small { font-size: 12px; }
+.model-quick-labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.model-quick-labels:empty { display: none; }
+.model-quick-labels span {
+  font-size: 12px;
+  line-height: 1.55;
+  padding-inline: 5px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-segment-item);
+}
+.model-quick-actions { margin-block: 8px 2px; }
+.model-quick-actions button { flex: 1; min-width: 0; padding-inline: 4px; }
+@media (pointer: coarse) {
+  .model-quick-menu button, #composer-fn-menu .composer-model-entry { min-height: 42px; }
 }
 
 .corner-model-tag {
@@ -705,6 +786,9 @@
   .author-note-bar { padding-block: 4px; }
 }
 @media (min-width: 380px) and (max-width: 768px) and (min-height: 601px) {
+  .capsule-toolbar:not(:has(.capsule-live-dot, .capsule-stop-btn)) #composer-fn-menu .composer-model-entry {
+    display: none;
+  }
   .capsule-toolbar:not(:has(.capsule-live-dot, .capsule-stop-btn)) .corner-model-tag {
     display: inline-flex;
     max-width: 132px;

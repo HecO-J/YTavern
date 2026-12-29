@@ -2,15 +2,16 @@
 """Google Gemini 原生 REST SSE 适配器（x-goog-api-key 请求头传密、systemInstruction 与思维链分流）。"""
 from __future__ import annotations
 
-import asyncio
-import json
 from typing import Any, AsyncIterator, Dict, List
 
-from backend.llm.failures import model_failure
+import httpx
+
 from backend.llm.base import AdapterCapabilities, ConnectionProfile, GenerationParams, LLMAdapter, StreamChunk
+from backend.llm.contracts import StreamLifecycle
+from backend.llm.endpoints import resolve_endpoint
 from backend.llm.transport import (
-    TagThoughtSplitter, apply_generation_options, build_async_client, format_http_error, iter_sse_data_lines, read_error_prefix,
-    merge_usage_counts, split_system_context,
+    TagThoughtSplitter, adapter_generation, build_async_client, iter_sse_events, merge_usage_counts, open_sse_stream,
+    split_system_context, stream_error,
 )
 
 
@@ -38,140 +39,118 @@ def _to_gemini_parts(content: Any) -> List[Dict[str, Any]]:
     return []
 
 
-class GeminiAdapter(LLMAdapter):
-    """标准 Google Gemini generateContent?alt=sse 适配器。"""
-
-    capabilities = AdapterCapabilities(
-        protocol="gemini",
-        supports_vision=True,
-        supports_native_thinking=True,
-        supports_system_role=True,
-        supports_streaming=True,
+def _usage(totals: dict[str, int], final_output_confirmed: bool) -> StreamChunk:
+    # The prompt includes cached content. Thought tokens are separate from candidates.
+    prompt = totals.get("promptTokenCount", 0)
+    input_tokens = prompt + totals.get("toolUsePromptTokenCount", 0)
+    thoughts = totals.get("thoughtsTokenCount", 0)
+    output_tokens = totals.get("candidatesTokenCount", 0) + thoughts
+    cached = totals.get("cachedContentTokenCount", 0)
+    if "promptTokenCount" in totals:
+        cached = min(prompt, cached)
+        output_tokens = max(output_tokens, totals.get("totalTokenCount", 0) - input_tokens)
+    return StreamChunk(
+        kind="usage", prompt_tokens=input_tokens, cached_tokens=cached,
+        completion_tokens=output_tokens, reasoning_tokens=thoughts,
+        usage_incomplete="promptTokenCount" not in totals or not final_output_confirmed,
     )
 
-    async def _stream_chat(
-        self,
-        profile: ConnectionProfile,
-        api_key: str,
-        messages: List[Dict[str, Any]],
-        params: GenerationParams,
-    ) -> AsyncIterator[StreamChunk]:
-        base = profile.base_url.strip().rstrip("/")
-        model_id = profile.model_id.removeprefix("models/")
-        # 密钥一律走 x-goog-api-key 请求头，绝不拼接在 URL 中
-        url = f"{base}/models/{model_id}:streamGenerateContent?alt=sse"
-        headers: Dict[str, str] = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-            **profile.extra_headers,
-        }
 
+class GeminiAdapter(LLMAdapter):
+    capabilities = AdapterCapabilities(protocol="gemini")
+
+    async def _stream_chat(
+        self, profile: ConnectionProfile, api_key: str, messages: List[Dict[str, Any]], params: GenerationParams,
+    ) -> AsyncIterator[StreamChunk | StreamLifecycle]:
+        resolved = adapter_generation(profile, params, self.capabilities.protocol)
+        url = resolve_endpoint("gemini", profile.base_url, "chat", vendor=profile.vendor, model_id=resolved.model_id)
+        headers = {
+            "Content-Type": "application/json", "Accept": "text/event-stream",
+            "x-goog-api-key": api_key, **resolved.extra_headers,
+        }
         sys_parts, turns = split_system_context(messages)
         contents: List[Dict[str, Any]] = []
-        for m in turns:
-            role = str(m.get("role", "user"))
-            raw_content = m.get("content", "")
-            parts = _to_gemini_parts(raw_content)
+        for turn in turns:
+            parts = _to_gemini_parts(turn.get("content"))
             if not parts:
                 continue
-            g_role = "model" if role == "assistant" else "user"
-            if contents and contents[-1]["role"] == g_role:
+            role = "model" if turn.get("role") == "assistant" else "user"
+            if contents and contents[-1]["role"] == role:
                 contents[-1]["parts"].extend(parts)
             else:
-                contents.append({"role": g_role, "parts": parts})
+                contents.append({"role": role, "parts": parts})
 
-        gen_cfg: Dict[str, Any] = {
-            "temperature": float(params.temperature),
-            "topP": float(params.top_p),
-            "maxOutputTokens": int(params.max_tokens),
-        }
-        if params.stop:
-            gen_cfg["stopSequences"] = list(params.stop)
-        if profile.thinking_mode == "native_on":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1024}
-        elif profile.thinking_mode == "native_off":
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-
-        payload: Dict[str, Any] = {
+        payload = {
+            **resolved.extra_body,
             "contents": contents or [{"role": "user", "parts": [{"text": "你好"}]}],
-            "generationConfig": gen_cfg,
+            "generationConfig": resolved.vendor_body["generationConfig"],
         }
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
 
-        # Partial overrides must not drop the output budget used when fitting the input.
-        for options in (profile.extra_body, params.extra_params):
-            overrides = options.get("generationConfig")
-            if isinstance(overrides, dict):
-                gen_cfg.update((key, value) for key, value in overrides.items() if value is not None)
-            apply_generation_options(payload, options, messages, {"contents", "systemInstruction", "generationConfig"})
-
-        tag_mode = TagThoughtSplitter()
-        finish_reason = ""
-        usage: dict[str, int] = {}
+        tags = TagThoughtSplitter()
+        finish = ""
+        totals: dict[str, int] = {}
+        usage = None
+        final_output_confirmed = False
         try:
-            async with await asyncio.to_thread(build_async_client, profile.timeout_s, profile.proxy_url) as client:
-                async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    if resp.status_code >= 300:
-                        raw_err = await read_error_prefix(resp)
-                        yield StreamChunk(kind="error", error_message=format_http_error(resp.status_code, raw_err, api_key))
+            async with open_sse_stream(build_async_client, profile, url, headers, payload) as resp:
+                yield StreamLifecycle("headers_received", status_code=resp.status_code)
+                async for event, obj in iter_sse_events(resp):
+                    if event == "[DONE]":
+                        break
+                    if event == "ping":
+                        yield StreamLifecycle("heartbeat")
+                        continue
+                    if event == "error" or obj.get("error") is not None:
+                        yield stream_error(obj.get("error") or obj)
                         return
-
-                    async for data_str in iter_sse_data_lines(resp):
-                        if data_str == "[DONE]":
-                            break
-                        if data_str.strip().lower() in ("", "ping", "keepalive"):
-                            continue
-                        obj = json.loads(data_str)
-
-                        error = obj.get("error")
-                        blocked = (obj.get("promptFeedback") or {}).get("blockReason")
-                        if error is not None or blocked:
-                            yield StreamChunk(kind="error", error_message=model_failure(error or "blocked").detail)
+                    blocked = (obj.get("promptFeedback") or {}).get("blockReason")
+                    if blocked:
+                        yield stream_error("blocked", finish_reason=blocked)
+                        return
+                    candidate = (obj.get("candidates") or [{}])[0]
+                    reason = candidate.get("finishReason")
+                    if reason and reason not in ("STOP", "MAX_TOKENS"):
+                        yield stream_error(reason, finish_reason=reason)
+                        return
+                    parts = () if finish else (candidate.get("content") or {}).get("parts") or ()
+                    has_output = False
+                    for part in parts:
+                        if "functionCall" in part:
+                            yield stream_error("function_call", finish_reason="function_call")
                             return
-                        if obj.get("usageMetadata"):
-                            merge_usage_counts(usage, obj["usageMetadata"], "promptTokenCount", "cachedContentTokenCount",
-                                               "toolUsePromptTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
-                                               "totalTokenCount")
-                            # The prompt already includes cached content. Thinking is separate from candidates.
-                            prompt = usage.get("promptTokenCount", 0)
-                            input_tokens = prompt + usage.get("toolUsePromptTokenCount", 0)
-                            output_tokens = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
-                            if prompt:
-                                output_tokens = max(output_tokens, usage.get("totalTokenCount", 0) - input_tokens)
-                            yield StreamChunk(
-                                kind="usage",
-                                prompt_tokens=input_tokens,
-                                cached_tokens=min(prompt, usage.get("cachedContentTokenCount", 0)),
-                                completion_tokens=output_tokens,
-                            )
-
-                        cands = obj.get("candidates") or []
-                        if not cands:
+                        text = part.get("text")
+                        if not isinstance(text, str) or not text:
                             continue
-                        reason = cands[0].get("finishReason")
-                        if reason:
-                            if reason not in ("STOP", "MAX_TOKENS"):
-                                yield StreamChunk(kind="error", error_message=model_failure(reason).detail)
-                                return
-                            finish_reason = reason.lower()
-                        parts = ((cands[0].get("content") or {}).get("parts")) or []
-                        for part in parts:
-                            txt = part.get("text")
-                            if not isinstance(txt, str) or not txt:
-                                continue
-                            if part.get("thought") is True:
-                                tag_mode.saw_native_reasoning = True
-                                yield StreamChunk(kind="thought_delta", text=txt)
-                            else:
-                                for skind, stxt in tag_mode.feed(txt):
-                                    if stxt:
-                                        yield StreamChunk(kind=skind, text=stxt)
-
-            for tail_kind, tail_txt in tag_mode.flush():
-                if tail_txt:
-                    yield StreamChunk(kind=tail_kind, text=tail_txt)
-            if finish_reason:
-                yield StreamChunk(kind="done", finish_reason=finish_reason)
-        except Exception as e:
-            yield StreamChunk(kind="error", error_message=model_failure(e).detail)
+                        has_output = True
+                        final_output_confirmed = False
+                        if part.get("thought") is True:
+                            yield StreamChunk(kind="thought_delta", text=text)
+                        else:
+                            for kind, piece in tags.feed(text):
+                                yield StreamChunk(kind=kind, text=piece)
+                    metadata = obj.get("usageMetadata")
+                    if metadata:
+                        supplied = merge_usage_counts(totals, metadata, "promptTokenCount", "cachedContentTokenCount",
+                                                      "toolUsePromptTokenCount", "candidatesTokenCount",
+                                                      "thoughtsTokenCount", "totalTokenCount")
+                        if "candidatesTokenCount" in supplied:
+                            final_output_confirmed = bool(reason or not has_output)
+                    # Publish invalidation before tail grace, which can end without a done chunk.
+                    if metadata or (has_output and usage is not None and not usage.usage_incomplete):
+                        usage = _usage(totals, final_output_confirmed)
+                        yield usage
+                    if reason and not finish:
+                        finish = reason.lower()
+                        for kind, text in tags.flush():
+                            yield StreamChunk(kind=kind, text=text)
+                        yield StreamLifecycle("tail_grace", pending_finish_reason=finish)
+            if finish:
+                yield StreamChunk(kind="done", finish_reason=finish,
+                                  usage_incomplete=usage is None or usage.usage_incomplete)
+        except (httpx.ReadTimeout, TimeoutError) as exc:
+            if not finish:
+                yield stream_error(exc)
+        except Exception as exc:
+            yield stream_error(exc)

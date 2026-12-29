@@ -12,7 +12,10 @@ from backend.core.logging_setup import get_logger
 from backend.core.model_selection import ModelSelectionError
 from backend.core.security import get_profile_api_key, is_local_model_url, redact_text
 from backend.llm.base import ConnectionProfile, GenerationParams
+from backend.llm.failures import model_failure, safe_finish_reason
+from backend.llm.generation import resolve_generation
 from backend.llm.stream_parser import DirectorStreamParser, SONG_MARKUP
+from backend.llm.vendors import get_vendor_spec
 from backend.prompt.composer import CompiledPromptResult
 from backend.prompt.regex_pipeline import RuleLimitError, apply_regex_rules
 from backend.remote.proactive import REMOTE_PROACTIVE_PLAYBACK_CLIENT, PromiseDelivery, build_notification_event
@@ -137,6 +140,17 @@ async def _prepare_prompt(stream: TurnStream) -> tuple[dict, CompiledPromptResul
     return bundle, compiled
 
 
+def _requires_key(profile: ConnectionProfile, bundle: dict) -> bool:
+    if not profile.requires_key or is_local_model_url(profile.base_url):
+        return False
+    provider = next((p for p in bundle["config"].get("providers", ()) if p.get("id") == profile.id), {})
+    for policy in (provider, bundle.get("profile_dict") or {}):
+        if type(policy.get("requires_key")) is bool:
+            return policy["requires_key"]
+    vendor = get_vendor_spec(profile.vendor)
+    return vendor.requires_key if vendor else True
+
+
 def _start_reply(
     stream: TurnStream, bundle: dict, compiled: CompiledPromptResult,
 ) -> tuple[TurnReply, str, GenerationParams]:
@@ -149,11 +163,13 @@ def _start_reply(
     speech = TurnSpeech(ctx, cfg.get("voice_settings", {}), preset, stream.regex_rules)
     stream.speech = speech
     raw_est = max(1, int(round(compiled.total_estimated_tokens / max(0.2, float(bundle.get("token_scale", 1.0))))))
-    stream.start(compiled.total_estimated_tokens, speech.want_tts)
+    # The fitted report includes message envelopes, images and the conservative text estimate.
+    estimated_input = (bundle.get("context_budget") or {}).get("estimated_input", compiled.total_estimated_tokens)
+    stream.start(estimated_input, speech.want_tts)
 
     slash_reply = bundle.get("plugin_slash_reply") if ctx.turn_source == "chat" else ""
     api_key = "" if slash_reply else get_profile_api_key(profile.id, base_url=profile.base_url)
-    if not ctx.prepared_after and not slash_reply and not api_key and not is_local_model_url(profile.base_url):
+    if not ctx.prepared_after and not slash_reply and not api_key and _requires_key(profile, bundle):
         raise RuntimeError("key_missing")
 
     params = GenerationParams(
@@ -162,7 +178,14 @@ def _start_reply(
         max_tokens=int(preset.get("max_tokens", 2048)),
         presence_penalty=preset.get("presence_penalty"),
         frequency_penalty=preset.get("frequency_penalty"),
+        stop=preset.get("stop"),
         soft_content_char_limit=int(preset.get("soft_content_char_limit", 340)),
+        request_id=stream.request_id,
+        on_status=stream.on_status,
+    )
+    params.resolved = resolve_generation(
+        profile, params, purpose="chat", messages=compiled.messages,
+        estimated_input_tokens=estimated_input,
     )
     parser = DirectorStreamParser(**speech.parser_options())
     speech.start()
@@ -194,6 +217,7 @@ async def _receive_reply(reply: TurnReply, api_key: str, params: GenerationParam
         return
     adapter = get_llm_adapter(profile.provider_type)
     on_model_accept = bundle.pop("on_model_accept", None)
+    first_chunk = True
     if reply.memory_stamp is not None:
         await asyncio.to_thread(ensure_prompt_current, ctx.rt.db, reply.memory_character, reply.memory_stamp)
         if ctx.cancelled():
@@ -202,9 +226,25 @@ async def _receive_reply(reply: TurnReply, api_key: str, params: GenerationParam
         async for ch in stream:
             if ctx.cancelled():
                 break
+            if ch.kind != "usage":
+                reply.stream.usage_incomplete |= ch.usage_incomplete
+            if ch.finish_reason:
+                reply.stream.finish_reason = safe_finish_reason(ch.finish_reason)
             if ch.kind == "error":
-                raise RuntimeError(ch.error_message)
-            if on_model_accept is not None:
+                if ch.error_phase in ("headers", "first_token", "stream"):
+                    reply.stream.error_phase = ch.error_phase
+                failure = model_failure(ch.error_message)
+                if ch.error_code and failure.code != ch.error_code:
+                    failure = model_failure(ch.error_code)
+                raise RuntimeError(failure.detail)
+            # A nonblank model delta accepts the prompt, even if a later frame fails.
+            # Older plugins can instead acknowledge with a single done and no prior chunks.
+            accepted = (first_chunk and ch.kind == "done") or (
+                ch.kind in ("thought_delta", "content_delta") and bool(ch.text.strip()))
+            first_chunk = False
+            if accepted:
+                reply.stream.model_started = True
+            if accepted and on_model_accept is not None:
                 await asyncio.to_thread(on_model_accept)
                 on_model_accept = None
                 if ctx.cancelled():
@@ -221,10 +261,7 @@ async def _receive_reply(reply: TurnReply, api_key: str, params: GenerationParam
                 if not ctx.automatic:
                     await _feed_content(reply, ch.text)
             elif ch.kind == "usage":
-                reply.stream.usage_info.update(
-                    prompt_tokens=ch.prompt_tokens, cached_tokens=ch.cached_tokens,
-                    completion_tokens=ch.completion_tokens,
-                )
+                reply.stream.record_usage(ch)
 
 
 async def _generate(reply: TurnReply, api_key: str, params: GenerationParams) -> bool:

@@ -1,47 +1,75 @@
 # -*- coding: utf-8 -*-
-"""两级渠道-模型解析器：支持视觉能力标志、协议默认及思维链开关统一组装。"""
+"""Resolve a selected model and its capabilities without substituting another service."""
 from __future__ import annotations
 
 from typing import Any, Dict, Optional, Tuple
 
-from backend.llm.base import ConnectionProfile, LLMAdapter
 from backend.core.model_selection import ModelSelectionError, select_provider_model
-from backend.core.security import validate_connection_options
-from backend.llm.registry import create_llm_adapter
-from backend.prompt.context_budget import positive_limit
+from backend.core.security import is_local_model_url, validate_connection_options
+from backend.llm.base import ConnectionProfile, LLMAdapter
+from backend.llm.capabilities import resolve_capabilities
+from backend.llm.contracts import ModelCapabilities
+from backend.llm.registry import create_llm_adapter, provider_protocol, require_protocol
+from backend.llm.vendors import resolve_dialect_id, resolve_vendor_id
 
 
 def get_llm_adapter(provider_type: str) -> LLMAdapter:
     return create_llm_adapter(provider_type)
 
 
-def _check_options(provider: dict) -> None:
+def add_provider_capabilities(providers: list[dict]) -> None:
+    """Decorate a detached public view only. Never modify the loaded settings."""
+    for provider in providers:
+        provider["vendor"] = resolve_vendor_id(provider)
+        provider["vendor_dialect"] = resolve_dialect_id(provider)
+        for model in provider.get("models", []):
+            caps = resolve_capabilities(provider, model, model_id=model["id"])
+            model["capabilities"] = caps.to_public_dict()
+
+
+def _profile(provider: dict, model: dict, model_id: str, name: str) -> ConnectionProfile:
     try:
         validate_connection_options(provider)
     except ValueError as exc:
         raise ModelSelectionError() from exc
+    protocol = provider_protocol(provider)
+    require_protocol(protocol)
+    # A pinned in-process snapshot can already have the original typed capabilities.
+    # JSON display dictionaries must never be trusted as resolved capabilities.
+    caps = model.get("capabilities")
+    if not isinstance(caps, ModelCapabilities):
+        caps = resolve_capabilities(provider, model, model_id=model_id)
+    extra_body = dict(provider.get("extra_body") or {})
+    if model.get("reasoning_effort"):
+        extra_body["reasoning_effort"] = str(model["reasoning_effort"])
+    base_url = str(provider.get("base_url", "https://api.deepseek.com"))
+    return ConnectionProfile(
+        id=str(provider.get("id", "deepseek")),
+        name=name,
+        provider_type=protocol,
+        base_url=base_url,
+        requires_key=bool(provider.get("requires_key", True)) and not is_local_model_url(base_url),
+        model_id=model_id or "deepseek-flash",
+        timeout_s=float(provider.get("timeout_s", 90.0)),
+        proxy_url=provider.get("proxy_url") or None,
+        supports_stream_usage=bool(provider.get("supports_stream_usage", True)),
+        supports_system_role=bool(provider.get("supports_system_role", True)),
+        supports_vision=caps.supports_vision is True,
+        strip_history_reasoning=bool(provider.get("strip_history_reasoning", True)),
+        thinking_mode=model.get("thinking_mode", "auto"),
+        extra_headers=dict(provider.get("extra_headers") or {}),
+        extra_body=extra_body,
+        vendor=resolve_vendor_id(provider),
+        vendor_dialect=resolve_dialect_id(provider),
+        capabilities=caps,
+        context_window=caps.context_window,
+        input_token_limit=caps.input_token_limit,
+        output_token_limit=caps.output_token_limit,
+    )
 
 
 def build_connection_profile(prof_dict: Dict[str, Any]) -> ConnectionProfile:
-    _check_options(prof_dict)
-    return ConnectionProfile(
-        id=str(prof_dict.get("id", "deepseek")),
-        name=str(prof_dict.get("name", "DeepSeek")),
-        provider_type=str(prof_dict.get("provider_type", prof_dict.get("protocol", "openai_compat"))),  # type: ignore[arg-type]
-        base_url=str(prof_dict.get("base_url", "https://api.deepseek.com")),
-        model_id=str(prof_dict.get("model_id", "deepseek-flash")),
-        timeout_s=float(prof_dict.get("timeout_s", 90.0)),
-        proxy_url=prof_dict.get("proxy_url") or None,
-        supports_stream_usage=bool(prof_dict.get("supports_stream_usage", True)),
-        supports_system_role=bool(prof_dict.get("supports_system_role", True)),
-        supports_vision=bool(prof_dict.get("supports_vision", True)),
-        strip_history_reasoning=bool(prof_dict.get("strip_history_reasoning", True)),
-        thinking_mode=str(prof_dict.get("thinking_mode", "auto")),  # type: ignore[arg-type]
-        extra_headers=dict(prof_dict.get("extra_headers") or {}),
-        extra_body=dict(prof_dict.get("extra_body") or {}),
-        context_window=positive_limit(prof_dict.get("context_window")),
-        input_token_limit=positive_limit(prof_dict.get("input_token_limit")),
-    )
+    return _profile(prof_dict, prof_dict, str(prof_dict.get("model_id", "")), str(prof_dict.get("name", "DeepSeek")))
 
 
 def resolve_session_connection(cfg: Dict[str, Any], session: Dict[str, Any]) -> Tuple[Dict[str, Any], ConnectionProfile]:
@@ -58,44 +86,11 @@ def resolve_connection_from_config(
     model_id: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], ConnectionProfile]:
     """从标准 providers[] + models[] 配置结构解析活跃渠道与模型参数。"""
-    prov, mod = select_provider_model(cfg, provider_id, model_id)
-    _check_options(prov)
-    target_mid = mod["id"]
-
-    protocol = str(prov.get("protocol", "openai_compat"))
-    low_id = str(mod.get("id") or target_mid).lower()
-    if "supports_vision" in mod:
-        supports_vision = bool(mod["supports_vision"])
-    elif protocol in ("anthropic", "gemini"):
-        supports_vision = True
+    provider, model = select_provider_model(cfg, provider_id, model_id)
+    if not provider.get("models") and provider.get("model_id") == model["id"]:
+        # Legacy background jobs hold a flattened, single-model snapshot.
+        profile = build_connection_profile(provider)
     else:
-        supports_vision = any(v in low_id for v in ("vision", "4o", "claude", "gemini", "vl", "pixtral", "gpt-5"))
-
-    extra_body = dict(prov.get("extra_body") or {})
-    if mod.get("reasoning_effort"):
-        extra_body["reasoning_effort"] = str(mod["reasoning_effort"])
-
-    manual_window = positive_limit(mod.get("context_window_override"))
-    window = manual_window or positive_limit(mod.get("context_window"))
-    input_only = positive_limit(mod.get("input_token_limit"))
-    if protocol == "gemini":
-        input_only = manual_window or input_only or window
-        window = None
-    prof_dict = {
-        "id": str(prov.get("id") or "deepseek"),
-        "name": f"{prov.get('name', 'Provider')} · {mod.get('name', mod.get('id', target_mid))}",
-        "provider_type": protocol,
-        "base_url": str(prov.get("base_url", "https://api.deepseek.com")),
-        "model_id": str(mod.get("id") or target_mid),
-        "timeout_s": float(prov.get("timeout_s", 90.0)),
-        "proxy_url": prov.get("proxy_url"),
-        "supports_vision": supports_vision,
-        "thinking_mode": str(mod.get("thinking_mode", "auto")),
-        "extra_headers": dict(prov.get("extra_headers") or {}),
-        "extra_body": extra_body,
-        # The Gemini catalogue exposes an input-only limit. Older saved
-        # catalogues stored that number in the shared context_window field.
-        "context_window": window,
-        "input_token_limit": input_only,
-    }
-    return prof_dict, build_connection_profile(prof_dict)
+        name = f"{provider.get('name', 'Provider')} · {model.get('name', model['id'])}"
+        profile = _profile(provider, model, model["id"], name)
+    return vars(profile).copy(), profile

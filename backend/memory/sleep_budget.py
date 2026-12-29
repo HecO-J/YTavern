@@ -1,27 +1,73 @@
 """Bound the exact text sent to a sleep model, preserving evidence and reply boundaries."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from itertools import accumulate
 import json
 
 from backend.memory.retriever_v2 import _plain
 from backend.prompt.context_budget import ContextBudgetError, estimate_input
+from backend.prompt.token_cost import estimate_row_cost
 
 
-def completed_turns(rows):
-    """Yield contiguous groups, ending only on an audible chat reply to a user."""
-    pending = []
-    waiting = False
-    for row in rows:
-        pending.append(row)
+def _turn_boundaries(rows):
+    """Count every answered turn, but mark only ends representable by a seq cursor."""
+    waiting = answered = False
+    rows = iter(rows)
+    row = next(rows, None)
+    while row is not None:
+        following = next(rows, None)
         if row["role"] == "user":
             waiting = True
         elif (waiting and row["role"] == "assistant" and row["source"] == "chat"
               and _plain(row["display_text"] or row["raw_content"])):
+            waiting = False
+            answered = True
+        # Carry a reply through all same-seq assistant continuations. A user
+        # within that sequence starts another turn but leaves this cut unsafe.
+        separated = following is None or "seq" not in row or row["seq"] < following["seq"]
+        complete = answered and (separated or following["role"] == "user")
+        yield row, complete, separated
+        if complete:
+            answered = False
+        row = following
+
+
+def completed_turns(rows):
+    """Coalesce turns if either projection or exact JSON fitting would split a sequence."""
+    pending = []
+    for row, complete, separated in _turn_boundaries(rows):
+        pending.append(row)
+        if complete and separated:
             yield pending
             pending = []
-            waiting = False
+
+
+def completed_group_costs(rows, measure):
+    """Plan with counts alone, even for a long sequence of unanswered or automatic messages."""
+    size = cost = 0
+    for index, (row, complete, separated) in enumerate(_turn_boundaries(rows)):
+        size += 1
+        cost += measure(row)
+        if complete:
+            yield (size, cost), row.get("seq", index) if separated else None
+            size = cost = 0
+
+
+def extraction_prefix(rows, budget):
+    """Bound the source snapshot before attachment hydration, including the crossing turn.
+
+    The projection is only a read limit. extraction_batch still decides which
+    complete turns fit the serialized request, including dates, IDs and hints.
+    """
+    prefix = []
+    for group in completed_turns(rows):
+        prefix.extend(group)
+        budget -= sum(estimate_row_cost(row, preview_only=True) for row in group)
+        if budget <= 0:
+            break
+    return prefix
 
 
 def consolidation_messages(instructions, payload):
@@ -29,8 +75,23 @@ def consolidation_messages(instructions, payload):
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
 
 
-def fits(instructions, payload, budget):
-    return estimate_input(consolidation_messages(instructions, payload)) <= budget
+@dataclass(frozen=True)
+class SleepBudget:
+    """Share one model's post-schema allowance and scale across every consolidation stage."""
+    limit: int
+    ema_ratio: float
+
+    def __le__(self, tokens: int):
+        # SleepConsolidator also accepts a plain token count and rejects exhausted budgets up front.
+        return self.limit <= tokens
+
+
+def fits(instructions, payload, budget: int | SleepBudget, *, divisor=1):
+    if isinstance(budget, SleepBudget):
+        scale, limit = max(1.0, budget.ema_ratio), budget.limit
+    else:
+        scale, limit = 1.0, budget
+    return estimate_input(consolidation_messages(instructions, payload), scale) <= limit // divisor
 
 
 def _longest_prefix(size, acceptable):
@@ -104,7 +165,7 @@ def reflection_batch(instructions, candidates, slots, budget, cutoff=""):
         return full
     # Reserve most of the space for the observations and at least one cited memory.
     slot_count = _longest_prefix(len(visible), lambda n: fits(
-        instructions, dict(memories=public[:1], slots=visible[:n]), budget // 3))
+        instructions, dict(memories=public[:1], slots=visible[:n]), budget, divisor=3))
     memories = _longest_prefix(len(public), lambda n: fits(
         instructions, dict(memories=public[:n], slots=visible[:slot_count]), budget))
     if not memories:

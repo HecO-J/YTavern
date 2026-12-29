@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { SearchChoices } from "./SearchChoices";
 
@@ -5,6 +6,7 @@ export interface AppleSelectOption {
   value: string;
   label: string;
   hint?: string;
+  group?: string;
 }
 
 interface AppleSelectProps {
@@ -19,7 +21,7 @@ interface AppleSelectProps {
   onChange: (val: string) => void;
 }
 
-export function AppleSelect({ value, options, ariaLabel, placeholder = "请选择", compact, searchLabel, busy, disabled, onChange }: AppleSelectProps) {
+export function AppleSelect({ value, options, ariaLabel, placeholder, compact, searchLabel, busy, disabled, onChange }: AppleSelectProps) {
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState({ above: false, height: 260 });
   const wrap = useRef<HTMLDivElement>(null);
@@ -27,6 +29,7 @@ export function AppleSelect({ value, options, ariaLabel, placeholder = "请选�
   const list = useRef<HTMLDivElement>(null);
   const listId = useId();
   const selected = options.find(o => o.value === value);
+  const label = selected?.label || placeholder || value || "请选择";
   const searchable = searchLabel && options.length > 7;
   const focusSearch = useRef(false);
 
@@ -51,11 +54,14 @@ export function AppleSelect({ value, options, ariaLabel, placeholder = "请选�
   function closeAndFocus() { setOpen(false); trigger.current?.focus({ preventScroll: true }); }
   function choose(next: string) {
     closeAndFocus();
+    if (disabled || !options.some(option => option.value === next)) return;
     if (next !== value || busy) onChange(next);
   }
 
   useLayoutEffect(() => {
+    if (open && (disabled || !options.length)) { setOpen(false); return; }
     if (!open || !list.current || !wrap.current) return;
+    positionMenu();
     const menu = list.current;
     const pane = wrap.current.closest(".settings-content-pane, [role=dialog]")?.getBoundingClientRect();
     const left = Math.max(0, pane?.left ?? 0) + 6;
@@ -68,7 +74,7 @@ export function AppleSelect({ value, options, ariaLabel, placeholder = "请选�
     const target = list.current.querySelector<HTMLButtonElement>('[aria-selected="true"]') ?? list.current.querySelector("button");
     target?.focus({preventScroll: true});
     if (target) list.current.scrollTop = target.offsetTop - list.current.clientHeight / 2 + target.offsetHeight / 2;
-  }, [open, searchable]);
+  }, [open, searchable, disabled, options.length, value]);
 
   useEffect(() => {
     if (!open) return;
@@ -101,7 +107,7 @@ export function AppleSelect({ value, options, ariaLabel, placeholder = "请选�
     <button ref={trigger} type="button" class="apple-select-trigger" aria-label={ariaLabel}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined}
       aria-busy={busy} disabled={disabled || !options.length} onClick={e => open ? setOpen(false) : show(e.detail === 0)}>
-      <span class="apple-select-label">{selected?.label || placeholder}</span>
+      <span class="apple-select-label" title={label}>{label}</span>
       <svg class={`apple-select-chevron ${open ? "is-open" : ""}`} viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
         <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
@@ -114,12 +120,16 @@ export function AppleSelect({ value, options, ariaLabel, placeholder = "请选�
       </div>
     ) : open && <div ref={list} id={listId} class="apple-select-menu scroller" role="listbox" aria-label={ariaLabel}
       data-above={placement.above} style={{ maxHeight: placement.height }}>
-      {options.map(opt => <button key={opt.value} type="button" role="option" tabIndex={-1}
-        aria-selected={opt.value === value} class={`apple-select-item ${opt.value === value ? "is-selected" : ""}`}
-        onClick={() => choose(opt.value)}>
-        <span class="apple-select-check" aria-hidden="true">{opt.value === value ? "✓" : ""}</span>
-        <span class="apple-select-item-text"><span>{opt.label}</span>{opt.hint && <span class="apple-select-item-hint">{opt.hint}</span>}</span>
-      </button>)}
+      {options.map((opt, index) => <Fragment key={opt.value}>
+        {opt.group && opt.group !== options[index - 1]?.group &&
+          <div class="apple-select-group" role="presentation">{opt.group}</div>}
+        <button type="button" role="option" tabIndex={-1}
+          aria-selected={opt.value === value} class={`apple-select-item ${opt.value === value ? "is-selected" : ""}`}
+          onClick={() => choose(opt.value)}>
+          <span class="apple-select-check" aria-hidden="true">{opt.value === value ? "✓" : ""}</span>
+          <span class="apple-select-item-text"><span>{opt.label || opt.value}</span>{opt.hint && <span class="apple-select-item-hint">{opt.hint}</span>}</span>
+        </button>
+      </Fragment>)}
     </div>}
   </div>;
 }

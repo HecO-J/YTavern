@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
+from hashlib import sha256
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.attachments.base import BaseAttachmentParser, ParsedAttachment
@@ -16,6 +19,64 @@ from backend.attachments.parsers import (
     detect_image_magic,
 )
 from backend.core.paths import UPLOADS_DIR
+from backend.prompt.token_cost import text_token_stats
+
+
+_TEXT_LIMIT = 16000
+_FileKey = Tuple[Path, str, str, int, int]
+_file_costs: OrderedDict[_FileKey, Tuple[float, int, str]] = OrderedDict()
+_file_costs_lock = Lock()
+
+
+def _file_key(stored_name: str, name: str, parser_id: str) -> Optional[_FileKey]:
+    try:
+        root = UPLOADS_DIR.resolve()
+        path = (root / Path(stored_name).name).resolve()
+        if path.parent == root and path.is_file():
+            stat = path.stat()
+            return path, name, parser_id, stat.st_mtime_ns, stat.st_size
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _measure_block(block: str, key: Optional[_FileKey]) -> Tuple[float, int, str]:
+    _, _, _, supplementary, raw = text_token_stats(block)
+    measured = raw, supplementary, sha256(block.encode("utf-8")).hexdigest()
+    if key is not None:
+        with _file_costs_lock:
+            _file_costs[key] = measured
+            _file_costs.move_to_end(key)
+            if len(_file_costs) > 2048:
+                _file_costs.popitem(last=False)
+    return measured
+
+
+def _expanded_metadata(raw: float, supplementary: int, digest: str) -> dict:
+    # Preserve the unrounded parts too. Multiple blocks and the message body
+    # are rounded together by the final input estimator.
+    return dict(expanded_token_cost=round(raw) + round(1.5 * supplementary),
+                expanded_token_stats=[raw, supplementary],
+                expanded_text_sha256=digest)
+
+
+class _TextDescriptor:
+    def to_descriptor(self, att_id, filename, stored_name, parsed, size):
+        descriptor = super().to_descriptor(att_id, filename, stored_name, parsed, size)
+        block = self.to_prompt_text(parsed.extracted_text, filename, max_chars=_TEXT_LIMIT)
+        # The upload route has just saved the bytes parsed by the server.
+        key = _file_key(stored_name, descriptor["name"], parsed.parser_id)
+        measured = _measure_block(block, key if key and key[-1] == size else None)
+        descriptor.update(_expanded_metadata(*measured))
+        return descriptor
+
+
+class _TextParser(_TextDescriptor, TextCodeAttachmentParser):
+    pass
+
+
+class _DocumentParser(_TextDescriptor, DocxXmlAttachmentParser):
+    pass
 
 
 class AttachmentParserRegistry:
@@ -56,15 +117,13 @@ class AttachmentParserRegistry:
         parsed = parser.parse_bytes(raw, filename)
         return parser, parsed
 
-    def extract_text_from_file(self, fpath: Path, filename: str, parser_hint: str = "") -> str:
+    def extract_text_from_file(self, fpath: Path, filename: str, parser_hint: str = "",
+                               max_chars: int = _TEXT_LIMIT) -> str:
         raw = fpath.read_bytes()
-        parser = self._by_id.get(parser_hint) or self.resolve(filename or fpath.name, raw)
-        if isinstance(parser, TextCodeAttachmentParser) or isinstance(parser, DocxXmlAttachmentParser):
-            parsed = parser.parse_bytes(raw, filename or fpath.name)
-            return parser.to_prompt_text(parsed.extracted_text, filename or fpath.name)
-        fallback = TextCodeAttachmentParser()
-        parsed = fallback.parse_bytes(raw, filename or fpath.name)
-        return fallback.to_prompt_text(parsed.extracted_text, filename or fpath.name)
+        name = filename or fpath.name
+        parser = self.get(parser_hint) or self.resolve(name, raw[:64]) or TextCodeAttachmentParser()
+        parsed = parser.parse_bytes(raw, name)
+        return parser.to_prompt_text(parsed.extracted_text, name, max_chars=max_chars)
 
     def all_extensions(self) -> List[str]:
         seen: List[str] = []
@@ -103,17 +162,35 @@ def get_attachment_registry() -> AttachmentParserRegistry:
     if _DEFAULT_REGISTRY is None:
         reg = AttachmentParserRegistry()
         reg.register(ImageAttachmentParser())
-        reg.register(DocxXmlAttachmentParser())
-        reg.register(TextCodeAttachmentParser())
+        reg.register(_DocumentParser())
+        reg.register(_TextParser())
         _DEFAULT_REGISTRY = reg
     return _DEFAULT_REGISTRY
+
+
+def legacy_text_metadata(stored_name: str, name: str, parser_id: str):
+    """Resolve both new and historical uploads outside the SQLite snapshot."""
+    key = _file_key(stored_name, name, parser_id)
+    if key is None:
+        return None
+    with _file_costs_lock:
+        measured = _file_costs.get(key)
+        if measured is not None:
+            _file_costs.move_to_end(key)
+    if measured is not None:
+        return _expanded_metadata(*measured)
+    try:
+        block = get_attachment_registry().extract_text_from_file(key[0], name, parser_id)
+    except (OSError, ValueError, RuntimeError, SyntaxError):
+        return None  # Unreadable documents use the stored preview, just like hydration.
+    return _expanded_metadata(*_measure_block(block, key))
 
 
 def hydrate_message_attachments(
     history_msgs: List[Dict[str, Any]],
     attach_images_for_recent: int = 2,
     supports_vision: bool = True,
-    max_text_chars: int = 16000,
+    max_text_chars: int = _TEXT_LIMIT,
     *,
     load_image_data: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -175,15 +252,7 @@ def hydrate_message_attachments(
                 content_block = ""
                 if valid_file and fpath is not None:
                     try:
-                        raw_bytes = fpath.read_bytes()
-                        parser = reg.get(parser_hint) or reg.resolve(name, raw_bytes[:64])
-                        if parser is not None:
-                            parsed = parser.parse_bytes(raw_bytes, name)
-                            content_block = parser.to_prompt_text(parsed.extracted_text, name, max_chars=max_text_chars)
-                        else:
-                            fallback = TextCodeAttachmentParser()
-                            extracted = fallback.parse_bytes(raw_bytes, name).extracted_text
-                            content_block = fallback.to_prompt_text(extracted, name, max_chars=max_text_chars)
+                        content_block = reg.extract_text_from_file(fpath, name, parser_hint, max_text_chars)
                     except Exception:
                         content_block = ""
                 if not content_block and att.get("preview_text"):

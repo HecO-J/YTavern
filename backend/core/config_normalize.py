@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from backend.avatar.base import normalize_avatar_settings
 from backend.avatar.stage_protocol import UNITY_STAGE_ADAPTER
@@ -11,6 +11,9 @@ from backend.core.config_defaults import DEFAULT_CONFIG, DEFAULT_QUICK_REPLIES
 from backend.core.local_data import CONFIG_UNREADABLE, LocalDataError
 
 LEGACY_CONFIG_KEYS = ("active_profile_id", "summarizer_profile_id", "profiles", "active_wallpaper_url")
+LEGACY_CONTEXT_BOUNDS = (131_072, 131_072, 512)
+WATERMARK_CONTEXT_BOUNDS = (1_048_576, 1_048_576, 2_560)
+SUMMARIZER_CONTEXT_CAP = 131_072
 
 
 def validate_document(loaded: dict) -> None:
@@ -304,7 +307,12 @@ def _normalize_theme_section(ts: Dict[str, Any]) -> None:
         ts["unity_stage_migrated"] = bool(ts["unity_stage_migrated"])
 
 
-def context_limits(settings: dict) -> dict[str, int]:
+def context_strategy_bounds(strategy: str) -> Tuple[int, int, int]:
+    """Return the caps for the input target, history tokens and history turns."""
+    return WATERMARK_CONTEXT_BOUNDS if strategy == "watermark" else LEGACY_CONTEXT_BOUNDS
+
+
+def context_limits(settings: dict) -> dict[str, int | str]:
     """Validate a window whether it came from a complete config or a partial override."""
     defaults = DEFAULT_CONFIG["memory_settings"]
 
@@ -316,7 +324,15 @@ def context_limits(settings: dict) -> dict[str, int]:
             return defaults[key]
         return max(low, min(high, value))
 
-    turns = bounded("max_window_turns", 12, 512)
-    return dict(max_context_tokens=bounded("max_context_tokens", 2048, 131072),
-                max_window_tokens=bounded("max_window_tokens", 1, 131072),
+    strategy = "watermark" if settings.get("window_strategy") == "watermark" else "legacy_half"
+    context_cap, window_cap, turns_cap = context_strategy_bounds(strategy)
+    target = bounded("max_context_tokens", 2048, context_cap)
+    turns = bounded("max_window_turns", 12, turns_cap)
+    if "summarizer_max_context_tokens" in settings:
+        summary_target = bounded("summarizer_max_context_tokens", 2048, SUMMARIZER_CONTEXT_CAP)
+    else:
+        summary_target = min(target, defaults["summarizer_max_context_tokens"])
+    return dict(window_strategy=strategy, max_context_tokens=target,
+                summarizer_max_context_tokens=summary_target,
+                max_window_tokens=bounded("max_window_tokens", 1, window_cap),
                 max_window_turns=turns, min_keep_turns_v2=bounded("min_keep_turns_v2", 6, turns - 1))

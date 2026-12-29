@@ -171,7 +171,10 @@ def validate_connection_options(provider: dict) -> None:
 
 
 def validate_api_key(key: str) -> None:
-    if key.strip().startswith("••••"):
+    # Validate the original input. strip() would silently swallow CR/LF and tabs.
+    if not isinstance(key, str) or not key.isprintable():
+        raise ValueError("密钥不能包含换行或控制字符，请检查后重新填写。")
+    if "••••" in key or "***" in key:
         raise ValueError("不能将密钥提示保存为密钥，请填写完整密钥或留空以保留原密钥。")
 
 
@@ -203,12 +206,17 @@ def _provider_slots(pid: str):
         yield "profiles", "deepseek-official"
 
 
+def _remove_key(sec: dict, pid: str) -> None:
+    for group, name in _provider_slots(pid):
+        sec[group].pop(name, None)
+
+
 def _store_key(sec: dict, pid: str, key: str, base_url: str | None = None) -> None:
     validate_api_key(key)
+    key = key.strip(" ")
+    if not key:
+        return
     for group, name in _provider_slots(pid):
-        if not key:
-            sec[group].pop(name, None)
-            continue
         entry = {"api_key": key}
         if base_url is not None:
             if not url_origin(base_url)[0]:
@@ -254,11 +262,12 @@ def _key_for_profile(sec: dict, profile_id: str, path: Path | None, base_url: st
 
 def set_profile_api_key(profile_id: str, api_key: str, path: Path | None = None, *, base_url: str | None = None) -> None:
     with edit_secrets(path) as sec:
-        _store_key(sec, profile_id, api_key.strip(), base_url)
+        _store_key(sec, profile_id, api_key, base_url)
 
 
 def delete_profile_api_key(profile_id: str, path: Path | None = None) -> None:
-    set_profile_api_key(profile_id, "", path)
+    with edit_secrets(path) as sec:
+        _remove_key(sec, profile_id)
 
 
 @contextmanager
@@ -275,7 +284,7 @@ def provider_key_change(previous: list, current: list, supplied: tuple[str, str]
         original = load_secrets()
         updated = deepcopy(original)
         for pid in changed:
-            _store_key(updated, pid, "")
+            _remove_key(updated, pid)
         if supplied:
             pid, key = supplied
             _store_key(updated, pid, key, urls[pid])

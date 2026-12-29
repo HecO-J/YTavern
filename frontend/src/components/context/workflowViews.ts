@@ -1,6 +1,6 @@
 import type {ContextDraft, ContextPreview, Link} from "../../types/context";
 import type {CanvasNode} from "./ContextCanvas";
-import {cost, describe, fmt, title, tokens} from "./contextFlow";
+import {cost, describe, fmt, modelCapacity, title, tokens} from "./contextFlow";
 
 export const views = {
   overview:"全局总览", identity:"角色与世界书", bridge:"衔接摘要", history:"近期原话",
@@ -17,8 +17,8 @@ function chain(...nodes: CanvasNode[]): Diagram {
 export function diagram(view: View, d: ContextDraft, p?: ContextPreview): Diagram {
   const wb = p?.workbench, b = p?.context_budget, t = p?.token_breakdown, r = p?.retrieval;
   const count = (n:number|undefined,unit:string) => n == null ? "待试算" : fmt(n)+" "+unit;
-  const result = output("input","本轮输入","含本次提问",tokens(cost(p)));
-  const budget = step("budget","预算检查","有效输入上限",tokens(b?.input_limit ?? d.max_context_tokens));
+  const result = output("input","本轮预估输入","含本次提问",tokens(cost(p)));
+  const budget = step("budget","有效输入上限","已考虑回复预留与余量",tokens(b?.input_limit));
   const bridge = source("bridge","衔接摘要","L2 · 已整理的往事",tokens(t?.l2));
   const history = source("history","近期原话","L3 · 含本次提问",tokens(t?.l3));
   const assemble = step("assemble","组装输入","合并各层与附加内容",t ? "另加 "+tokens((t.song_context||0)+(t.plugin_context||0)+(t.author_and_director||0)) : "待试算");
@@ -62,8 +62,14 @@ export function diagram(view: View, d: ContextDraft, p?: ContextPreview): Diagra
         source("plugins","插件","离线试算",wb?.plugins_skipped?"已跳过":tokens(t?.plugin_context)),assemble],
       edges:[["notes","assemble"],["music","assemble"],["plugins","assemble"]],
     };
-    case "budget": return chain(source("target","目标上限","全角色共用",tokens(d.max_context_tokens)),budget,
-      output("removed","移出旧问答","保留本次提问",count(wb?.removed_for_budget,"轮")));
+    case "budget": {
+      const capacity = modelCapacity(b);
+      return {
+        nodes:[source("model","模型标称容量",capacity.source+(capacity.inputOnly?" · 仅输入":""),capacity.value?tokens(capacity.value):p?"未知":"待试算"),
+          source("target","聊天预算目标","全角色共用",tokens(d.max_context_tokens)),budget,result],
+        edges:[["model","budget"],["target","budget"],["budget","input"]],
+      };
+    }
     default: return chain(result);
   }
 }

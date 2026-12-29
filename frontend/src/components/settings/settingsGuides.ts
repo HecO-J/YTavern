@@ -1,9 +1,15 @@
 import type { SettingsTabId } from "../SettingsDrawer";
+import { TERM_GLOSSARY, type TermGlossaryId } from "./termGlossary";
 
 export interface SettingsGuideItem {
   lead: string;
   body: string;
   sub?: readonly { lead: string; body: string }[];
+}
+
+function termGuide(id: TermGlossaryId): SettingsGuideItem {
+  const { label, description } = TERM_GLOSSARY[id];
+  return { lead: label, body: description };
 }
 
 const LEAF_GUIDES: Record<SettingsTabId, readonly SettingsGuideItem[]> = {
@@ -69,16 +75,18 @@ const LEAF_GUIDES: Record<SettingsTabId, readonly SettingsGuideItem[]> = {
   ],
   model: [
     {
-      lead: "功能用途",
-      body: "配置驱动角色对话的大语言模型服务。初次使用酒馆时，需先在此完成模型连通配置才能正常聊天。",
+      lead: "添加服务",
+      body: "从「国内主流」「海外主流」「聚合与本地」「自定义网关」选择模板。本地服务需先启动。核对接口地址和类型，在本机按需亲自填写 API 密钥并保存。",
+      sub: [termGuide("vendor_dialect"), termGuide("openai_responses")],
     },
     {
-      lead: "配置步骤",
-      body: "选择服务商，核对接口地址，按需填写 API 密钥并保存。使用本地服务时请先启动服务。点「测试连接」会向服务商发送一次简短请求。",
+      lead: "选择模型",
+      body: "点「获取模型」或手动添加模型 ID。在「已添加模型」里查看容量、识图和思考能力。确认费用后再测连，成功后可点「用此模型对话」。",
+      sub: [termGuide("capability_source"), termGuide("connection_test")],
     },
     {
-      lead: "启用对话模型",
-      body: "测试成功后可直接点「用此模型对话」。要换模型，可点「获取模型」或手动添加模型 ID，再在「已添加模型」里点「设为对话」。",
+      lead: "快捷切换",
+      body: "点输入区的模型名，可仅切换本会话或设为全局默认。已单独指定模型的会话可恢复跟随全局默认。排队时可随时停止，生成中切换从下一轮生效。",
     },
   ],
   voice: [
@@ -262,12 +270,17 @@ const LEAF_GUIDES: Record<SettingsTabId, readonly SettingsGuideItem[]> = {
       body: "单击节点查看说明，双击进入子流程。在「本轮输入」查看各层 token 估算和原文。",
     },
     {
+      lead: "预算检查",
+      body: "先看模型标称容量，再选 32K、128K、256K 或 1M 聊天预算目标。有效输入上限还要考虑模型能装下多少、回复预留和安全余量。",
+      sub: [termGuide("watermark"), termGuide("summary_budget")],
+    },
+    {
       lead: "记忆图谱与工作流",
       body: "在图谱中追溯记忆来源。在记忆召回的连线上点「＋」插入筛选步骤，开启专业编辑可拖线分支。",
     },
     {
       lead: "试算对比",
-      body: "离线比较修改前后的用量和入选记忆，不会发送消息。应用规则后，所有角色的后续对话都会使用这套规则。单独保存的活记忆立即生效。",
+      body: "离线比较修改前后的用量和入选记忆，不调用模型，不产生 API 费用。应用规则后，所有角色的后续对话都会使用这套规则。单独保存的活记忆立即生效。",
     },
   ],
   memory: [
@@ -387,6 +400,11 @@ const LIVING_MEMORY_GUIDE: readonly SettingsGuideItem[] = [
   {
     lead: "约定与提醒",
     body: "可改时间、完成或取消。主动提醒默认关闭，开启后会调用对话模型。静默时间跟随运行程序的电脑。",
+  },
+  {
+    lead: "对话上下文",
+    body: "在「管理与备份」里选档并保存。32K 档通常在原话放满时整理最旧的一半。其余三档会提前分批整理。",
+    sub: [termGuide("watermark"), termGuide("summary_budget")],
   },
   {
     lead: "整理与快照",

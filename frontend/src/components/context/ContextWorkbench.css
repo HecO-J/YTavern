@@ -80,6 +80,23 @@
   .cw-fields label {font-size:13px;min-width:0}
   .cw-fields input {margin-block:4px;font:14px var(--font-mono)}
   .cw-fields input:invalid {border-color:var(--text-danger)}
+  .cw-presets {
+    display:grid;grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr));
+    gap:6px;margin-block:8px;min-width:0;
+  }
+  .cw-presets button {
+    min-width:0;white-space:normal;overflow-wrap:anywhere;padding-inline:6px;
+    background:var(--surface-menu);color:var(--text-primary);font-size:13px;
+  }
+  .cw-presets button[aria-pressed=true],.cw-detail .cw-presets button[aria-pressed=true] {
+    color:var(--text-primary);background:var(--surface-menu);font-weight:650;
+    border-color:var(--accent-primary);box-shadow:inset 0 -3px var(--accent-primary);
+  }
+  .cw-budget {
+    display:grid;grid-template-columns:minmax(0,1fr) minmax(0,auto);align-items:baseline;
+    gap:6px 10px;margin:0 0 10px;color:var(--text-primary);
+  }
+  .cw-budget dd {margin:0;text-align:end;font:13px var(--font-mono)}
   .cw .cw-result,.cw .cw-layer {
     display:flex;gap:8px;align-items:center;justify-content:space-between;
     text-align:start;white-space:normal;min-width:0;width:100%;line-height:1.6;

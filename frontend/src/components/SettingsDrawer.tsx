@@ -15,7 +15,7 @@ import type {
 } from "../types";
 import { LOCAL_REMOTE_SESSION } from "../services/apiRemote";
 import { soundboardUrl } from "../services/apiAssets";
-import { activeCharacterSignal, captureCharacterContext, characterEmotionsSignal, characterSoundsSignal, patchCurrentConfig, switchingCharacterSignal } from "../state/appStore";
+import { activeCharacterSignal, captureCharacterContext, characterEmotionsSignal, characterSoundsSignal, configAccessRevision, patchCurrentConfig, switchingCharacterSignal } from "../state/appStore";
 import type { AvatarStageStatus } from "../avatar/AvatarAdapter";
 import { RecoveryBoundary, SettingsView, type SettingsPatch } from "./settings/SettingsShared";
 import type { LiveCompanionProps } from "./LiveCompanionPopover";
@@ -121,7 +121,9 @@ function jumpToField(pane: HTMLElement, anchor: string) {
 }
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
-  const currentPack = captureCharacterContext();
+  const pack = captureCharacterContext();
+  const accessRevision = configAccessRevision;
+  const currentPack = () => pack() && accessRevision === configAccessRevision;
   const {
     open, initialTab, config, themes, session, sessions, branches, health,
     onClose, onThemesUpdated, onSessionReload, onSelectSession, onSessionsChanged,
@@ -644,7 +646,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 </div>
               </section>
             ) : (
-              <ModelTab config={config} session={session} providers={providers} templates={templates} protocols={protocols} setProviders={setProviders} updateCfg={updateCfg} onSessionReload={onSessionReload} flashStatus={flashStatus}
+              <ModelTab key={accessRevision} config={config} session={session} providers={providers} templates={templates} protocols={protocols} setProviders={setProviders} updateCfg={updateCfg} onSessionReload={onSessionReload} flashStatus={flashStatus}
                 editor={modelEditor} setEditState={setModelEdit} beforeChange={beforeModelChange} />
             )
           )}

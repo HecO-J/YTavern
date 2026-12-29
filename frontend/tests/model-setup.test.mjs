@@ -3,7 +3,7 @@ import test from "node:test";
 import {openApp, selectSettingsTab} from "./support/browser.mjs";
 
 async function setup(t, {remote = false, mini = false, existing = false, first = true, emptyReply = false,
-  firstSaveFails = false, profileId, loopback = false, portrait = false, fetchFails = false, health} = {}) {
+  firstSaveFails = false, profileId, loopback = false, portrait = false, fetchFails = false, health, local} = {}) {
   const session = {id:"one", character_id:"sample", active_branch_id:"main", profile_id:"cloud"};
   if (profileId) session.profile_id = profileId;
   const turn = (id, role, seq, text) => ({id, role, seq, session_id:session.id, branch_id:session.active_branch_id, active_swipe_index:0,
@@ -15,7 +15,7 @@ async function setup(t, {remote = false, mini = false, existing = false, first =
     {id:"cloud", name:"云端服务", base_url:"https://example.test", requires_key:true, has_api_key:false,
       protocol:"openai_compat", enabled:true, models:[{id:"chat", name:"对话", enabled:true}]},
     {id:"local", name:"本地服务", base_url:"http://localhost:1000", requires_key:false,
-      protocol:"openai_compat", enabled:false, models:[]},
+      protocol:"openai_compat", enabled:false, models:[], ...local},
   ];
   if (loopback) providers[0].base_url = "http://127.0.0.1:8000/v1";
   const config = {theme_settings:{bg_mode:portrait ? "studio":"plain", avatar_adapter_id:"portrait_2d"}, voice_settings:{},
@@ -51,8 +51,14 @@ async function setup(t, {remote = false, mini = false, existing = false, first =
             firstSaveFails = false;
             return {status:503, json:{detail:"保存失败，请稍后重试。"}};
           }
-          const {api_key, ...provider} = req.postDataJSON();
-          Object.assign(providers.find(p => p.id === provider.id), provider, api_key ? {has_api_key:true} : {});
+          const {api_key, model_changes = [], ...provider} = req.postDataJSON();
+          const saved = providers.find(p => p.id === provider.id);
+          Object.assign(saved, provider, api_key ? {has_api_key:true} : {});
+          for (const change of model_changes) {
+            const model = saved.models.find(m => m.id === change.id);
+            Object.assign(model, change);
+            if (change.context_window_override === null) delete model.context_window_override;
+          }
         }
         return {json:{providers}};
       }
@@ -193,7 +199,7 @@ test("a previously empty reply opens the missing provider and retries only the o
 });
 
 test("offline slash commands, loopback and keyless conversation overrides still send", async t => {
-  for (const [options,text] of [[{},"/时间"], [{loopback:true},"本机"], [{profileId:"local::chat"},"本地"]]) {
+  for (const [options,text] of [[{},"/时间"], [{loopback:true},"本机"], [{profileId:"local::chat",local:{enabled:true}},"本地"]]) {
     const {page, turns} = await setup(t, {first:false,...options});
     await page.locator("#chat-composer-input").fill(text);
     await page.getByRole("button", {name:"发送消息"}).click();
@@ -202,16 +208,45 @@ test("offline slash commands, loopback and keyless conversation overrides still 
 });
 
 test("the composer shows the conversation's own selection, including names with double colons", async t => {
-  const {page} = await setup(t, {first:false, profileId:"local::team::small"});
+  const {page} = await setup(t, {first:false, profileId:"local::team::small",local:{enabled:true}});
   assert.equal(await page.locator(".corner-model-tag span").innerText(), "team::small");
 });
+
+for (const local of [
+  {template:"ollama",revision:"new"},
+  {template:"custom",revision:"new",catalog_emptied:false,requires_key:true,base_url:"https://example.test"},
+]) {
+  test(local.template+" sends with a manual ID before a catalogue is published", async t=>{
+    const {page,turns}=await setup(t,{first:false,profileId:"local::manual",local:{...local,enabled:true,models:[]}});
+    assert.equal(await page.locator(".corner-model-tag span").innerText(),"manual");
+    await page.locator("#chat-composer-input").fill("手动模型");
+    await page.getByRole("button",{name:"发送消息"}).click();
+    await t.waitFor(()=>assert.deepEqual(turns.map(turn=>turn.text),["手动模型"]));
+  });
+}
+
+for (const models of [undefined,[]]) {
+  for (const enabled of [true,false]) {
+    const state=enabled ? "explicitly emptied" : "disabled";
+    test(state+" keyless provider preserves the draft with "+(models ? "empty" : "omitted")+" models", async t=>{
+      const {page,turns}=await setup(t,{first:false,profileId:"local::chat",local:{enabled,models,catalog_emptied:enabled}});
+      const input=page.locator("#chat-composer-input");
+      await input.fill("保留本地草稿");
+      await page.getByRole("button",{name:"发送消息"}).click();
+      assert.equal(await page.locator(".corner-model-tag span").innerText(),"重新选择模型");
+      await page.getByText("原对话模型已不可用，请为这段对话重新选择模型。",{exact:true}).first().waitFor({timeout:3000});
+      assert.equal(await input.inputValue(),"保留本地草稿");
+      assert.deepEqual(turns,[]);
+    });
+  }
+}
 
 test("a removed conversation provider keeps the draft and asks for a new selection", async t => {
   const {page, turns} = await setup(t, {first:false, loopback:true, profileId:"removed::old"});
   const input = page.locator("#chat-composer-input");
   await input.fill("保留这条草稿");
   await page.getByRole("button", {name:"发送消息"}).click();
-+  assert.equal(await page.locator(".corner-model-tag span").innerText(), "重新选择模型");
+  assert.equal(await page.locator(".corner-model-tag span").innerText(), "重新选择模型");
   await page.getByText("原对话模型已不可用，请为这段对话重新选择模型。", {exact:true}).first().waitFor({timeout:3000});
   assert.equal(await input.inputValue(), "保留这条草稿");
   assert.deepEqual(turns, []);

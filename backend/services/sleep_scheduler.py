@@ -3,25 +3,33 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from itertools import accumulate, islice
+from functools import partial
 import json
 import threading
 
 from backend.core.config_manager import context_limits, load_user_config
 from backend.core.logging_setup import get_logger
-from backend.core.security import get_profile_api_key, is_local_model_url
-from backend.llm.base import ConnectionProfile, GenerationParams
 from backend.core.model_selection import ModelSelectionError
+from backend.core.security import get_profile_api_key
+from backend.llm.base import ConnectionProfile, GenerationParams
+from backend.llm.contracts import WindowPlan
+from backend.llm.generation import resolve_generation
 from backend.memory.memory_guard import GuardedClaims
 from backend.memory.promise_grounding import near_term_request
 from backend.memory.retriever_v2 import _plain
-from backend.memory.sleep_budget import completed_turns, consolidation_messages
+from backend.memory.sleep_budget import (
+    SleepBudget, completed_group_costs, completed_turns, consolidation_messages, extraction_prefix,
+)
 from backend.memory.sleep_consolidator import SleepConsolidator
-from backend.prompt.context_budget import input_limit
+from backend.memory.window_policy import plan_window_cut
+from backend.prompt.context_budget import input_limit, read_calibration, without_tools
 from backend.prompt.preset_manager import PromptSources, estimate_tokens_offline
+from backend.prompt.token_cost import estimate_row_cost, read_with_attachment_costs
 from backend.services.connection_resolver import get_llm_adapter, resolve_connection_from_config
 from backend.storage.backup import DatabaseBackups
+from backend.storage.repositories.playback import has_pending_playback
 from backend.storage.repositories.sleep_repo import iter_sleep_messages, progress_held
 
 
@@ -74,8 +82,14 @@ def _consolidation_params(profile: ConnectionProfile) -> GenerationParams:
     effort = profile.extra_body.get("reasoning_effort")
     reasoning = profile.thinking_mode == "native_on" or (
         profile.thinking_mode == "auto" and effort and effort != "none")
-    return GenerationParams(temperature=0.1, max_tokens=8192 if reasoning else 3072,
-                            soft_content_char_limit=0)
+    # Resolve with headroom first. A vendor thinking budget above 3072 can
+    # otherwise be disabled before we know the request needs the larger size.
+    params = GenerationParams(temperature=0.1, max_tokens=8192, soft_content_char_limit=0, purpose="sleep")
+    params.resolved = resolve_generation(profile, params, purpose="sleep")
+    if not reasoning and not params.resolved.thinking_enabled:
+        params.max_tokens = 3072
+        params.resolved = resolve_generation(profile, params, purpose="sleep")
+    return params
 
 
 def _utc_stamp(value):
@@ -85,10 +99,6 @@ def _utc_stamp(value):
 
 def _visible_text(row):
     return _plain(row.get("display_text") or row.get("raw_content") or row.get("content"))
-
-
-def _turn_ends(rows):
-    return [end - 1 for end in accumulate(map(len, completed_turns(rows)))]
 
 
 def _window_tokens(row):
@@ -111,6 +121,14 @@ def _window_limits(settings):
     return limits["min_keep_turns_v2"], limits["max_window_turns"], limits["max_window_tokens"]
 
 
+def _window_cost(settings, legacy_lookup=None):
+    # Watermarks track the prompt envelope, including role separators and dense
+    # emoji. Preserve the original spoken-text/preview accounting for half windows.
+    if settings.get("window_strategy") == "watermark":
+        return partial(estimate_row_cost, legacy_lookup=legacy_lookup)
+    return _window_tokens
+
+
 def recent_prompt_window(rows, settings):
     """Bound the model's view independently of how far the durable summary has advanced."""
     keep, limit, budget = _window_limits(settings)
@@ -118,10 +136,11 @@ def recent_prompt_window(rows, settings):
         return rows
     # Group everything after a user message with that message. Never send a
     # dangling answer at the start or evict the current (unanswered) request.
+    measure = _window_cost(settings)
     first, turns, cost, pending = len(rows), 0, 0, 0
     for i in range(len(rows) - 1, -1, -1):
         row = rows[i]
-        pending += _window_tokens(row)
+        pending += measure(row)
         if row["role"] != "user" and i:
             continue
         if turns >= limit or (turns >= keep and cost + pending > budget):
@@ -134,38 +153,105 @@ def recent_prompt_window(rows, settings):
 
 
 def _fragment(rows, settings, reason):
-    ends = _turn_ends(rows)
-    if reason != "window":
-        minimum = 1 if reason in ("startup", "manual") else 2
-        return rows[:ends[-1]+1] if len(ends) >= minimum else []
-    return _window_fragment(rows, settings, ends)
+    if reason == "window":
+        eligible = [row for row in rows if row["role"] in ("user", "assistant")]
+        return eligible[:preview_window_status(eligible, settings).seal_row_count]
+    sizes = list(map(len, completed_turns(rows)))
+    minimum = 1 if reason in ("startup", "manual") else 2
+    return rows[:sum(sizes)] if len(sizes) >= minimum else []
 
 
-def _window_fragment(rows, settings, ends):
-    keep, limit, budget = _window_limits(settings)
-    if len(ends) < max(12, keep + 1):
-        return []
-    # Retry the oldest complete window, not half an ever-growing backlog.
-    # The next successful commit will move the cursor up to this cut only.
-    tokens = offset = 0
-    for count, end in enumerate(ends, 1):
-        tokens += sum(_window_tokens(row) for row in rows[offset:end+1])
-        offset = end + 1
-        if count >= max(12, keep + 1) and (count >= limit or tokens >= budget):
-            rows, ends = rows[:offset], ends[:count]
+def _window_plan(groups, ends, limits) -> WindowPlan:
+    keep = limits["min_keep_turns_v2"]
+    plan = plan_window_cut(groups, min_keep_turns=keep, max_window_turns=limits["max_window_turns"],
+                           max_window_tokens=limits["max_window_tokens"], strategy=limits["window_strategy"])
+    cut = plan.seal_group_count
+    if not cut or ends[cut - 1] is not None:
+        return plan
+    # Same-seq assistant tails are already in the group. Only a sequence
+    # spanning a new user turn needs a preceding cut or a larger whole group.
+    while cut and ends[cut - 1] is None:
+        cut -= 1
+    if not cut:
+        cut = next((i + 1 for i in range(plan.seal_group_count, len(groups) - keep)
+                    if ends[i] is not None), 0)
+    return replace(plan, should_seal=bool(cut), seal_group_count=cut,
+                   seal_row_count=sum(n for n, _ in groups[:cut]))
+
+
+def preview_window_status(rows, settings) -> WindowPlan:
+    """Describe completed turns before a draft or prompt cut, without scheduling work."""
+    limits = context_limits(settings)
+    eligible = (row for row in rows if row["role"] in ("user", "assistant"))
+    return _scan_window(eligible, limits)[0]
+
+
+def summary_target(limits):
+    return limits["summarizer_max_context_tokens"]
+
+
+def _scan_window(rows, limits, *, legacy_lookup=None, target=None, check_window=True):
+    """Keep only group sizes, costs and safe end positions while scanning the evidence."""
+    measure = _window_cost(limits, legacy_lookup)
+    groups, ends = [], []
+    first_safe = None
+    for group, end_seq in completed_group_costs(rows, measure):
+        groups.append(group)
+        ends.append(end_seq)
+        if target is None:
+            continue
+        if first_safe is None and end_seq is not None:
+            first_safe = len(groups)
+        if (len(groups) > limits["max_window_turns"] and first_safe is not None
+                and len(groups) >= first_safe + limits["min_keep_turns_v2"]):
             break
+        # An older backlog need not be scanned past an already full first batch.
+        if check_window and first_safe is not None and (len(groups) == 12 or len(groups) % 32 == 0):
+            plan = _window_plan(groups, ends, limits)
+            if plan.should_seal and (plan.strategy == "legacy_half" or
+                                     sum(cost for _, cost in groups[:plan.seal_group_count]) >= target):
+                break
+    return _window_plan(groups, ends, limits), ends
+
+
+def preview_stored_window(db, session, branch, start, limits) -> WindowPlan:
+    """Use the scheduler's first eligible window if the chat suffix was truncated."""
+    def read_snapshot(lookup):
+        with db.connect() as conn:
+            rows = iter_sleep_messages(conn, session, branch, start)
+            return _scan_window(rows, limits, legacy_lookup=lookup, target=summary_target(limits))[0]
+
+    return read_with_attachment_costs(read_snapshot)
+
+
+def _sleep_source(conn, session, branch, state, limits, reason, allow_short, target, *, legacy_lookup=None):
+    """Scan complete groups, then materialize only one candidate batch in the same snapshot."""
+    start = state.get("last_settled_seq", -1)
+    check_window = reason in ("window", "manual") or bool(state.get("pending_retry_count"))
+    rows = iter_sleep_messages(conn, session, branch, start)
+    plan, ends = _scan_window(rows, limits, legacy_lookup=legacy_lookup, target=target, check_window=check_window)
+    if not ends:
+        return [], False
+    # Ordinary idle/startup jobs still validate playback through the latest
+    # complete reply. Only a seal can operate on an older prefix while playing.
+    seal = (check_window or len(ends) > limits["max_window_turns"]) and plan.should_seal
+    if seal:
+        end = ends[plan.seal_group_count - 1]
+    elif allow_short:
+        start = max(start, state.get("last_extracted_seq", -1))
+        while ends and ends[-1] is None:
+            ends.pop()
+        if not ends:
+            return [], False
+        end = ends[-1]
+        minimum = 1 if reason in ("startup", "manual") else 2
+        previous = max((i for i, seq in enumerate(ends, 1) if seq is not None and seq <= start), default=0)
+        if (len(ends) - previous < minimum
+                or has_pending_playback(conn, session, branch, through_seq=end)):
+            return [], False
     else:
-        return []
-    # Greeting and proactive rows belong to their group but do not count as extra replies.
-    cut_turns = min(len(ends) // 2, len(ends) - keep)
-    return rows[:ends[cut_turns - 1] + 1]
-
-
-def preview_window_status(rows, settings):
-    """Count completed turns and check the same cut threshold without enqueuing a job."""
-    eligible = [row for row in rows if row["role"] in ("user", "assistant")]
-    ends = _turn_ends(eligible)
-    return len(ends), bool(_window_fragment(eligible, settings, ends))
+        return [], False
+    return extraction_prefix(iter_sleep_messages(conn, session, branch, start, end), target), seal
 
 
 def _world_terms(world):
@@ -334,23 +420,16 @@ class SleepScheduler:
                 # A failed full window can be retried before the usual idle period.
                 if not allow_short and not (reason == "idle" and state.get("pending_retry_count", 0)):
                     return None
-            start = state.get("last_settled_seq", -1)
             limits = context_limits(settings)
-            limit = limits["max_window_turns"]
-            with self.rt.db.connect() as conn:
-                rows = iter_sleep_messages(conn, session_id, branch_id, start)
-                turns = list(islice(completed_turns(rows), limit + 1))
-            visible = [row for turn in turns for row in turn]
-            # Ordinary idle/startup extraction must validate the latest reply
-            # (including playback) before committing. Only seal the older half
-            # for a window request, explicit repair, retry or an oversized backlog.
-            window_due = (reason == "window" or manual or bool(state.get("pending_retry_count"))
-                          or len(turns) > limit)
-            selected = _fragment(visible, settings, "window") if window_due else []
-            seal = bool(selected)
-            if not selected and allow_short:
-                extracted = state.get("last_extracted_seq", -1)
-                selected = _fragment([r for r in visible if r["seq"] > extracted], settings, reason)
+            target = summary_target(limits)
+
+            def read_snapshot(lookup):
+                with self.rt.db.connect() as conn:
+                    conn.execute("BEGIN")
+                    return _sleep_source(conn, session_id, branch_id, state, limits, reason, allow_short, target,
+                                         legacy_lookup=lookup)
+
+            selected, seal = read_with_attachment_costs(read_snapshot)
         if not selected:
             return None
         bundle = load_session_bundle(self.rt, session_id, branch_id=branch_id)
@@ -361,8 +440,8 @@ class SleepScheduler:
             raise ModelSelectionError()
         _, profile = resolve_connection_from_config(cfg, cfg.get("summarizer_provider_id") or active.id,
                                                      cfg.get("summarizer_model_id") or active.model_id)
-        return (selected, versions, profile, _world_terms(bundle["world_info"]), seal, recovering,
-                limits["max_context_tokens"])
+        profile = replace(profile, extra_body=without_tools(profile.extra_body))
+        return selected, versions, profile, _world_terms(bundle["world_info"]), seal, recovering, target
 
     async def run_due(self, session_id, branch_id, reason, *, now=None, restore_revision=None):
         selected = await asyncio.to_thread(self._prepare, session_id, branch_id, reason,
@@ -371,11 +450,14 @@ class SleepScheduler:
             return False
         messages, versions, profile, terms, seal, recovering, target = selected
         params = _consolidation_params(profile)
-        budget = input_limit(profile, params.max_tokens, target)
+        ratio, samples = await asyncio.to_thread(read_calibration, self.rt.db, profile)
+        scale = max(1.0, ratio)
+        limit = input_limit(profile, params.resolved, target, calibration_samples=samples, ema_ratio=scale)
+        budget = SleepBudget(limit, scale)
 
         async def complete(stage, instructions, payload):
             credential = get_profile_api_key(profile.id, base_url=profile.base_url)
-            if not credential and not is_local_model_url(profile.base_url):
+            if profile.requires_key and not credential:
                 raise ValueError("后台睡眠整理模型尚未配置凭据")
             parts = consolidation_messages(instructions, payload)
             result = await get_llm_adapter(profile.provider_type).complete_once(

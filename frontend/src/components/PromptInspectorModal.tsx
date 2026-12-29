@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { watchRemoteAccess } from "../hooks/useRemoteLock";
 import { api } from "../services/api";
-import type { CacheLint, PromptInspectResponse } from "../types";
+import { requestJson } from "../services/apiHttp";
+import type { CacheLint, PromptInspectResponse, Usage } from "../types";
 import { composerDraft } from "../state/conversationDraft";
+import { configAccessRevision, configAccessSignal, configSignal, messagesSignal, usageReceipts } from "../state/appStore";
+import { getActiveSwipe } from "./chat/messageActions";
+import { modelCapacity, strategyLabel, tokens } from "./context/contextFlow";
 import { CacheCheck, PromptMemoryDiagnostics } from "./PromptMemoryDiagnostics";
 
 import { openDiagnostics, uiError } from "../utils/uiError";
@@ -9,7 +14,22 @@ import { openDiagnostics, uiError } from "../utils/uiError";
 interface PromptInspectorModalProps {
   open: boolean;
   sessionId: string;
+  includeMessages: boolean;
   onClose: () => void;
+}
+
+type PreviewCounts = Pick<PromptInspectResponse, "total_estimated_tokens" | "static_prefix_tokens" | "context_budget">;
+
+// Older servers may send extra fields. Only keep numeric counts on a chat device.
+function previewCounts({total_estimated_tokens: total, static_prefix_tokens: prefix, context_budget: budget}: PreviewCounts) {
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(prefix)) throw new Error("预览统计不可用");
+  const input = budget?.estimated_input;
+  const limit = budget?.input_limit;
+  return {
+    total, prefix,
+    input: Number.isSafeInteger(input) ? input : undefined,
+    limit: Number.isSafeInteger(limit) ? limit : undefined,
+  };
 }
 
 const SEG_COLORS: Array<{ key: string; label: string; color: string }> = [
@@ -35,26 +55,54 @@ export function PromptInspectorModal(props: PromptInspectorModalProps) {
   return props.open ? <OpenInspector key={props.sessionId} {...props} /> : null;
 }
 
-function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
+function previousUsage(sessionId: string) {
+  const rows = messagesSignal.value;
+  for (let i=rows.length-1; i>=0; i--) {
+    const row = rows[i];
+    if (row.session_id===sessionId && row.role==="assistant" && !row.is_hidden) {
+      const swipe = getActiveSwipe(row);
+      if (!swipe) return;
+      const receipt = usageReceipts.value.get(swipe.id);
+      return {
+        cache_write_tokens: receipt?.cache_write_tokens ?? swipe.cache_write_tokens,
+        reasoning_tokens: receipt?.reasoning_tokens ?? swipe.reasoning_tokens,
+      };
+    }
+  }
+}
+
+function OpenInspector({ sessionId, includeMessages, onClose }: PromptInspectorModalProps) {
+  const [access] = useState(configAccessRevision);
+  const authorized = access === configAccessSignal.value;
   const [{text: draftText, attachments}] = useState(() => composerDraft.peek());
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [data, setData] = useState<PromptInspectResponse | null>(null);
+  const [data, setData] = useState<(PromptInspectResponse & {usage?: Partial<Usage>}) | null>(null);
+  const [counts, setCounts] = useState<ReturnType<typeof previewCounts>>();
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [failedLint, setFailedLint] = useState<CacheLint | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dlg = dialogRef.current;
-    if (!dlg) return;
+    if (!dlg || !authorized || access !== configAccessRevision) return;
     if (!dlg.open) dlg.showModal();
+    const stopWatching = watchRemoteAccess();
     const controller = new AbortController();
-    void api.inspectPrompt(sessionId, draftText, attachments, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) setData(res);
-      })
+    const current = () => !controller.signal.aborted && access === configAccessRevision;
+    // An empty context draft selects the read-only, offline preview on the server.
+    const preview = includeMessages
+      ? api.inspectPrompt(sessionId, draftText, attachments, controller.signal)
+        .then(res => { if (current()) setData(res); })
+      : requestJson<PreviewCounts>("/api/chat/inspect", {
+          method: "POST", headers: {"Content-Type": "application/json"}, signal: controller.signal,
+          body: JSON.stringify({session_id: sessionId, draft_text: draftText, attachments, context_draft: {}, include_messages: false}),
+        }).then(res => { if (current()) setCounts(previewCounts(res)); });
+    void preview
       .catch((e) => {
-        if (controller.signal.aborted) return;
-        if (e?.status === 422 && e.detail?.passed === false && Array.isArray(e.detail.issues)) {
+        if (!current()) return;
+        if (!includeMessages) {
+          setErr("试算失败，请稍后重试。");
+        } else if (e?.status === 422 && e.detail?.passed === false && Array.isArray(e.detail.issues)) {
           setFailedLint(e.detail);
         } else if (e?.status === 422 && typeof e.detail === "string" && e.detail.startsWith("上下文长度超出本轮预算")) {
           setErr("上下文长度超出本轮预算，请缩短消息、减少附件或检查模型容量与回复上限。");
@@ -63,10 +111,13 @@ function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (current()) setLoading(false);
       });
-    return () => controller.abort();
-  }, [sessionId, draftText, attachments]);
+    return () => {
+      stopWatching();
+      controller.abort();
+    };
+  }, [sessionId, draftText, attachments, authorized, includeMessages]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -90,11 +141,17 @@ function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
     };
   }, []);
 
+  if (!authorized) return null;
   const total = Math.max(1, data?.total_estimated_tokens || 1);
   const boundaryIdx = data?.static_prefix_message_count ?? -1;
   const fourLayers = data && "l1" in data.token_breakdown;
   const segments = fourLayers ? LAYERS : SEG_COLORS;
   const budget = data?.context_budget;
+  const capacity = modelCapacity(budget);
+  const strategy = budget?.window_strategy ?? configSignal.value?.memory_settings?.window_strategy;
+  const responseUsage = data?.usage;
+  const hasReceipt = responseUsage?.cache_write_tokens != null || responseUsage?.reasoning_tokens != null;
+  const usage = hasReceipt ? responseUsage : includeMessages ? previousUsage(sessionId) : undefined;
 
   return (
     <dialog
@@ -118,9 +175,15 @@ function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
 
       <div class="settings-content-pane scroller">
         {loading && <p>正在计算长度…</p>}
-        {err && <div class="badge-warn">{err} <button onClick={openDiagnostics}>查看日志</button></div>}
-        {failedLint && <div class="settings-group badge-warn" role="alert"><CacheCheck lint={failedLint}/></div>}
-        {data && !loading && (
+        {err && <div class="badge-warn">{err} {includeMessages && <button onClick={openDiagnostics}>查看日志</button>}</div>}
+        {!includeMessages && counts && <div class="settings-group">
+          <p class="field-hint">只读设备仅显示试算统计，不展示原文和来源。</p>
+          <div>总计约 {tokens(counts.total)} · 静态可缓存前缀 {tokens(counts.prefix)}</div>
+          {counts.input != null && counts.limit != null &&
+            <div>本轮预估输入 / 有效输入上限　{counts.input} / {counts.limit} tokens</div>}
+        </div>}
+        {includeMessages && failedLint && <div class="settings-group badge-warn" role="alert"><CacheCheck lint={failedLint}/></div>}
+        {includeMessages && data && !loading && (
           <>
             <div class="settings-group">
               <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;">
@@ -134,8 +197,12 @@ function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
               </div>
 
               {budget && <div class="field-hint">
-                <strong>输入预算 {budget.estimated_input} / {budget.input_limit} tokens</strong>
+                <div>模型标称容量（{capacity.source}{capacity.inputOnly?" · 仅输入":""}） {capacity.value ? tokens(capacity.value) : "未知"}</div>
+                <div>聊天预算目标 {tokens(budget.target)} · {strategyLabel(strategy)}</div>
+                <strong>本轮预估输入 / 有效输入上限　{budget.estimated_input} / {budget.input_limit} tokens</strong>
                 {budget.input_limit < budget.target && "（已按模型容量收紧）"}
+                <div>有效上限已考虑回复预留{budget.reserved_output_tokens!=null && " "+tokens(budget.reserved_output_tokens)}
+                  和安全余量{budget.safety_margin_tokens!=null && " "+tokens(budget.safety_margin_tokens)}。</div>
                 <div>已计入消息格式与图片余量，实际用量以服务商回执为准。</div>
                 <div>保留 {budget.retained_user_messages} 条用户侧消息（含本轮和自动提示）。
                   {budget.summary_pending && "后台整理中。"}
@@ -144,6 +211,11 @@ function OpenInspector({ sessionId, onClose }: PromptInspectorModalProps) {
                   {budget.song_reduced && "已精简歌单。"}
                   {budget.plugin_omitted && "本轮略去插件补充内容。"}
                 </div>
+              </div>}
+              {(usage?.cache_write_tokens!=null || usage?.reasoning_tokens!=null) && <div class="field-hint">
+                {hasReceipt ? "服务商回执" : "上轮回复回执"}
+                {usage.cache_write_tokens!=null && " · 缓存写入 "+tokens(usage.cache_write_tokens)}
+                {usage.reasoning_tokens!=null && " · 推理 "+tokens(usage.reasoning_tokens)}
               </div>}
               <div class="token-stack-bar" role="img" aria-label="各部分占比">
                 {segments.map((seg) => {

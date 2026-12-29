@@ -50,7 +50,14 @@ def _migrate_context_policy(memory: dict, saved: dict) -> dict:
     version = saved.get("context_policy_version")
     if type(version) is not int or version < defaults["context_policy_version"]:
         memory["context_policy_version"] = defaults["context_policy_version"]
+    # Undo the merged factory value so older, smaller chat targets also cap
+    # the initial summary budget. An explicit summary target stays independent.
+    if "summarizer_max_context_tokens" not in saved:
+        memory.pop("summarizer_max_context_tokens", None)
+    memory["window_strategy"] = saved.get("window_strategy", "legacy_half")
     memory.update(context_limits(memory))
+    comparable.setdefault("summarizer_max_context_tokens", memory["summarizer_max_context_tokens"])
+    comparable.setdefault("window_strategy", "legacy_half")
     return comparable
 
 

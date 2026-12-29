@@ -5,6 +5,7 @@ import { UiIcon } from "./UiIcon";
 import {
   activeSessionSignal, configSignal, characterDisplayName, characterNickname, statusNoticeSignal, streamingThoughtSignal,
   streamingVoiceExpected, isSpeakingSignal, isBusySignal, streamingMsgIdSignal, failedReplySignal,
+  streamingTurnIdSignal, turnWaitingSignal,
 } from "../state/appStore";
 import { safeUploadUrl } from "../utils/safeUrl";
 import { conversationProvider, needsModelKey } from "../utils/modelSetup";
@@ -13,6 +14,22 @@ import { useEditorFocus, useMessageMutation, type useMessageEditor } from "./cha
 import { useDisplayText, useStyledContent } from "./chat/styledTextCache";
 export { renderStyledContent } from "./chat/styledTextCache";
 export { type SaveMessageEdit, useMessageEditor } from "./chat/messageDraftStore";
+
+const waitingLabels = {
+  waiting_headers: "正在连接模型服务…",
+  waiting_first_token: "已接通，等待模型开始回复…",
+  queued: "模型排队处理中，可随时停止…",
+  reasoning: "正在深度思考…",
+};
+
+export function ReplyPending({fallback = "正在输入…"}: {fallback?: string}) {
+  const waiting = turnWaitingSignal.value;
+  const label = waiting && waiting.turnId === streamingTurnIdSignal.value ? waitingLabels[waiting.phase] : fallback;
+  return <div class="reply-pending" role="status">
+    <span class="reply-dots" aria-hidden="true"><i /><i /><i /></span>
+    <span>{label}</span>
+  </div>;
+}
 
 function formatSpeechDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
@@ -126,7 +143,7 @@ export function MessageBubble(props: MessageBubbleProps) {
   const displayText = useDisplayText(swipe.id, isStreamingThis, swipe.display_text || swipe.raw_content || "");
   const styled = useStyledContent(displayText);
   const empty = msg.role === "assistant" && !isStreamingThis && !displayText && !swipe.segments?.length && !swipe.attachments?.length;
-  const thinking = (isStreamingThis && !displayText) ||
+  const thinking = (isStreamingThis && !displayText.trim()) ||
     (empty && props.isLast && isBusySignal.value && !streamingMsgIdSignal.value);
   const hasNotice = empty && failedReplySignal.value?.swipeId === swipe.id &&
     statusNoticeSignal.value === failedReplySignal.value?.notice;
@@ -259,16 +276,13 @@ export function MessageBubble(props: MessageBubbleProps) {
             )}
 
             {thinking && (!showThoughtInline || !thoughtText.trim()) && (
-              <div class="reply-pending" role="status">
-                <span class="reply-dots" aria-hidden="true"><i /><i /><i /></span>
-                <span>{showThoughtInline ? "正在整理想法…" : "正在输入…"}</span>
-              </div>
+              <ReplyPending fallback={showThoughtInline ? "正在整理想法…" : undefined} />
             )}
             {empty && !thinking && (
               <EmptyReply key={swipe.id} swipe={swipe} canRetry={canManageHistory && rights.regenerate && msg.seq > 0} hasNotice={hasNotice}
                 onRetry={regenerate} />
             )}
-            {displayText && (
+            {displayText && !thinking && (
               <div class="bubble-text">
                 {styled}
                 {isStreamingThis && <span class="reply-caret" aria-hidden="true" />}

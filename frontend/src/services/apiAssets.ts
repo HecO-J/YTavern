@@ -1,3 +1,4 @@
+import { signal } from "@preact/signals";
 import type {
   CapsuleItem,
   CharacterCard,
@@ -10,11 +11,85 @@ import type {
   PresetSummary,
   ProviderItem,
   ProviderModelItem,
+  ProviderSnapshot,
   ProviderTemplate,
+  ProviderTestPayload,
+  ProviderTestResult,
+  ProviderUpsertPayload,
   QuickReplyItem,
   WorldInfoBook,
 } from "../types";
 import { requestJson } from "./apiHttp";
+
+// Shared by the API facade and direct asset callers. Keep the queue here so
+// asset-only imports never need to initialize the facade that spreads apiAssets.
+let configWrites = Promise.resolve();
+export let configAccessRevision = 0;
+export const configAccessSignal = signal(configAccessRevision);
+export function invalidateConfigWrites() {
+  configAccessSignal.value = ++configAccessRevision;
+  return configAccessRevision;
+}
+
+export function enqueueConfigWrite<T>(fn: () => Promise<T>, verify?: () => Promise<void>): Promise<T> {
+  const access = configAccessRevision;
+  const result = configWrites.then(async () => {
+    if (verify && access === configAccessRevision) await verify();
+    // The probe itself may have revoked access. Keep its write in this same queue slot.
+    if (access !== configAccessRevision) throw new DOMException("配置权限已变更", "AbortError");
+    return fn();
+  });
+  configWrites = result.then(() => {}, () => {});
+  return result;
+}
+
+// The legacy model editor forwards only snapshot.providers to its setter.
+const providerSnapshots = new WeakMap<ProviderItem[], ProviderSnapshot>();
+let providerWriteRevision = 0;
+let modelSelectionRevision = 0;
+export function markModelSelectionWrite() {
+  ++modelSelectionRevision;
+}
+export function snapshotForProviders(providers: ProviderItem[]): ProviderSnapshot {
+  return providerSnapshots.get(providers) ?? {providers};
+}
+
+function captureProviderRequest() {
+  const access = configAccessRevision;
+  const revision = providerWriteRevision;
+  return () => {
+    if (access !== configAccessRevision || revision !== providerWriteRevision) {
+      throw new DOMException("模型服务已变更", "AbortError");
+    }
+  };
+}
+
+async function requestProviders(url: string, init: RequestInit): Promise<ProviderSnapshot> {
+  const checkCurrent = captureProviderRequest();
+  const selection = modelSelectionRevision;
+  let snapshot = await requestJson<ProviderSnapshot>(url, init);
+  checkCurrent();
+  if (!Array.isArray(snapshot.providers)) throw new Error("模型服务列表不完整，请重新读取。");
+  if (init.method === "POST" || init.method === "DELETE") ++providerWriteRevision;
+  else if (selection !== modelSelectionRevision) snapshot = catalogueOnly(snapshot);
+  providerSnapshots.set(snapshot.providers, snapshot);
+  return snapshot;
+}
+
+function catalogueOnly({providers, revision}: ProviderSnapshot): ProviderSnapshot {
+  return {providers, revision};
+}
+
+function saveProvider(payload: ProviderUpsertPayload, verify?: () => Promise<void>) {
+  // Old callers spread a response item. Never post credential hints or response revisions.
+  const {id, template, name, protocol, vendor, vendor_dialect, base_url, enabled, requires_key,
+    api_key, expected_revision, models, model_changes, remove_model_ids} = payload;
+  const body = JSON.stringify({id, template, name, protocol, vendor, vendor_dialect, base_url, enabled, requires_key,
+    api_key, expected_revision, models, model_changes, remove_model_ids});
+  return enqueueConfigWrite(() => requestProviders("/api/providers", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body,
+  }), verify);
+}
 
 function readCard(value: unknown): CharacterCard {
   const data = (value as CharacterCard | null)?.data;
@@ -186,38 +261,40 @@ export const apiAssets = {
     requestJson<PresetDetail>(characterAssetUrl(`/api/presets/${encodeURIComponent(id)}/reset_override`, characterId), { method: "POST" }),
 
   getProviderTemplates: (signal?: AbortSignal) => requestJson<{ templates: ProviderTemplate[] }>("/api/providers/templates", { signal }),
-  listProviders: (signal?: AbortSignal) =>
-    requestJson<{
-      active_provider_id: string;
-      active_model_id: string;
-      summarizer_provider_id: string;
-      summarizer_model_id: string;
-      providers: ProviderItem[];
-    }>("/api/providers", { signal }),
-  upsertProvider: (payload: ProviderItem & { api_key?: string }) =>
-    requestJson<{
-      active_provider_id: string;
-      active_model_id: string;
-      providers: ProviderItem[];
-    }>("/api/providers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
-  deleteProvider: (id: string) =>
-    requestJson<{ providers: ProviderItem[] }>(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  fetchProviderModels: (id: string, signal?: AbortSignal) =>
-    requestJson<{ models: ProviderModelItem[]; fetched_count: number }>(
+  listProviders: (signal?: AbortSignal) => requestProviders("/api/providers", {signal, cache: "no-store"}),
+  saveProvider,
+  upsertProvider: saveProvider,
+  deleteProvider: async (id: string, expectedRevision: string) => {
+    if (typeof expectedRevision !== "string" || !expectedRevision.trim()) {
+      throw new Error("请等待服务列表刷新后重新确认移除。");
+    }
+    const query = "?expected_revision=" + encodeURIComponent(expectedRevision);
+    return enqueueConfigWrite(() => requestProviders(`/api/providers/${encodeURIComponent(id)}${query}`, { method: "DELETE" }));
+  },
+  fetchProviderModels: async (id: string, signal?: AbortSignal) => {
+    const checkCurrent = captureProviderRequest();
+    const result = await requestJson<Partial<ProviderSnapshot> & { models?: ProviderModelItem[]; fetched_count: number }>(
       `/api/providers/${encodeURIComponent(id)}/fetch_models`,
       { method: "POST", signal }
-    ),
-  testProvider: (id: string, modelId?: string, signal?: AbortSignal) =>
-    requestJson<{ ok: boolean; model_id: string; latency_ms: number; reply?: string; error?: string; notice?: string }>(
+    );
+    checkCurrent();
+    // Older servers only return the fetched models and count.
+    const snapshot = Array.isArray(result.providers) ? { ...result, providers: result.providers }
+      : await requestProviders("/api/providers", {signal, cache: "no-store"});
+    const models = result.models ?? snapshot.providers.find(p => p.id === id)?.models ?? [];
+    // A catalogue refresh has no authority over model choices, including
+    // when an older server required a second GET to supply the catalogue.
+    const catalogue = catalogueOnly(snapshot);
+    providerSnapshots.set(catalogue.providers, catalogue);
+    return {...catalogue, models, fetched_count: result.fetched_count};
+  },
+  testProvider: (id: string, payload: ProviderTestPayload | string = {}, signal?: AbortSignal) =>
+    requestJson<ProviderTestResult>(
       `/api/providers/${encodeURIComponent(id)}/test`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model_id: modelId || "" }),
+        body: JSON.stringify(typeof payload === "string" ? {model_id: payload} : payload),
         signal,
       }
     ),

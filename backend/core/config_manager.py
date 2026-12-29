@@ -2,12 +2,14 @@
 """分层配置管理：隔离非敏感用户偏好 (user_data/config.json) 与敏感密钥 (secrets.local.json)，升级至两级渠道-模型标准。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 from backend.avatar.base import normalize_avatar_settings
 from backend.core import config_migrations as _migrations
@@ -24,6 +26,7 @@ from backend.core.local_data import CONFIG_UNREADABLE, LocalDataError, read_docu
 from backend.core.model_selection import select_provider_model
 from backend.core.performance import startup_device_defaults
 from backend.core.recall_policy import plan_recall_flow
+from backend.core.security import public_settings, url_origin
 from backend.core.config_defaults import (
     DEFAULT_CONFIG,
     DEFAULT_PROVIDERS,
@@ -45,6 +48,7 @@ from backend.core.config_normalize import (
     _normalize_voice_section, context_limits, normalize_quick_replies, validate_document as _validate_document,
 )
 from backend.core.config_migrations import _migrate_context_policy
+from backend.llm.vendors import resolve_dialect_id, resolve_vendor_id
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -198,6 +202,48 @@ def load_user_config(path: Path | None = None) -> Dict[str, Any]:
         return cfg
 
 
+def update_provider_metadata(
+    previous: list[dict], current: list[dict], provider_key: tuple[str, str] | None = None,
+) -> None:
+    """Derive server-owned state from disk, including when a client replaces the whole array."""
+    by_id = {provider["id"]: provider for provider in previous}
+    for provider in current:
+        pid = provider["id"]
+        old = by_id.get(pid, {})
+        had_catalogue = bool(old.get("models")) or old.get("catalog_emptied") is True
+        if not provider.get("models") and (had_catalogue or provider.get("catalog_emptied") is True):
+            provider["catalog_emptied"] = True
+        else:
+            provider.pop("catalog_emptied", None)
+
+        # Legacy catalogues lack a remote label. Capture the previous name on
+        # the first local rename, including edits made before a fetch starts.
+        old_models = {m["id"]: m for m in old.get("models", [])}
+        for model in provider.get("models", []):
+            prior = old_models.get(model["id"])
+            if prior and "remote_name" not in model:
+                if "remote_name" in prior or model.get("name") != prior.get("name"):
+                    model["remote_name"] = prior.get("remote_name") or prior.get("name") or model["id"]
+
+        # Origin changes invalidate the old key in provider_key_change. Only
+        # count writes/clears, never derive public state from a key's value.
+        revision = old.get("key_revision", 0)
+        if type(revision) is not int or revision < 0:
+            revision = 0
+        if (provider_key and provider_key[0] == pid) or (
+                old and url_origin(old.get("base_url")) != url_origin(provider.get("base_url"))):
+            revision += 1
+        if revision:
+            provider["key_revision"] = revision
+        else:
+            provider.pop("key_revision", None)
+
+
+def _providers_mutation_seq(cfg: Mapping[str, Any]) -> int:
+    seq = cfg.get("providers_mutation_seq", 0)
+    return seq if type(seq) is int and seq >= 0 else 0
+
+
 def save_user_config(cfg: Dict[str, Any], path: Path | None = None, *,
                      provider_key: tuple[str, str] | None = None) -> Dict[str, Any]:
     """线程安全的原子写盘保存，自动剥离历史废弃键。"""
@@ -212,9 +258,13 @@ def save_user_config(cfg: Dict[str, Any], path: Path | None = None, *,
 
         _snapshot(clean)
         previous = (old or {}).get("providers") or DEFAULT_PROVIDERS
+        update_provider_metadata(previous, clean["providers"], provider_key)
+        # Only the on-disk counter survives a full client replacement or deletion of a provider.
+        providers_changed = provider_key is not None or previous != clean["providers"]
+        clean["providers_mutation_seq"] = _providers_mutation_seq(old or {}) + int(providers_changed)
         # Exported workspaces and explicitly supplied test paths never share keys.
         credentials = nullcontext()
-        if path == USER_CONFIG_FILE and (provider_key or previous != clean["providers"]):
+        if path == USER_CONFIG_FILE and providers_changed:
             from backend.core.security import provider_key_change
             credentials = provider_key_change(previous, clean["providers"], provider_key)
         with credentials:
@@ -224,6 +274,47 @@ def save_user_config(cfg: Dict[str, Any], path: Path | None = None, *,
 
 class CharacterChangedError(ValueError):
     pass
+
+
+class ProvidersRevisionConflict(ValueError):
+    def __init__(self, revision: str):
+        super().__init__("模型渠道已更改，请刷新后重试。")
+        self.revision = revision
+
+
+def provider_settings_for_storage(providers: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """Drop response-only fields when older clients send a complete view back."""
+    clean = public_settings([dict(provider) for provider in providers])
+    for provider in clean:
+        provider.pop("revision", None)
+        # A read/write round trip of the pristine templates must still compare
+        # equal to DEFAULT_PROVIDERS. Keep actual overrides, not inferred labels.
+        if provider.get("vendor_dialect") == resolve_dialect_id({**provider, "vendor_dialect": ""}):
+            provider.pop("vendor_dialect")
+        if provider.get("vendor") == resolve_vendor_id({**provider, "vendor": ""}):
+            provider.pop("vendor")
+        for model in provider.get("models", []):
+            model.pop("capabilities", None)
+    return clean
+
+
+def compute_providers_revision(providers: Sequence[Mapping[str, Any]], mutation_seq: int = 0) -> str:
+    """Hash the public settings and their mutation counter, never the credentials."""
+    clean = provider_settings_for_storage(providers)
+    canonical = json.dumps([mutation_seq, clean], ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def current_providers_revision(cfg: Mapping[str, Any]) -> str:
+    return compute_providers_revision(cfg.get("providers", []), _providers_mutation_seq(cfg))
+
+
+def check_providers_revision(cfg: dict, expected_revision: str | None) -> None:
+    if expected_revision is not None:
+        current = current_providers_revision(cfg)
+        if current != expected_revision:
+            raise ProvidersRevisionConflict(current)
 
 
 def mutate_user_config(
@@ -238,6 +329,21 @@ def mutate_user_config(
         result = mutator(cfg)
         saved = save_user_config(cfg, path, provider_key=provider_key)
         return saved, result
+
+
+def update_providers_atomic(
+    mutator: Callable[[Dict[str, Any]], Any],
+    path: Path | None = None,
+    *,
+    expected_revision: str | None = None,
+    provider_key: tuple[str, str] | None = None,
+) -> Tuple[Dict[str, Any], Any]:
+    """Check the version inside the same config/key transaction as the edit."""
+    def checked(cfg: Dict[str, Any]) -> Any:
+        check_providers_revision(cfg, expected_revision)
+        return mutator(cfg)
+
+    return mutate_user_config(checked, path, provider_key=provider_key)
 
 
 def update_user_config(changes: Dict[str, Any], path: Path | None = None, *, expected_character_id: str | None = None) -> Dict[str, Any]:

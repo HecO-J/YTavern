@@ -1,14 +1,14 @@
 import {useLayoutEffect, useRef, useState} from "preact/hooks";
 import {useMemoryAccess} from "../../hooks/useMemoryAccess";
 import type {ContextDraft, Link, RecallFlow} from "../../types/context";
-import {activeSessionSignal, captureCharacterContext, messagesSignal} from "../../state/appStore";
+import {activeSessionSignal, captureCharacterContext, configAccessRevision, messagesSignal} from "../../state/appStore";
 import {peekConversationDraft} from "../../state/conversationDraft";
 import type {SettingsTabContextProps} from "../settings/SettingsShared";
 import {UiIcon} from "../UiIcon";
 import {ContextCanvas} from "./ContextCanvas";
 import {Comparison, DiagramDetails, FlowDetails, InputLayers, WorkbenchDialog} from "./ContextPanels";
 import {MemoryGraph} from "./MemoryGraph";
-import {budgetFields,changedSettings,cost,directFlow,fmt,insert,linkError,problems,readSettings,removeStep,rules,ruleTypes,sameEdge,title} from "./contextFlow";
+import {changedSettings,cost,directFlow,fieldsForStrategy,fmt,insert,linkError,problems,readSettings,removeStep,rules,ruleTypes,sameEdge,title} from "./contextFlow";
 import {useContextPreview} from "./useContextPreview";
 import {diagram,initialNode,views,type View} from "./workflowViews";
 
@@ -44,8 +44,9 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
   const session = activeSessionSignal.value;
   const branch = session?.active_branch_id || "";
   const latest = messagesSignal.value.at(-1);
-  const timeline = [latest?.id,latest?.updated_at,latest?.active_swipe_index,session?.preset_id,session?.persona_id,access].join("/");
-  const scope = {character,sessionId,branch,timeline,text:question,attachments:attachments?original.attachments:[]};
+  const timeline = [latest?.id,latest?.updated_at,latest?.active_swipe_index,session?.persona_id,access].join("/");
+  const accessRevision = configAccessRevision;
+  const scope = {character,sessionId,branch,timeline,text:question,attachments:attachments?original.attachments:[],config,session,canEdit};
   const base = readSettings(config.memory_settings), draft = history.draft ?? base;
   const patch = changedSettings(base,draft);
   const dirty = !!Object.keys(patch).length;
@@ -57,12 +58,16 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
     return ()=>{leaveGuard.current=null;};
   },[leaveGuard,dirty,saving]);
   const flow = draft.recall_flow, disconnected = problems(flow);
-  const invalid = budgetFields.find(f=>!Number.isInteger(draft[f.name])||draft[f.name]<f.min||draft[f.name]>f.max);
+  const invalid = fieldsForStrategy(draft.window_strategy).find(f=>!Number.isInteger(draft[f.name])||draft[f.name]<f.min||draft[f.name]>f.max);
   const valid = !invalid && !disconnected.length;
-  const baseline = useContextPreview(scope,checked ? base : null,revision);
-  const trial = useContextPreview(scope,checked && dirty && valid ? draft : null,revision,true);
+  // The stats response also omits retrieval traces and activated world entries.
+  const details = ["input","recall","graph","identity"].includes(view);
+  const compareRecall = !!patch.recall_flow && (view==="recall" || modal?.type==="review");
+  const baseline = useContextPreview(scope,checked ? base : null,revision,false,compareRecall || (details && !dirty));
+  const trial = useContextPreview(scope,checked && dirty && valid ? draft : null,revision,true,details || compareRecall);
   const preview = dirty ? trial : baseline;
   const data = preview.data;
+  const editable = canEdit && !data?.workbench.redacted && !baseline.data?.workbench.redacted;
   const current = diagram(view,draft,data);
   const selected = current.nodes.some(n=>n.id===selection) ? selection : initialNode[view];
   const rule = flow.nodes.find(n=>n.id===selected) || flow.nodes[0];
@@ -102,7 +107,7 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
     setText(question);setTestAttachments(attachments);setModal({type:"question"});
   }
   async function apply() {
-    if (saving || !data || !dirty || !valid || !rangeSession() || !canEdit) return;
+    if (saving || !data || !dirty || !valid || !rangeSession() || !editable || accessRevision!==configAccessRevision) return;
     setSaving(true);setSaveError("");
     try {
       await updateCfg({memory_settings:patch});
@@ -164,7 +169,8 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
       </button>
       <div class="cw-row" aria-live="polite">
         <small>{preview.pending?"试算中…":amount==null?"暂未估算":"本轮估算"}</small>
-        {amount!=null && <span class="cw-amount"><b>{fmt(amount)}</b> / {fmt(data?.context_budget?.input_limit??draft.max_context_tokens)} token</span>}
+        {amount!=null && <span class="cw-amount"><b>{fmt(amount)}</b>
+          {data?.context_budget?.input_limit!=null && " / "+fmt(data.context_budget.input_limit)} token</span>}
         <button class="ghost-btn" onClick={()=>refresh(n=>n+1)} disabled={!sessionId||preview.pending}>刷新</button>
       </div>
     </div>
@@ -195,7 +201,8 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
       </div>
     </div>}
     <div class="cw-workspace">
-    {view==="input"? <InputLayers p={data} open={go}/> : view==="graph"? <MemoryGraph
+    {view==="input"? <InputLayers p={data} open={go}/> : view==="graph" && !editable ?
+      <div class="cw-explain"><h4>活记忆</h4><p>只读设备仅显示试算统计，无法查看记忆原文和来源。</p></div> : view==="graph"? <MemoryGraph
       key={access} scope={scope} data={data} canEdit={canEdit} full={full} focus={focus} onFocus={setFocus}
       onSaved={()=>refresh(n=>n+1)} onFlow={()=>go("recall","out")}/> : <>
       <ContextCanvas layoutKey={view} nodes={current.nodes} edges={current.edges} selected={selected} full={full}
@@ -244,11 +251,14 @@ export function ContextWorkbench({character,sessionId,config,updateCfg,leaveGuar
         </select>
       </div>}
     </WorkbenchDialog>}
-    {modal?.type==="review" && data && <WorkbenchDialog heading="试算对比" close={()=>setModal(null)} busy={saving}>
+    {modal?.type==="review" && <WorkbenchDialog heading="试算对比" close={()=>setModal(null)} busy={saving}>
+      {preview.pending || baseline.pending ? <p role="status">正在读取对比明细…</p> :
+      !data ? <p role="alert">{preview.error || "试算不可用，请关闭后重试。"}</p> : <>
       <Comparison base={base} draft={draft} before={baseline.data} after={data}/>
       {saveError && <p role="alert">{saveError}</p>}
       {!dirty?<p>尚未调整规则。可在工作流中修改原话窗口、预算或召回步骤。</p>:
-        canEdit?<button class="primary-btn" disabled={saving} onClick={()=>void apply()}>{saving?"应用中…":"应用到所有角色"}</button>:<p>当前设备只可试算。</p>}
+        editable?<button class="primary-btn" disabled={saving} onClick={()=>void apply()}>{saving?"应用中…":"应用到所有角色"}</button>:<p>当前设备只可试算。</p>}
+      </>}
     </WorkbenchDialog>}
     {modal?.type==="leave" && <WorkbenchDialog heading="离开工作台？" close={()=>setModal(null)}>
       <p>尚未应用的规则会丢失。已经保存的记忆不受影响。</p>

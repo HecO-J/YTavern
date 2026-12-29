@@ -27,7 +27,15 @@ export interface ChatAttachment {
   preview_text?: string;
 }
 
-export interface SwipeItem {
+export interface Usage {
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
+}
+
+export interface SwipeItem extends Usage {
   id: string;
   message_id: string;
   swipe_index: number;
@@ -37,9 +45,6 @@ export interface SwipeItem {
   raw_content: string;
   display_text: string;
   attachments?: ChatAttachment[];
-  prompt_tokens: number;
-  cached_tokens: number;
-  completion_tokens: number;
   model_id: string;
   created_at?: string;
   segments: SpeechSegment[];
@@ -143,18 +148,29 @@ export interface RetrievalInspection {
   blocked: Array<{id: string; source_type: string; reason: string}>;
 }
 
+export interface ContextBudgetSummary {
+  target: number;
+  input_limit: number;
+  estimated_input: number;
+  retained_user_messages: number;
+  removed_for_window: number;
+  removed_for_capacity: number;
+  summary_pending: boolean;
+  song_reduced: boolean;
+  plugin_omitted: boolean;
+  model_context_window?: number;
+  model_input_limit?: number;
+  reserved_output_tokens?: number;
+  safety_margin_tokens?: number;
+  capacity_source?: import("./provider").CapabilitySource;
+  window_strategy?: "legacy_half" | "watermark";
+  max_allowed_context_tokens?: number;
+  max_allowed_window_tokens?: number;
+  max_allowed_window_turns?: number;
+}
+
 export interface PromptInspectResponse {
-  context_budget?: {
-    target: number;
-    input_limit: number;
-    estimated_input: number;
-    retained_user_messages: number;
-    removed_for_window: number;
-    removed_for_capacity: number;
-    summary_pending: boolean;
-    song_reduced: boolean;
-    plugin_omitted: boolean;
-  } | null;
+  context_budget?: ContextBudgetSummary | null;
   model_id: string;
   provider_type: string;
   token_scale: number;

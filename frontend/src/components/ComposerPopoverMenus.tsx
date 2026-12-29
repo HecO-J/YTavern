@@ -1,5 +1,6 @@
 import type { RefObject } from "preact";
 import { closePopoverMenu, usePopoverMenu } from "../hooks/usePopoverMenu";
+import { configAccessUnverified } from "../state/appStore";
 
 interface ComposerPopoverMenusProps {
   canManageHistory: boolean;
@@ -19,6 +20,7 @@ interface ComposerPopoverMenusProps {
   ttsUnavailable?: boolean;
   onToggleAuthorNote: () => void;
   onOpenInspector: () => void;
+  onOpenModels: () => void;
   onQuickCreateBranch: (isCheckpoint: boolean) => void;
   onToggleAutoPlayTts: (nextVal: boolean) => void;
   onOpenSettingsTab: (tab: "model" | "sessions" | "voice" | "quick") => void;
@@ -87,6 +89,7 @@ export function ComposerFunctionMenu(
     | "ttsUnavailable"
     | "onToggleAuthorNote"
     | "onOpenInspector"
+    | "onOpenModels"
     | "onQuickCreateBranch"
     | "onToggleAutoPlayTts"
     | "onOpenSettingsTab"
@@ -131,9 +134,10 @@ export function ComposerFunctionMenu(
           >
             场景导演便签{hasAuthorNote ? "（已设）" : ""}
           </button>}
-          <button type="button" disabled={!hasActiveSession} onClick={(ev) => actAndClose(ev, onOpenInspector)}>
-            预览发送内容
-          </button>
+          {!configAccessUnverified.value &&
+            <button type="button" disabled={!hasActiveSession} onClick={(ev) => actAndClose(ev, onOpenInspector)}>
+              预览发送内容
+            </button>}
           {props.canManageHistory && <>
             <button type="button" disabled={!hasActiveSession} onClick={(ev) => actAndClose(ev, () => onQuickCreateBranch(true))}>
               保存当前检查点
@@ -158,6 +162,10 @@ export function ComposerFunctionMenu(
           </button>
           <button type="button" onClick={(ev) => actAndClose(ev, () => onOpenSettingsTab("sessions"))}>
             {props.canManageHistory ? "对话列表与导出管理" : "对话列表"}
+          </button>
+          <button class="composer-model-entry" type="button" aria-haspopup="dialog"
+            onClick={ev => actAndClose(ev, props.onOpenModels)}>
+            {props.canManageHistory ? "切换对话模型" : "查看当前对话模型"}
           </button>
         </div>
       </div>

@@ -1,6 +1,6 @@
 import type { SongCuePayload } from "../services/apiSongs";
 import type { AvatarStateEventData } from "./avatar";
-import type { SwipeItem } from "./chat";
+import type { SwipeItem, Usage } from "./chat";
 
 interface Envelope {
   turn_id?: number;
@@ -11,6 +11,12 @@ interface Envelope {
   epoch?: number;
 }
 
+export interface TurnStatus {
+  turn_id: number;
+  phase: "waiting_headers" | "waiting_first_token" | "queued" | "reasoning";
+  elapsed_ms?: number;
+}
+
 export interface ReplyStart extends Envelope {
   turn_id: number;
   message_id: string;
@@ -19,6 +25,8 @@ export interface ReplyStart extends Envelope {
   track_playback?: boolean;
   thought_text?: string;
   display_text?: string;
+  waiting_phase?: TurnStatus["phase"];
+  waiting_elapsed_ms?: number;
 }
 
 export interface ReplyText {
@@ -29,7 +37,17 @@ export interface ReplyText {
   raw_content?: string;
   cancelled?: boolean;
   reply_status?: SwipeItem["reply_status"];
-  usage?: Partial<Pick<SwipeItem, "prompt_tokens" | "cached_tokens" | "completion_tokens">>;
+  usage?: Partial<Usage>;
+}
+
+export interface TurnError extends ReplyText {
+  turn_id: number;
+  code?: string;
+  notice?: string;
+  retry_swipe_id?: string | null;
+  phase?: string;
+  retryable?: boolean;
+  finish_reason?: string;
 }
 
 export interface VoiceState {
@@ -88,6 +106,7 @@ interface Payloads {
   memory_sleep_paused: {notice: string};
   plugins_changed: {active_character_id?: string};
   turn_started: ReplyStart;
+  turn_status: TurnStatus;
   reading_started: {turn_id: number; playback_client: string};
   speech_plan: {turn_id: number; segments: number[]};
   thought_delta: {turn_id: number; delta: string};
@@ -104,7 +123,7 @@ interface Payloads {
   turn_skipped: Completed;
   turn_aborted: {keep_generated?: boolean};
   tts_error: {seg_idx?: number; code?: string};
-  turn_error: ReplyText & {turn_id: number; code?: string; notice?: string; retry_swipe_id?: string | null};
+  turn_error: TurnError;
 }
 
 export type SessionEvent = {

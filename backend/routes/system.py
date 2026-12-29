@@ -10,17 +10,24 @@ import time
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from backend.attachments.registry import get_attachment_registry
 from backend.core.config_defaults import DEFAULT_CONFIG, DEFAULT_PROVIDERS
-from backend.core.config_manager import _CONFIG_LOCK, CharacterChangedError, load_user_config, update_user_config
+from backend.core.config_manager import (
+    _CONFIG_LOCK, CharacterChangedError, ProvidersRevisionConflict, check_providers_revision,
+    current_providers_revision, load_user_config,
+    provider_settings_for_storage, update_provider_metadata, update_user_config,
+)
 from backend.core.local_data import LocalDataError
+from backend.core.model_selection import ModelSelectionError, select_provider_model
 from backend.core.security import load_secrets, provider_has_key, public_settings, validate_providers, validate_public_settings
 from backend.core.instance import instance_id
 from backend.core.performance import probe_nvidia_vram
 from backend.core.paths import APP_ROOT, USER_DATA_DIR, is_ascii_path, resolve_asr_models_dir, resolve_embedding_model_dir
-from backend.llm.registry import list_protocol_specs
+from backend.llm.registry import list_protocol_specs, provider_protocol, require_protocol
 from backend.remote.auth import remote_settings_view
+from backend.services.connection_resolver import add_provider_capabilities
 from backend.services.runtime import AppRuntime, public_voice_state
 from backend.core.paths import resolve_stage_player_exe
 from backend.voice.factory import probe_tts_engines, resolve_requested_engine
@@ -39,6 +46,8 @@ def _remote(request: Request) -> bool:
 
 def _config_view(request: Request, cfg: dict) -> dict:
     view = public_settings(cfg)
+    view["providers_revision"] = current_providers_revision(cfg)
+    add_provider_capabilities(view.get("providers", []))
     if _remote(request):
         device = request.scope.get("tavern_remote_device")
         view = remote_settings_view(view, full_control=getattr(device, "permission", "") == "full_control")
@@ -168,6 +177,16 @@ def get_config(request: Request) -> Dict[str, Any]:
     return _config_with_model_setup(request, load_user_config())
 
 
+def _validate_active_model(cfg: dict) -> None:
+    if any(not isinstance(cfg.get(key), str) or not cfg[key].strip()
+           for key in ("active_provider_id", "active_model_id")):
+        raise ModelSelectionError()
+    provider, model = select_provider_model(cfg)
+    if provider.get("enabled", True) is not True or model.get("enabled", True) is not True:
+        raise ModelSelectionError()
+    require_protocol(provider_protocol(provider))
+
+
 @router.patch("/config")
 async def patch_config(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(payload, dict):
@@ -227,7 +246,9 @@ async def patch_config(request: Request, payload: Dict[str, Any]) -> Dict[str, A
         validate_public_settings(changes)
         if "providers" in changes:
             validate_providers(changes["providers"])
-            changes["providers"] = public_settings(changes["providers"])
+            for provider in changes["providers"]:
+                require_protocol(provider_protocol(provider))
+            changes["providers"] = provider_settings_for_storage(changes["providers"])
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     rt = getattr(request.app.state, "rt", None)
@@ -243,6 +264,20 @@ async def patch_config(request: Request, payload: Dict[str, Any]) -> Dict[str, A
         # The disk write survives a cancelled HTTP request. Enqueue the mic
         # notification in commit order before another tab can write again.
         with _CONFIG_LOCK:
+            revision = payload.get("expected_revision", payload.get("providers_revision")) if "providers" in changes else None
+            selecting = "active_provider_id" in changes or "active_model_id" in changes
+            if revision is not None or selecting:
+                current = load_user_config()
+                check_providers_revision(current, revision)
+            if selecting:
+                # Validate both halves of a partial selection against the same
+                # catalogue that will be saved. Unrelated edits may keep stale IDs.
+                if "providers" in changes:
+                    update_provider_metadata(current["providers"], changes["providers"])
+                try:
+                    _validate_active_model({**current, **changes})
+                except ModelSelectionError as exc:
+                    raise HTTPException(400, str(exc)) from exc
             saved = update_user_config(changes, expected_character_id=payload.get("expected_character_id"))
             updates = getattr(request.app.state, "updates", None)
             if updates is not None and "update_settings" in changes and not loop.is_closed():
@@ -253,6 +288,8 @@ async def patch_config(request: Request, payload: Dict[str, Any]) -> Dict[str, A
 
     try:
         updated = await asyncio.to_thread(save)
+    except ProvidersRevisionConflict as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "revision": exc.revision})
     except CharacterChangedError as exc:
         raise HTTPException(409, str(exc)) from exc
     except (TypeError, ValueError, OverflowError) as exc:

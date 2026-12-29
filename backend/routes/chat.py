@@ -12,10 +12,13 @@ from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.attachments.registry import get_attachment_registry
+from backend.attachments.registry import get_attachment_registry, legacy_text_metadata
 from backend.core.config_manager import load_user_config
+from backend.core.config_normalize import (
+    SUMMARIZER_CONTEXT_CAP, WATERMARK_CONTEXT_BOUNDS, context_strategy_bounds,
+)
 from backend.core.events import AvatarStateEvent, PlaybackTarget
 from backend.core.logging_setup import attach_task_exception_logger
 from backend.core.paths import AUDIO_CACHE_DIR, EXPORTS_DIR, UPLOADS_DIR
@@ -27,7 +30,7 @@ from backend.services.runtime import AppRuntime, public_voice_state
 from backend.services.turn_runner import TextCueListeners, run_chat_turn_task
 from backend.prompt.preset_manager import PrefixCacheError
 from backend.core.memory_profile import ProfileCapacityError
-from backend.prompt.context_budget import ContextBudgetError
+from backend.prompt.context_budget import ContextBudgetError, budget_details
 from backend.prompt.regex_pipeline import RuleLimitError
 from backend.services.vision_service import sanitize_vision_frame
 from backend.services.voice_service import ReadingConflict, enqueue_swipe_synthesis
@@ -100,13 +103,34 @@ class PlaybackProgressReq(PlaybackReq):
 
 
 class ContextDraft(BaseModel):
-    """Only the four controls available in the workbench can be overridden."""
+    """Only workbench controls can be overridden for a read-only preview."""
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    max_context_tokens: int | None = Field(None, ge=2048, le=131072)
-    max_window_tokens: int | None = Field(None, ge=1, le=131072)
-    max_window_turns: int | None = Field(None, ge=12, le=512)
+    window_strategy: Literal["legacy_half", "watermark"] | None = None
+    summarizer_max_context_tokens: int | None = Field(None, ge=2048, le=SUMMARIZER_CONTEXT_CAP)
+    max_context_tokens: int | None = Field(None, ge=2048, le=WATERMARK_CONTEXT_BOUNDS[0])
+    max_window_tokens: int | None = Field(None, ge=1, le=WATERMARK_CONTEXT_BOUNDS[1])
+    max_window_turns: int | None = Field(None, ge=12, le=WATERMARK_CONTEXT_BOUNDS[2])
     recall_flow: dict | None = None
+
+    @model_validator(mode="after")
+    def check_window(self):
+        requested = (self.max_context_tokens, self.max_window_tokens, self.max_window_turns)
+
+        def fits(strategy):
+            return all(value is None or value <= cap
+                       for value, cap in zip(requested, context_strategy_bounds(strategy)))
+
+        strategy = self.window_strategy
+        if strategy is None:
+            # Most partial drafts fit either strategy. Avoid a second config
+            # read unless the choice would change the validation result.
+            if fits("legacy_half"):
+                return self
+            strategy = load_user_config().get("memory_settings", {}).get("window_strategy", "legacy_half")
+        if not fits(strategy):
+            raise ValueError("草稿超过常规半窗上限，请选择高低水位策略。")
+        return self
 
     @field_validator("recall_flow")
     @classmethod
@@ -116,6 +140,7 @@ class ContextDraft(BaseModel):
 
 class PromptInspectReq(BaseModel):
     session_id: str
+    include_messages: bool = True
     draft_text: str = ""
     attachments: List[Dict[str, Any]] = []
     character_id: str | None = None
@@ -129,6 +154,9 @@ class PromptInspectReq(BaseModel):
         if value is None:
             raise ValueError("试算草稿须为对象，使用现有方案时请传空对象。")
         return value
+
+
+ChatInspectReq = PromptInspectReq
 
 
 class VoiceSynthesizeReq(PlaybackReq):
@@ -310,11 +338,17 @@ def get_uploaded_attachment(request: Request, filename: str) -> FileResponse:
     )
 
 
-def _sanitize_attachments(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+_ATTACHMENT_COST_FIELDS = frozenset({
+    "expanded_token_cost", "text_token_cost", "expanded_token_stats", "expanded_text_sha256",
+})
+
+
+def _sanitize_attachments(items: List[Dict[str, Any]], *, db, pack, device, for_send=False) -> List[Dict[str, Any]]:
     cleaned: List[Dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("附件格式无效")
+        item = {key: value for key, value in item.items() if key not in _ATTACHMENT_COST_FIELDS}
         url = str(item.get("url") or "").strip()
         if url.startswith("/uploads/"):
             url = "/api" + url
@@ -332,6 +366,18 @@ def _sanitize_attachments(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not STORED_NAME.fullmatch(name) or ".." in name:
             raise ValueError("附件文件名无效，请重新上传。")
         cleaned.append({**item, "url": f"/api/uploads/{name}", "stored_name": name})
+    # Authorize the entire batch before accessing any files. Turn admission
+    # still needs the original receipts to check and bind uploads atomically.
+    with db.connect() as conn:
+        checked = check_uploads(conn, cleaned, pack.id, legacy=pack.legacy_data_fallback, device=device)
+    if not for_send:
+        return checked
+    for item in cleaned:
+        stored = item.get("stored_name")
+        if stored and item.get("kind") != "image":
+            metadata = legacy_text_metadata(stored, str(item.get("name") or stored), str(item.get("parser_id") or ""))
+            if metadata:
+                item.update(metadata)
     return cleaned
 
 
@@ -361,7 +407,10 @@ async def chat_send(request: Request, body: ChatSendReq) -> Dict[str, Any]:
         raise HTTPException(400, "请先通过 /api/vision/frame 取得已授权的画面")
     origin_device_id = _remote_device_id(request)
     try:
-        safe_attachments = _sanitize_attachments(body.attachments)
+        pack = rt.active_pack
+        safe_attachments = (await asyncio.to_thread(
+            _sanitize_attachments, body.attachments, db=rt.db, pack=pack, device=origin_device_id, for_send=True,
+        ) if body.attachments else [])
         frames = (await asyncio.to_thread(lambda: [sanitize_vision_frame(frame) for frame in body.vision_frames])
                   if body.vision_frames else [])
         if len({frame.source for frame in frames}) != len(frames):
@@ -371,7 +420,7 @@ async def chat_send(request: Request, body: ChatSendReq) -> Dict[str, Any]:
         return await run_chat_turn_task(
             rt,
             session_id=body.session_id,
-            expected_character_id=session.get("character_id") or rt.active_pack.id,
+            expected_character_id=session.get("character_id") or pack.id,
             expected_branch_id=body.branch_id if body.branch_id is not None else session["active_branch_id"],
             user_text=body.text,
             attachments=safe_attachments,
@@ -516,7 +565,20 @@ def memory_trace(request: Request, response: Response, body: MemoryTraceRequest)
     return trace
 
 
-def _preview_counts(bundle, compiled):
+def _inspect_budget(bundle, draft):
+    report = bundle.get("context_budget")
+    if not report or "safety_margin_tokens" in report:
+        return report
+    settings = bundle["config"].get("memory_settings", {})
+    strategy = (draft and draft.window_strategy) or settings.get("window_strategy", "legacy_half")
+    output = bundle.get("resolved_generation") or int(bundle["preset"].get("max_tokens", 2048))
+    # Older compiler results contain only the fitted counts and used the
+    # default margin. Mirror those inputs when adding the missing details.
+    details = budget_details(bundle["profile"], output, report["target"], window_strategy=strategy)
+    return {**details, **report}
+
+
+def _preview_counts(bundle, compiled, budget):
     """A chat device can try a budget without receiving private text or candidate identities."""
     def numbers(data, keys):
         return {key: data[key] for key in keys if type(data.get(key)) in (bool, int)}
@@ -529,9 +591,11 @@ def _preview_counts(bundle, compiled):
     meta.update(character_id=wb["character_id"], branch_id=wb["branch_id"], redacted=True,
                 selected_count=len(retrieval.get("selected", ())),
                 candidate_count=len(retrieval.get("candidates", ())))
-    budget = numbers(bundle.get("context_budget") or {}, (
+    budget = numbers(budget or {}, (
         "input_limit", "target", "estimated_input", "removed_for_capacity", "retained_user_messages",
-        "summary_pending", "removed_for_window", "plugin_omitted", "song_reduced"))
+        "summary_pending", "removed_for_window", "plugin_omitted", "song_reduced",
+        "model_context_window", "model_input_limit", "reserved_output_tokens", "safety_margin_tokens",
+        "max_allowed_context_tokens", "max_allowed_window_tokens", "max_allowed_window_turns"))
     layers = numbers(compiled.token_breakdown, (
         "l1", "l2", "l3", "l4", "author_and_director", "plugin_context", "song_context",
         "static_base", "world_info_blue", "persona", "history"))
@@ -541,7 +605,7 @@ def _preview_counts(bundle, compiled):
 
 
 @router.post("/chat/inspect")
-def inspect_prompt(request: Request, response: Response, body: PromptInspectReq) -> Dict[str, Any]:
+def inspect_prompt(request: Request, response: Response, body: ChatInspectReq) -> Dict[str, Any]:
     """实时透视本次发送的完整 Prompt（含草稿与待发附件、只读不扣减记忆粘性及世界书冷却）。"""
     response.headers["Cache-Control"] = "private, no-store"
     device = request.scope.get("tavern_remote_device")
@@ -564,10 +628,8 @@ def inspect_prompt(request: Request, response: Response, body: PromptInspectReq)
         pack = rt.active_pack
         _require_active_session(rt, body.session_id)
         try:
-            attachments = _sanitize_attachments(body.attachments)
-            with rt.db.connect() as conn:
-                attachments = check_uploads(conn, attachments, pack.id, legacy=pack.legacy_data_fallback,
-                                            device=_remote_device_id(request))
+            attachments = _sanitize_attachments(body.attachments, db=rt.db, pack=pack,
+                                                device=_remote_device_id(request))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     else:
@@ -601,10 +663,31 @@ def inspect_prompt(request: Request, response: Response, body: PromptInspectReq)
                 or bundle["pack"].id != character or active["active_branch_id"] != branch
                 or bundle["branch_id"] != branch):
             raise HTTPException(409, "试算期间对话已切换，请刷新后重试。")
-        if restricted:
-            return _preview_counts(bundle, compiled)
-    profile = bundle["profile"]
+    budget = _inspect_budget(bundle, draft)
+    if restricted:
+        return _preview_counts(bundle, compiled, budget)
     previous_prefix = bundle.get("previous_static_prefix_sha256")
+    result = {
+        "token_scale": round(float(bundle.get("token_scale", 1.0)), 4),
+        "total_estimated_tokens": compiled.total_estimated_tokens,
+        "context_budget": budget,
+        **({"workbench": bundle["workbench"]} if draft is not None else {}),
+        "static_prefix_tokens": compiled.static_prefix_tokens,
+        "static_prefix_message_count": compiled.static_prefix_message_count,
+        "static_prefix_sha256": compiled.static_prefix_sha256,
+        "previous_static_prefix_sha256": previous_prefix,
+        "static_prefix_matches_previous": (compiled.static_prefix_sha256 == previous_prefix
+                                           if previous_prefix is not None else None),
+        "cache_lint": compiled.cache_lint,
+        "token_breakdown": compiled.token_breakdown,
+        "cache_lint_warnings": compiled.cache_lint_warnings,
+    }
+    if not body.include_messages:
+        if draft is not None:
+            result["workbench"] = dict(bundle["workbench"],
+                                       selected_count=len(bundle["retrieval"].get("selected", ())),
+                                       candidate_count=len(bundle["retrieval"].get("candidates", ())))
+        return result
     readable_msgs = []
     for m in compiled.messages:
         c = m.get("content", "")
@@ -618,26 +701,14 @@ def inspect_prompt(request: Request, response: Response, body: PromptInspectReq)
             c = "\n".join(parts)
         readable_msgs.append({"role": m.get("role", "user"), "content": str(c)})
     return {
-        "model_id": profile.model_id,
-        "provider_type": profile.provider_type,
-        "token_scale": round(float(bundle.get("token_scale", 1.0)), 4),
-        "total_estimated_tokens": compiled.total_estimated_tokens,
-        "context_budget": bundle.get("context_budget"),
-        **({"workbench": bundle["workbench"]} if draft is not None else {}),
-        "static_prefix_tokens": compiled.static_prefix_tokens,
-        "static_prefix_message_count": compiled.static_prefix_message_count,
-        "static_prefix_sha256": compiled.static_prefix_sha256,
-        "previous_static_prefix_sha256": previous_prefix,
-        "static_prefix_matches_previous": (compiled.static_prefix_sha256 == previous_prefix
-                                           if previous_prefix is not None else None),
-        "cache_lint": compiled.cache_lint,
+        **result,
+        "model_id": bundle["profile"].model_id,
+        "provider_type": bundle["profile"].provider_type,
         "retrieval": bundle["retrieval"],
-        "token_breakdown": compiled.token_breakdown,
         "activated_world_info": compiled.activated_world_info,
         "activated_world_info_details": compiled.activated_world_info_details,
         "activated_capsules": compiled.activated_capsules,
         "activated_capsule_details": compiled.activated_capsule_details,
-        "cache_lint_warnings": compiled.cache_lint_warnings,
         "messages": readable_msgs,
     }
 

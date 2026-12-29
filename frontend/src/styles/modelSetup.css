@@ -23,6 +23,12 @@
 }
 .model-setup-guide summary { cursor: pointer; font-weight: 600; }
 .model-setup-guide p { margin: .25rem 0 0; }
+.model-setup-guide a { color: var(--text-primary); text-underline-offset: .2em; }
+.model-save-result { font-size: .875rem; overflow-wrap: anywhere; }
+.model-save-result b { font-family: var(--font-mono); }
+.model-probe-mode { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.model-probe-mode > .apple-select-wrap { flex: 1 1 16rem; }
+.model-probe-mode > p { flex: 1 1 18rem; }
 .model-test-result {
   display: flex;
   flex-wrap: wrap;

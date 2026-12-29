@@ -1,14 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ASR_QUEUE_FULL_HINT, type TranscriptionHint } from "../hooks/useAsrRecorder";
 import { api } from "../services/api";
 import { composerDraft, dismissFailedSend, draftStillReferences } from "../state/conversationDraft";
 import type { AudioDownloads } from "../hooks/useAudioExport";
 import { AudioDownloadLinks } from "./AudioDownloadLinks";
 import { activeCharacterSignal, activeSessionSignal, captureCharacterContext, characterNickname, failedReplySignal,
-  admissionPendingSignal, clearReplyFailure, draftAcceptedSignal, failedSendSignal, stoppingSignal,
+  admissionPendingSignal, clearReplyFailure, configSignal, draftAcceptedSignal, failedSendSignal, stoppingSignal,
   messagesSignal, openingSessionSignal, readingHistorySignal, reconnectingSignal, speechGapSignal, timelineGeneration } from "../state/appStore";
 import type { ChatAttachment, QuickReplyItem } from "../types";
 import { ComposerFunctionMenu, ComposerPlusMenu } from "./ComposerPopoverMenus";
+import { ModelQuickMenu } from "./ModelQuickMenu";
 import { QuickReplies } from "./QuickReplies";
 import { songRound } from "../services/songGames";
 
@@ -34,6 +35,7 @@ interface ComposerBarProps {
   quickReplies: QuickReplyItem[];
   activeModelId: string;
   needsModelKey?: boolean;
+  onSetSessionModel?: (id: string, profileId: string) => Promise<void>;
   authorNoteOpen: boolean;
   authorNoteDraft: string;
   hasAuthorNote: boolean;
@@ -126,6 +128,16 @@ export function ComposerBar(props: ComposerBarProps) {
   const fnBtnRef = useRef<HTMLButtonElement>(null);
   const fnMenuRef = useRef<HTMLDivElement>(null);
   const fnGroupRef = useRef<HTMLDivElement>(null);
+  const modelBtnRef = useRef<HTMLButtonElement>(null);
+  const [modelAnchor, setModelAnchor] = useState<typeof modelBtnRef | null>(null);
+  const dismissModels = useCallback(() => setModelAnchor(null), []);
+  useLayoutEffect(dismissModels, [timeline]);
+  const manageModels = props.canManageHistory === true && !!props.onSetSessionModel;
+  function openModels(anchor: typeof modelBtnRef) {
+    if (manageModels && (props.needsModelKey || !activeModelId || !configSignal.peek()?.providers?.length)) {
+      onOpenSettingsTab("model");
+    } else setModelAnchor(previous => previous === anchor ? null : anchor);
+  }
 
   const [uploading, setUploading] = useState("");
   const batchRef = useRef<FileBatch | null>(null);
@@ -564,15 +576,17 @@ export function ComposerBar(props: ComposerBarProps) {
                   onQuickCreateBranch={onQuickCreateBranch}
                   onToggleAutoPlayTts={onToggleAutoPlayTts}
                   onOpenSettingsTab={onOpenSettingsTab}
+                  onOpenModels={() => openModels(fnBtnRef)}
                 />
                 {activity && <span class="capsule-live-dot" role="status">{activity}</span>}
               </div>
 
               <div class="capsule-right-tools">
-                <button type="button" class="corner-model-tag" data-missing-key={props.needsModelKey || undefined}
-                  title={props.needsModelKey ? "模型未连接，点此填写密钥" : activeModelId ? `切换对话模型，当前为${activeModelId}` : "选择对话模型"}
-                  onClick={() => onOpenSettingsTab("model")}>
-                  <span>{props.needsModelKey ? "未连接" : activeModelId || "选择模型"}</span><UiIcon name="chevron" />
+                <button ref={modelBtnRef} type="button" class="corner-model-tag" data-missing-key={manageModels && props.needsModelKey || undefined}
+                  aria-haspopup="dialog" aria-expanded={modelAnchor === modelBtnRef}
+                  title={!manageModels ? "查看当前对话模型" : props.needsModelKey ? "模型未连接，点此填写密钥" : activeModelId ? `切换对话模型，当前为${activeModelId}` : "选择对话模型"}
+                  onClick={() => openModels(modelBtnRef)}>
+                  <span>{manageModels && props.needsModelKey ? "未连接" : activeModelId || (manageModels ? "选择模型" : "当前模型")}</span><UiIcon name="chevron" />
                 </button>
                 {transcription && (
                   <button type="button" style={{minHeight:44, minWidth:44, whiteSpace:"nowrap"}}
@@ -648,6 +662,9 @@ export function ComposerBar(props: ComposerBarProps) {
               onChange={(e) => { if (e.currentTarget.files) void processFiles(e.currentTarget.files); e.currentTarget.value = ""; }}
             />
           </form>
+          {modelAnchor && <ModelQuickMenu trigger={modelAnchor} dismiss={dismissModels}
+            onSetSessionModel={manageModels ? props.onSetSessionModel : undefined}
+            onManage={() => onOpenSettingsTab("model")} />}
         </div>
       </div>
 

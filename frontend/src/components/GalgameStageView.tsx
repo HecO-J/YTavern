@@ -3,7 +3,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { readProfileItem, writeProfileItem } from "../utils/profileStorage";
 import type { ChatAttachment, MessageItem, SpeechSegment } from "../types";
 import { UiIcon } from "./UiIcon";
-import { ChatMemoryActions, EmptyReply, type SaveMessageEdit, useMessageEditor } from "./MessageBubble";
+import { ChatMemoryActions, EmptyReply, ReplyPending, type SaveMessageEdit, useMessageEditor } from "./MessageBubble";
 import { GalgameHistoryDialog } from "./chat/GalgameHistoryDialog";
 import {
   DraftRecoveryAction, getActiveSwipe, HistoryPlaceholder, type HistoryState, messageActions, TextActions, useDraftViewer,
@@ -227,7 +227,7 @@ function StageDialogue(props: GalgameStageViewProps) {
   );
   const thinking = Boolean(
     focusedMsg &&
-      ((isStreamingThis && !displayText) ||
+      ((isStreamingThis && !displayText.trim()) ||
         (empty && isLastMsg && isBusySignal.value && !streamingMsgIdSignal.value))
   );
   const hasNotice = Boolean(
@@ -623,19 +623,14 @@ function StageDialogue(props: GalgameStageViewProps) {
                       </div>
                     )}
 
-                    {thinking && (
-                      <div class="reply-pending" role="status">
-                        <span class="reply-dots" aria-hidden="true"><i /><i /><i /></span>
-                        <span>正在输入…</span>
-                      </div>
-                    )}
+                    {thinking && <ReplyPending />}
 
                     {empty && !thinking && (
                       <EmptyReply key={swipe.id} swipe={swipe} canRetry={props.canManageHistory && rights.regenerate && focusedMsg.seq > 0} hasNotice={hasNotice}
                         onRetry={regenerate} />
                     )}
 
-                    {displayText && (
+                    {displayText && !thinking && (
                       <div class="bubble-text galgame-text">
                         {renderDialogue(displayText, styled, range)}
                         {isStreamingThis && <span class="reply-caret" aria-hidden="true" />}

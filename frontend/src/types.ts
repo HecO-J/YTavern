@@ -1,4 +1,6 @@
 export * from "./types/chat";
+export * from "./types/context";
+export * from "./types/sessionEvents";
 export * from "./types/livingMemory";
 export * from "./types/provider";
 export * from "./types/config";

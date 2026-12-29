@@ -3,17 +3,17 @@ import { reportClientError } from "../utils/clientLogReporter";
 import { AudioQueuePlayer } from "../services/audioQueue";
 import { api, invalidatePlaybackDetail, playbackClient } from "../services/api";
 import { offerSongCue, songIntro, stopSinging } from "../services/singingControls";
-import type { ReplyStart, ReplyText, SegmentEvent, SessionEvent, VoiceState } from "../types/sessionEvents";
-import { decodeSessionEvent, eventErrorContext, terminalEnvelope } from "./sessionEventDecoder";
+import type { ReplyStart, ReplyText, SegmentEvent, VoiceState } from "../types/sessionEvents";
+import { decodeSessionEvent, eventErrorContext, terminalEnvelope, type SessionEvent } from "./sessionEventDecoder";
 import {
   activeCharacterSignal,
   activeSessionSignal,
   messagesSignal,
-  messageIndex, replaceMessage, reserveReplySwipe, takeReplySwipe,
+  messageIndex, rememberUsage, replaceMessage, reserveReplySwipe, takeReplySwipe, usageReceipts,
   admissionPendingSignal, idleHandshakeGeneration, stoppingSignal, syncCurrentSummary,
   captureCharacterContext, confirmSubmission,
   avatarStateSignal,
-  clearReplyFailure,
+  clearReplyFailure, clearTurnWaiting, turnWaitingSignal,
   configSignal,
   endStreaming,
   failedReplySignal,
@@ -82,6 +82,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
   let sawDisconnect = false;
   let activeTurnId: number | null = null;
   let activeSwipe = "";
+  let receivedToken = false;
   let latestTurn = 0;
   let latestEpoch = 0;
   let finishedTurn = 0;
@@ -134,12 +135,15 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
 
   function startReply(pkt: ReplyStart, snapshot = false) {
     const turn = pkt.turn_id;
+    if ("session_id" in pkt && pkt.session_id !== sessionId) return;
     if (!turn || !pkt.message_id || (branch && pkt.branch_id && branch !== pkt.branch_id)) return;
     if (turn < latestTurn || turn <= finishedTurn || turn < (streamingTurnIdSignal.peek() || 0)) return;
     if (pkt.epoch !== undefined && pkt.epoch < latestEpoch) return;
-    latestEpoch = pkt.epoch ?? latestEpoch;
     const first = activeTurnId !== turn;
-    if (!snapshot && !first) return;
+    if (!first && (!snapshot || (receivedToken && pkt.waiting_phase) || pkt.message_id !== streamingMsgIdSignal.peek()
+        || (activeSwipe && pkt.swipe_id && pkt.swipe_id !== activeSwipe)
+        || (pkt.epoch !== undefined && pkt.epoch !== latestEpoch))) return;
+    latestEpoch = pkt.epoch ?? latestEpoch;
     const ownPlayback = !pkt.playback_client || pkt.playback_client === playbackClient;
     if (pkt.playback_client === playbackClient && (!pkt.source || pkt.source === "chat")) confirmSubmission();
     const previous = handlers.audioPlayer.activeServerTurn;
@@ -161,6 +165,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
     }
     activeTurnId = latestTurn = turn;
     activeSwipe = pkt.swipe_id ?? "";
+    receivedToken = !!(pkt.thought_text?.trim() || pkt.display_text?.trim()) || (!first && receivedToken);
     const index = "swipe_index" in pkt ? pkt.swipe_index : undefined;
     reserveReplySwipe(pkt.message_id, activeSwipe, typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined);
     pendingCutError = "";
@@ -169,9 +174,13 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
       streamingTurnIdSignal.value = turn;
       streamingVoiceExpected.value = ownPlayback && !!pkt.tts_expected;
       streamingMsgIdSignal.value = pkt.message_id;
+      clearTurnWaiting();
       if (!stoppingSignal.peek()) {
         streamingThoughtSignal.value = pkt.thought_text ?? "";
         streamingContentSignal.value = pkt.display_text ?? "";
+        if (!receivedToken && pkt.waiting_phase) {
+          turnWaitingSignal.value = {turnId: turn, phase: pkt.waiting_phase, elapsedMs: pkt.waiting_elapsed_ms ?? 0};
+        }
       }
       mascotStateHintSignal.value = "";
       if (first) {
@@ -217,6 +226,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
       prompt_tokens: pkt.usage?.prompt_tokens ?? sw.prompt_tokens,
       cached_tokens: pkt.usage?.cached_tokens ?? sw.cached_tokens,
       completion_tokens: pkt.usage?.completion_tokens ?? sw.completion_tokens,
+      ...usageReceipts.peek().get(sw.id),
     };
     replaceMessage(i, { ...msg, swipes, active_swipe_index: sw.swipe_index ?? msg.active_swipe_index });
     syncCurrentSummary();
@@ -231,6 +241,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
   function requestSnapshot() {
     if (!current() || reconnect !== undefined) return;
     sawDisconnect = true;
+    clearTurnWaiting();
     es.close();
     connect();
   }
@@ -238,6 +249,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
   function onDisconnect() {
     if (!current()) return;
     sawDisconnect = true;
+    clearTurnWaiting();
     if (greeted || isBusySignal.peek()) reconnectingSignal.value = true;
     // CONNECTING belongs to the browser. A non-200 response, wrong MIME
     // type or fatal network error leaves EventSource permanently CLOSED.
@@ -268,6 +280,14 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
     } catch (error) {
       reportFailure(null, error);
       return;
+    }
+    // Events without an explicit session inherit this subscription's URL.
+    if (raw && typeof raw === "object") {
+      if ("session_id" in raw && raw.session_id !== sessionId) return;
+      if ("type" in raw && raw.type === "turn_stopped") {
+        if (!("turn_id" in raw) || !activeTurnId || raw.turn_id !== activeTurnId) return;
+        raw = {...raw, type: "turn_aborted"};
+      }
     }
     const pkt = decodeSessionEvent(raw);
     if (!pkt) {
@@ -313,9 +333,13 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
   function dispatch(pkt: SessionEvent, turn: number) {
     const delta = pkt.type === "thought_delta" || pkt.type === "content_delta";
     if (turn && turn < Math.max(latestTurn, streamingTurnIdSignal.peek() || 0) && pkt.type !== "message_truncated") return;
-    if (delta && (stoppingSignal.peek() || !activeTurnId || turn !== activeTurnId || streamingTurnIdSignal.peek() !== turn
-        || (pkt.message_id && pkt.message_id !== streamingMsgIdSignal.peek())
-        || (activeSwipe && pkt.swipe_id && pkt.swipe_id !== activeSwipe))) return;
+    if (pkt.type === "turn_status" && (receivedToken || sawDisconnect ||
+        pkt.branch_id !== branch || (pkt.epoch ?? 0) !== latestEpoch)) return;
+    if ((delta || pkt.type === "turn_status" || pkt.type === "usage") && (stoppingSignal.peek() || !activeTurnId
+        || turn !== activeTurnId || streamingTurnIdSignal.peek() !== turn
+        || (pkt.epoch !== undefined && pkt.epoch !== latestEpoch)
+        || (pkt.message_id !== undefined && pkt.message_id !== streamingMsgIdSignal.peek())
+        || (activeSwipe && pkt.swipe_id !== undefined && pkt.swipe_id !== activeSwipe))) return;
     if (pkt.branch_id && branch && branch !== pkt.branch_id) {
       if (pkt.type === "turn_started") handlers.onRefreshSession(sessionId);
       return;
@@ -349,7 +373,6 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
         break;
       case "stream_resync":
       case "connected": {
-        if (pkt.session_id && pkt.session_id !== sessionId) return;
         updateAsrEnabled(pkt.asr_enabled, pkt.asr_epoch);
         updateVoiceState(pkt.voice_state);
         if (pkt.type === "stream_resync") stopIncomingVoice();
@@ -394,6 +417,13 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
       case "turn_started":
         startReply(pkt);
         break;
+      case "turn_status": {
+        const previous = turnWaitingSignal.peek();
+        const elapsedMs = pkt.elapsed_ms ?? previous?.elapsedMs ?? 0;
+        if (previous && elapsedMs < previous.elapsedMs) break;
+        turnWaitingSignal.value = {turnId: turn, phase: pkt.phase, elapsedMs};
+        break;
+      }
       case "reading_started": {
         if (!turn || !pkt.playback_client) break;
         latestTurn = turn;
@@ -406,11 +436,16 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
         handlers.audioPlayer.setLivePlan(pkt.turn_id, pkt.segments);
         break;
       case "thought_delta":
-        streamingThoughtSignal.value += pkt.delta;
-        break;
       case "content_delta":
-        if (!streamingContentSignal.peek()) mascotStateHintSignal.value = "";
-        streamingContentSignal.value += pkt.delta;
+        if (!receivedToken && pkt.delta.trim()) {
+          receivedToken = true;
+          clearTurnWaiting();
+        }
+        if (pkt.type === "thought_delta") streamingThoughtSignal.value += pkt.delta;
+        else {
+          if (!streamingContentSignal.peek()) mascotStateHintSignal.value = "";
+          streamingContentSignal.value += pkt.delta;
+        }
         break;
       case "avatar_state": {
         const data = pkt.data;
@@ -489,6 +524,9 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
         }
         break;
       }
+      case "usage":
+        rememberUsage(pkt.swipe_id, pkt);
+        break;
       case "turn_skipped":
       case "turn_completed":
         if (turn && turn < finishedTurn) break;
@@ -505,6 +543,11 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
           handlers.audioPlayer.finishLiveTurn(pkt.turn_id, pkt.last_voice_seg_idx, pkt.speech_plan);
         }
         batch(() => {
+          if (!pkt.cancelled && pkt.type === "turn_completed" && (!activeTurnId || turn === activeTurnId)
+              && (!activeSwipe || !pkt.swipe_id || activeSwipe === pkt.swipe_id)
+              && (!activeTurnId || !pkt.message_id || pkt.message_id === streamingMsgIdSignal.peek())) {
+            rememberUsage(pkt.swipe_id || activeSwipe, pkt);
+          }
           applyCompletedText(pkt);
           finishReply(turn);
         });
@@ -571,6 +614,7 @@ export function subscribeSessionEvents(sessionId: string, handlers: SseSubscript
 
   function unsubscribe() {
     if (closed) return;
+    if (current() && snapshotRequests.get(sessionId) === requestSnapshot) clearTurnWaiting();
     closed = true;
     if (snapshotRequests.get(sessionId) === requestSnapshot) snapshotRequests.delete(sessionId);
     reconnectingSignal.value = false;

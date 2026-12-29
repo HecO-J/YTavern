@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useAssetDraft } from "../../hooks/useAssetDraft";
 import { api } from "../../services/api";
+import { snapshotForProviders } from "../../services/apiAssets";
 import {
   activeCharacterSignal, avatarAdaptersSignal, avatarManifestsSignal, captureCharacterContext,
-  refreshAvatars, switchingCharacterSignal,
+  commitProviderSnapshot, configAccessRevision, configSignal, refreshAvatars, switchingCharacterSignal,
 } from "../../state/appStore";
 import type {
   AvatarAdapterDescriptor, AvatarManifestItem, CapsuleItem, CharacterCard, MemoryStatusInfo,
@@ -49,9 +50,22 @@ export function useSettingsLoad({
   onSessionReload, updateCfg, flashStatus,
 }: SettingsLoadOptions) {
   const currentPack = captureCharacterContext();
-  const [providers, setProviders] = useState<ProviderItem[]>([]);
-  const [templates, setTemplates] = useState<ProviderTemplate[]>([]);
-  const [protocols, setProtocols] = useState<ProtocolSpec[]>([]);
+  const accessRevision = configAccessRevision;
+  const providers = isChatOnlyRemote ? [] : configSignal.value?.providers ?? [];
+  const providerReads = useRef(0);
+  const [templates, setTemplates] = useState<ProviderTemplate[]>();
+  const [protocols, setProtocols] = useState<ProtocolSpec[]>();
+  function setProviders(next: ProviderItem[]) {
+    // Stop the old editor before its subsequent direct spread into configSignal.
+    if (isChatOnlyRemote || accessRevision !== configAccessRevision || !currentPack()) {
+      throw new DOMException("模型服务权限已变更", "AbortError");
+    }
+    ++providerReads.current;
+    const snapshot = snapshotForProviders(next);
+    commitProviderSnapshot(snapshot, {accessRevision});
+    // Keep that spread consistent with same-origin credential inheritance.
+    snapshot.providers = configSignal.peek()?.providers ?? [];
+  }
   const [presets, setPresets] = useState<PresetSummary[]>([]);
   const [activePreset, setActivePreset] = useState<PresetDetail | null>(null);
   const presetRead = useRef<AbortController | null>(null);
@@ -152,7 +166,7 @@ export function useSettingsLoad({
   // A new read gets a distinct token even on A → B → A or a retry after failure.
   const memoryScope = useMemo(() => ({characterId, sessionId: session?.id, branchId: session?.active_branch_id}),
     [characterId, session?.id, session?.active_branch_id, open, tab, tabReloadTick,
-      config?.memory_settings?.engine_version, switchingCharacterSignal.value, isChatOnlyRemote]);
+      config?.memory_settings?.engine_version, switchingCharacterSignal.value, isChatOnlyRemote, accessRevision]);
   const [legacy, setLegacy] = useState<{scope: typeof memoryScope; capsules: CapsuleItem[]; status: MemoryStatusInfo}>();
   const capsules = legacy?.scope === memoryScope ? legacy.capsules : [];
   const memStatus = legacy?.scope === memoryScope ? legacy.status : null;
@@ -220,11 +234,8 @@ export function useSettingsLoad({
   useEffect(() => {
     if (isChatOnlyRemote) {
       setLegacy(undefined);
-      if (providers.length) {
-        setProviders([]);
-        setTemplates([]);
-        setProtocols([]);
-      }
+      setTemplates(undefined);
+      setProtocols(undefined);
     }
     if (!open || !currentPack()) {
       setTabLoad(null);
@@ -232,7 +243,7 @@ export function useSettingsLoad({
     }
     const controller = new AbortController();
     const { signal } = controller;
-    const current = () => !signal.aborted && currentPack();
+    const current = () => !signal.aborted && currentPack() && accessRevision === configAccessRevision;
     setTabLoad(null);
 
     async function runTabLoad(label: string, task: () => Promise<void>) {
@@ -245,8 +256,9 @@ export function useSettingsLoad({
       try {
         await task();
         if (current()) setTabLoad(null);
-      } catch {
-        if (current()) setTabLoad({ tab, state: "error", label });
+      } catch (error) {
+        if (current()) setTabLoad(error instanceof DOMException && error.name === "AbortError"
+          ? null : { tab, state: "error", label });
       } finally {
         cancelDelay();
         signal.removeEventListener("abort", cancelDelay);
@@ -260,17 +272,23 @@ export function useSettingsLoad({
         setAvatars(r.adapters);
         setAvatarManifests(r.manifests);
       });
-    } else if (tab === "model" && !isChatOnlyRemote && providers.length === 0) {
+    } else if (tab === "model" && !isChatOnlyRemote) {
+      const request = ++providerReads.current;
+      const baseline = configSignal.peek()?.providers;
       void runTabLoad("模型服务", async () => {
-        const [p, t, pr] = await Promise.all([
-          api.listProviders(signal),
-          api.getProviderTemplates(signal),
-          api.getLlmProtocols(signal),
+        await Promise.all([
+          api.listProviders(signal).then(snapshot => {
+            if (current() && request === providerReads.current && baseline === configSignal.peek()?.providers) {
+              commitProviderSnapshot(snapshot, {accessRevision});
+            }
+          }),
+          templates ?? api.getProviderTemplates(signal).then(t => {
+            if (current()) setTemplates(t.templates ?? []);
+          }),
+          protocols ?? api.getLlmProtocols(signal).then(pr => {
+            if (current()) setProtocols(pr.protocols ?? []);
+          }),
         ]);
-        if (!current()) return;
-        setProviders(p.providers || []);
-        setTemplates(t.templates || []);
-        setProtocols(pr.protocols || []);
       });
     } else if (tab === "preset") {
       const revision = presetChoice.current;
@@ -342,7 +360,7 @@ export function useSettingsLoad({
   const reloadTab = () => setTabReloadTick(value => value + 1);
   return {
     tabLoad, reloadTab, effectiveAvatars, effectiveManifests, onRefreshAvatars,
-    providers, setProviders, templates, protocols,
+    providers, setProviders, templates: templates ?? [], protocols: protocols ?? [],
     presets, setPresets, activePreset, editPreset, beginPresetChoice, capturePresetChoice, activatePreset,
     card, savedCard, setCard, writeCard, cardBusy, replacingCard, dirtyCard, saveCardDraft, discardDraft, conflict, resolveConflict,
     personas, setPersonas, editingPersona, setEditingPersona, selectPersona, clearPersonaDraft, worldInfo, setWorldInfo, writeBook, bookBusy,

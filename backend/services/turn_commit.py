@@ -10,6 +10,7 @@ from typing import Literal
 
 from backend.core.logging_setup import attach_task_exception_logger, get_logger
 from backend.llm.base import ConnectionProfile
+from backend.llm.capabilities import calibration_key
 from backend.llm.stream_parser import DirectorSegment, DirectorStreamParser
 from backend.memory.summarizer import summarize_block_async
 from backend.prompt.composer import CompiledPromptResult
@@ -218,9 +219,13 @@ def _calibrate(reply: TurnReply) -> bool:
     with ctx.rt.db.maintenance.connection():
         if reply.stream.restored():
             return False
-        ctx.rt.memory_repo.record_token_calibration(
-            f"{profile.provider_type}:{profile.model_id}", reply.raw_est, reply.stream.usage_info["prompt_tokens"],
-        )
+        usage = reply.stream.usage_info
+        # A partial usage report can still be displayed with a saved reply.
+        if (usage["prompt_tokens"] > 0 and not usage.get("usage_incomplete")
+                and not getattr(reply.stream, "usage_incomplete", False) and not ctx.cancelled()):
+            ctx.rt.memory_repo.record_token_calibration(
+                calibration_key(profile), reply.raw_est, usage["prompt_tokens"],
+            )
         return True
 
 

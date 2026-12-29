@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.prompt.token_cost import estimate_text_tokens
+
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 ASCII_RE = re.compile(r"[A-Za-z0-9_]")
 PICK_MACRO_RE = re.compile(r"\{\{pick::([^}]+)\}\}", re.IGNORECASE)
@@ -66,15 +68,13 @@ ST_MARKER_MAP = {
 }
 
 
-def estimate_tokens_offline(text: str, scale: float = 1.0) -> int:
+def estimate_tokens(text: str, ratio: float = 1.0) -> int:
     """不联网、不依赖 tiktoken 的语种分段启发式 Token 估算器，支持 API 返回值 EMA 校准。"""
-    if not text:
-        return 0
-    cjk = len(CJK_RE.findall(text))
-    ascii_chars = len(ASCII_RE.findall(text))
-    other = max(0, len(text) - cjk - ascii_chars)
-    raw = cjk * 0.92 + ascii_chars * 0.28 + other * 0.55
-    return max(1, int(round(raw * scale)))
+    return estimate_text_tokens(text, ema_ratio=ratio)
+
+
+def estimate_tokens_offline(text: str, scale: float = 1.0) -> int:
+    return estimate_tokens(text, ratio=scale)
 
 
 def import_sillytavern_preset(raw_st: Dict[str, Any], preset_name: Optional[str] = None) -> Dict[str, Any]:

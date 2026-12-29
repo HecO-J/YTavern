@@ -41,6 +41,7 @@ _MESSAGES = {
     "format": "无法读懂模型返回的内容，请检查接口类型。",
     "catalog_size": "模型列表过大，请手动添加需要的模型。",
     "blocked": "模型服务未能回答这条消息，试试换个说法。",
+    "unsupported_tool": "模型请求调用当前对话不支持的工具，请换个模型或调整设置。",
     "context": "发给模型的内容过长，请缩短消息或减少附件。",
     "request": "模型拒收了这次请求，请检查模型和接口设置。",
     "storage_busy": "对话库正在忙，请稍后重试。",
@@ -61,6 +62,33 @@ def reply_failure_notice(code: str) -> str:
 _HTTP_CODES = {400: "request", 401: "credential", 402: "billing", 403: "credential", 404: "model",
                408: "timeout", 413: "context", 422: "request", 429: "limit", 504: "timeout", 529: "limit"}
 
+_STOP_NOTICES = {
+    "insufficient_system_resource": ("limit", "服务器算力资源不足，请稍后重试或切换模型。"),
+    "aborted": ("interrupted", "模型生成被上游中断，请重试。"),
+}
+_STOP_FAILURES = {
+    **_STOP_NOTICES,
+    "error": ("interrupted", _MESSAGES["interrupted"]),
+    **{name: ("blocked", _MESSAGES["blocked"]) for name in (
+        "content_filter", "refusal", "safety", "recitation", "prohibited_content", "blocklist", "spii",
+        "image_safety", "image_prohibited_content", "image_recitation",
+    )},
+    **{name: ("unsupported_tool", _MESSAGES["unsupported_tool"]) for name in (
+        "tool_calls", "function_call", "tool_use", "malformed_function_call", "unexpected_tool_call",
+    )},
+}
+
+
+def safe_finish_reason(reason: object) -> str:
+    """Only protocol constants may cross the event/log boundary."""
+    name = reason.lower() if isinstance(reason, str) else ""
+    if name in _STOP_FAILURES or name in (
+        "stop", "length", "max_tokens", "max_output_tokens", "soft_limit", "end_turn", "stop_sequence",
+        "pause_turn", "completed", "model_context_window_exceeded",
+    ):
+        return name
+    return ""
+
 
 def model_failure(error: object, status: int = 0) -> ModelFailure:
     """Never reflect the provider's error text. It can include prompts, images and headers."""
@@ -76,6 +104,8 @@ def model_failure(error: object, status: int = 0) -> ModelFailure:
         raw_code = error.get("code")
         if isinstance(raw_code, (int, str)) and re.fullmatch(r"[45][0-9]{2}", str(raw_code)):
             status = int(raw_code)
+        elif isinstance(raw_code, str) and raw_code.lower() in _STOP_FAILURES and raw_code.lower() != "error":
+            return ModelFailure(*_STOP_FAILURES[raw_code.lower()])
     text = str(error)[:4096]
     if not status and (match := re.match(r"HTTP (\d{3})\b", text)):
         status = int(match[1])
@@ -96,11 +126,16 @@ def model_failure(error: object, status: int = 0) -> ModelFailure:
         code = matched
     elif status in (401, 402, 403, 404, 408, 413, 504):
         code = _HTTP_CODES[status]
+    elif lower in _STOP_FAILURES:
+        return ModelFailure(*_STOP_FAILURES[lower], status)
     elif any(phrase in lower for phrase in ("context_length", "context length", "too many tokens", "prompt is too long", "上下文长度")):
         code = "context"
     elif any(phrase in lower for phrase in ("insufficient_quota", "insufficient balance", "余额不足")):
         code = "billing"
-    elif any(phrase in lower for phrase in ("content_filter", "safety", "blocked", "content_policy_violation")):
+    elif matched := next((pair for name, pair in _STOP_NOTICES.items() if name in lower or text.endswith(pair[1])), None):
+        return ModelFailure(*matched, status)
+    elif any(phrase in lower for phrase in ("content_filter", "safety", "blocked", "content_policy_violation",
+                                             "refusal", "recitation", "prohibited_content")):
         code = "blocked"
     elif "rate_limit" in lower or "rate limit" in lower or "overloaded" in lower:
         code = "limit"

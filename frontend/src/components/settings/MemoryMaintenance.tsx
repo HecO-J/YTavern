@@ -1,5 +1,6 @@
 import { useId, useState } from "preact/hooks";
-import {budgetFields} from "../context/contextFlow";
+import {budgetPresets, changedSettings, fieldsForStrategy, longContextWarning, readSettings, strategyLabel, type ChatBudget} from "../context/contextFlow";
+import {BudgetPresets} from "../context/ContextPanels";
 import { livingMemoryApi as memory, type SnapshotInfo } from "../../services/apiLivingMemory";
 import type { LivingStatus, MemoryPromise, SessionInfo, UserConfig } from "../../types";
 import type { MemoryActions } from "./MemoryEditors";
@@ -191,16 +192,32 @@ function SummaryModel({config, canEdit, busy, run, updateCfg}: Pick<MaintenanceP
   </label>;
 }
 
+function SummaryBudget({config, updateCfg, busy, canEdit, run}: MaintenanceProps) {
+  const saved = config.memory_settings?.summarizer_max_context_tokens ?? 32000;
+  const [edit, setEdit] = useState<string>();
+  const value = Number(edit ?? saved);
+  const valid = Number.isInteger(value) && value>=2048 && value<=131072;
+  return <form aria-label="后台整理预算" onSubmit={event=>{
+    event.preventDefault();
+    if (!canEdit || busy || !valid || value===saved) return;
+    void run(()=>updateCfg({memory_settings:{summarizer_max_context_tokens:value}}),
+      "后台记忆整理预算已保存",()=>setEdit(undefined));
+  }}>
+    <label class="field-label"><span>后台记忆整理预算（2048–131072 token）</span>
+      <input type="number" inputMode="numeric" required step="1" min={2048} max={131072}
+        disabled={busy || !canEdit} value={edit ?? saved} onInput={e=>setEdit(e.currentTarget.value)}/>
+    </label>
+    <p class="field-hint">独立于主聊天大窗口，避免主对话开 1M 时后台整理同步涨费。</p>
+    {canEdit && <div class="memory-actions"><button type="submit" disabled={busy || value===saved}>保存整理预算</button></div>}
+  </form>;
+}
+
 function ContextBudget({config, updateCfg, busy, canEdit, run}: MaintenanceProps) {
   const memory = config.memory_settings;
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const changes: Partial<UserConfig["memory_settings"]> = {};
-  for (const field of budgetFields) {
-    const value = edits[field.name];
-    if (value !== undefined && Number(value) !== (memory?.[field.name] ?? field.initial)) {
-      changes[field.name] = Number(value);
-    }
-  }
+  const [edits, setEdits] = useState<Partial<ChatBudget>>({});
+  const base = readSettings(memory), draft = {...base,...edits};
+  const changes = changedSettings(base,draft);
+  const fields = fieldsForStrategy(draft.window_strategy);
   return <form class="settings-group" aria-label="对话上下文" onSubmit={event => {
     event.preventDefault();
     if (!canEdit || busy || !Object.keys(changes).length) return;
@@ -208,21 +225,23 @@ function ContextBudget({config, updateCfg, busy, canEdit, run}: MaintenanceProps
   }}>
     <h3 class="section-heading">对话上下文</h3>
     <p class="field-hint">所有角色共用。长度按 token 估算，整轮包含角色、记忆、原话与附件。模型窗口较小时会自动收紧。</p>
-    {budgetFields.map(field => <label key={field.name} class="field-label">
-      <span>{field.label}（{field.min}–{field.max}）</span>
+    <p class="field-hint">选择 256K 或 1M 前请注意，{longContextWarning}</p>
+    <BudgetPresets draft={draft} choose={setEdits} disabled={busy || !canEdit}/>
+    <p class="field-hint" role="status">封窗策略 · {strategyLabel(draft.window_strategy)}。切换档位后需保存预算才会生效。</p>
+    {fields.map(field => <label key={field.name} class="field-label">
+      <span>{field.name==="max_context_tokens"?"聊天预算目标 · ":""}{field.label}（{field.min}–{field.max}）</span>
       <input type="number" inputMode="numeric" step="1" min={field.min} max={field.max} required
-        disabled={busy || !canEdit} value={edits[field.name] ?? memory?.[field.name] ?? field.initial}
-        onInput={event => setEdits({...edits, [field.name]:event.currentTarget.value})}/>
+        disabled={busy || !canEdit} value={Number.isNaN(draft[field.name]) ? "" : draft[field.name]}
+        onInput={event => setEdits({...edits, [field.name]:event.currentTarget.valueAsNumber})}/>
     </label>)}
     <p class="field-hint">{memory?.auto_summarize === false
       ? "自动整理已关闭，当前只控制整轮输入。"
-      : "主陪伴对话达到原话长度或轮数后，后台分批整理旧问答。原记录会保留。旧窗口为 40 轮、10000 token，输入较少，整理更频繁。"}</p>
+      : "主陪伴对话根据原话长度和轮数分批整理旧问答，保留原记录。旧窗口为 40 轮、10000 token，输入较少，整理更频繁。"}</p>
     {canEdit && <div class="memory-actions">
       <button type="submit" class="primary-btn" disabled={busy || !Object.keys(changes).length}>保存预算</button>
       <button type="button" disabled={busy} onClick={() => setEdits({...edits,
-        max_window_tokens:"10000", max_window_turns:"40"})}>沿用旧窗口</button>
-      <button type="button" disabled={busy} onClick={() => setEdits(Object.fromEntries(
-        budgetFields.map(f => [f.name, String(f.initial)])))}>填入默认值</button>
+        max_window_tokens:10000, max_window_turns:40})}>沿用旧窗口</button>
+      <button type="button" disabled={busy} onClick={() => setEdits(budgetPresets[0].settings)}>填入默认值</button>
     </div>}
   </form>;
 }
@@ -274,6 +293,7 @@ export function MaintenancePanel(props: MaintenanceProps) {
     <section class="settings-group">
       <h3 class="section-heading">后台整理</h3>
       <SummaryModel {...props}/>
+      <SummaryBudget {...props}/>
       {status.last_extracted_seq >= 0 && <small>已提取至消息 #{status.last_extracted_seq}</small>}
       {status.last_settled_seq >= 0 && <small>已结算至消息 #{status.last_settled_seq}</small>}
       {status.last_reflection_date && <small>最近反思于 {status.last_reflection_date}</small>}

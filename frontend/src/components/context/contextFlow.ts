@@ -1,4 +1,4 @@
-import type { UserConfig } from "../../types";
+import type { ContextBudgetSummary, UserConfig } from "../../types";
 import type {ItemCategory} from "../../types/livingMemory";
 import type { ContextDraft, ContextPreview, Link, NodeType, RecallFlow, RecallNode } from "../../types/context";
 
@@ -8,6 +8,33 @@ export const budgetFields = [
   {name:"max_window_turns", label:"原话轮数", min:12, max:512, initial:80},
 ] as const;
 export type BudgetField = typeof budgetFields[number];
+export type ChatBudget = Required<Pick<ContextDraft, BudgetField["name"] | "window_strategy">>;
+export const budgetPresets = [
+  {id:"economy_32k", label:"经济日常 32K", settings:{
+    max_context_tokens:32000, max_window_tokens:16000, max_window_turns:80, window_strategy:"legacy_half"}},
+  {id:"long_128k", label:"长记忆 128K", settings:{
+    max_context_tokens:131072, max_window_tokens:65536, max_window_turns:320, window_strategy:"watermark"}},
+  {id:"extended_256k", label:"超长陪伴 256K", settings:{
+    max_context_tokens:262144, max_window_tokens:131072, max_window_turns:640, window_strategy:"watermark"}},
+  {id:"full_1m", label:"满血 1M", settings:{
+    max_context_tokens:1048576, max_window_tokens:524288, max_window_turns:2560, window_strategy:"watermark"}},
+] as const satisfies readonly {id:string; label:string; settings:ChatBudget}[];
+
+export function fieldsForStrategy(strategy: ContextDraft["window_strategy"]) {
+  return budgetFields.map(field=>({...field, max:strategy==="watermark"
+    ? field.name==="max_window_turns" ? 2560 : 1048576
+    : field.max}));
+}
+export const strategyLabel = (strategy: ContextDraft["window_strategy"]) =>
+  strategy==="watermark" ? "高低水位分段封窗" : "常规半窗";
+export const longContextWarning = "超长上下文在冷缓存时首字等待更久、费用随实际输入增长，建议确认所用厂商支持前缀缓存。";
+
+const sourceLabels = {user:"用户设置", remote:"服务商返回", catalog:"内置目录", fallback:"默认估算"};
+export function modelCapacity(b?: ContextBudgetSummary | null) {
+  const value = b?.model_context_window || b?.model_input_limit;
+  const source = b?.capacity_source && sourceLabels[b.capacity_source];
+  return {value, source:source || "来源未知", inputOnly:!b?.model_context_window && !!b?.model_input_limit};
+}
 export type Rule = Exclude<NodeType, "source" | "sink">;
 export const categoryLabels: Record<ItemCategory,string> = {core_fact:"核心事实",milestone:"重要时刻",one_off_event:"一次性事件",
   background_fact:"背景事实",inside_joke:"共同玩笑"};
@@ -26,6 +53,7 @@ export const directFlow = (): RecallFlow => ({
 });
 export function readSettings(memory?: UserConfig["memory_settings"]): ContextDraft {
   return {
+    window_strategy:memory?.window_strategy ?? "legacy_half",
     max_context_tokens:memory?.max_context_tokens ?? 32000,
     max_window_tokens:memory?.max_window_tokens ?? 16000,
     max_window_turns:memory?.max_window_turns ?? 80,
@@ -88,6 +116,7 @@ export function flowChanged(a: ContextDraft, b: ContextDraft) {
 export function changedSettings(a: ContextDraft,b: ContextDraft) {
   const patch: Partial<ContextDraft> = {};
   for (const {name} of budgetFields) if (a[name] !== b[name]) patch[name] = b[name];
+  if (a.window_strategy !== b.window_strategy) patch.window_strategy = b.window_strategy ?? "legacy_half";
   if (flowChanged(a,b)) patch.recall_flow = b.recall_flow;
   return patch;
 }

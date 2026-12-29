@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { switchingCharacterSignal } from "../../state/appStore";
+import { configAccessRevision, switchingCharacterSignal } from "../../state/appStore";
 import type { WorkbenchLeaveGuard } from "../context/ContextWorkbench";
 import type { ModelEditor, ModelEditState } from "./ModelTab";
 import type { QuickEditor } from "./QuickRepliesTab";
@@ -43,17 +43,18 @@ export function useSettingsLeaveGuard({ open, tab, characterId, cardBusy, dirtyC
   const [pendingChange, setPendingChange] = useState<(PendingChange & {kind: "model" | "card" | "quick"}) | null>(null);
   const navigation = useRef(0);
   const latestModel = useRef(modelEdit);
+  const access = configAccessRevision;
   useLayoutEffect(() => { latestModel.current = modelEdit; }, [modelEdit]);
   useLayoutEffect(() => {
     setPendingChange(null);
     setSongClose(null);
     return () => { navigation.current++; };
-  }, [open, tab]);
+  }, [open, tab, characterId, access]);
 
   function onSameTab(proceed: () => void) {
     const version = navigation.current;
     return () => {
-      if (navigation.current === version && !switchingCharacterSignal.peek()) proceed();
+      if (navigation.current === version && access === configAccessRevision && !switchingCharacterSignal.peek()) proceed();
     };
   }
 
@@ -69,7 +70,10 @@ export function useSettingsLeaveGuard({ open, tab, characterId, cardBusy, dirtyC
       kind: "model",
       message: "对话模型设置尚未保存。放弃修改会清除刚输入的密钥。",
       saveLabel: "保存并继续",
-      ...modelEditor.current,
+      // Resolve the live draft after confirmation. A snapshot refresh while
+      // the dialog is open may have invalidated the key or changed revision.
+      save: () => modelEditor.current?.save() ?? Promise.resolve(false),
+      discard: () => modelEditor.current?.discard(),
       proceed: onSameTab(proceed),
     });
   }

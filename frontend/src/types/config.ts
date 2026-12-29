@@ -207,6 +207,29 @@ export interface QuickReplyItem {
 export type TtsEngine = "none" | "cosyvoice3" | "gsv";
 export type VoiceChoice = TtsEngine | "auto";
 
+export interface MemorySettings {
+  engine_version?: "v2" | "legacy";
+  seed_memory_enabled?: boolean;
+  recall_flow?: import("./context").RecallFlow;
+  max_context_tokens?: number;
+  summarizer_max_context_tokens?: number;
+  window_strategy?: "legacy_half" | "watermark";
+  max_window_tokens?: number;
+  max_window_turns?: number;
+  revisit_thought_enabled?: boolean;
+  min_keep_turns: number;
+  max_keep_turns: number;
+  recent_capsule_limit?: number;
+  rag_top_k: number;
+  rag_min_score: number;
+  rag_token_budget?: number;
+  sticky_turns?: number;
+  recall_mode?: "hybrid" | "keyword_fts" | "semantic" | "pinned_only" | "off";
+  auto_summarize: boolean;
+  enable_global_impressions?: boolean;
+  summarizer_prompt?: string;
+}
+
 export interface UserConfig {
   show_model_setup?: boolean;
   storage_warning?: string;
@@ -249,31 +272,15 @@ export interface UserConfig {
     asr_preload?: boolean;
     asr_auto_send?: boolean;
   };
-  memory_settings: {
-    engine_version?: "v2" | "legacy";
-    seed_memory_enabled?: boolean;
-    recall_flow?: import("./context").RecallFlow;
-    max_context_tokens?: number;
-    max_window_tokens?: number;
-    max_window_turns?: number;
-    revisit_thought_enabled?: boolean;
-    min_keep_turns: number;
-    max_keep_turns: number;
-    recent_capsule_limit?: number;
-    rag_top_k: number;
-    rag_min_score: number;
-    rag_token_budget?: number;
-    sticky_turns?: number;
-    recall_mode?: "hybrid" | "keyword_fts" | "semantic" | "pinned_only" | "off";
-    auto_summarize: boolean;
-    enable_global_impressions?: boolean;
-    summarizer_prompt?: string;
-  };
+  memory_settings: MemorySettings;
   quick_replies: Array<QuickReplyItem | string>;
   providers: ProviderItem[];
+  providers_revision?: string;
   remote_settings?: RemoteSettings;
   update_settings?: UpdateSettings;
 }
+
+export type AppConfig = UserConfig;
 
 export interface HealthInfo {
   safe_mode?: boolean;

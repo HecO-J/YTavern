@@ -3,7 +3,8 @@ import {useLayoutEffect, useRef, useState} from "preact/hooks";
 import type {RetrievalCandidate} from "../../types";
 import type {ContextDraft, ContextPreview, RecallNode} from "../../types/context";
 import {retrievalReasons} from "../PromptMemoryDiagnostics";
-import {budgetFields, categoryLabels, cost, describe, flowChanged, fmt, rules, title, tokens} from "./contextFlow";
+import {budgetFields, budgetPresets, categoryLabels, cost, describe, fieldsForStrategy, flowChanged, fmt,
+  longContextWarning, modelCapacity, rules, strategyLabel, title, tokens, type ChatBudget} from "./contextFlow";
 import {views, type View} from "./workflowViews";
 
 export function WorkbenchDialog({heading,children,close,busy=false}:{
@@ -78,10 +79,22 @@ export function FlowDetails({p,n,change,remove,inspect}:{
   </div>;
 }
 
+export function BudgetPresets({draft,choose,disabled=false}:{
+  draft:ContextDraft; choose:(settings:ChatBudget)=>void; disabled?:boolean;
+}) {
+  return <div class="cw-presets" role="group" aria-label="聊天预算档位">
+    {budgetPresets.map(({id,label,settings})=>{
+      const active = settings.window_strategy===draft.window_strategy && budgetFields.every(f=>settings[f.name]===draft[f.name]);
+      return <button key={id} type="button" aria-pressed={active} disabled={disabled}
+        onClick={()=>{if (!active) choose(settings);}}>{label}</button>;
+    })}
+  </div>;
+}
+
 export function BudgetFields({draft,change,whole}:{
   draft: ContextDraft;change:(next:ContextDraft)=>void;whole:boolean;
 }) {
-  return <div class="cw-fields">{budgetFields.filter(f=>(f.name==="max_context_tokens")===whole).map(f=>
+  return <div class="cw-fields">{fieldsForStrategy(draft.window_strategy).filter(f=>(f.name==="max_context_tokens")===whole).map(f=>
     <label key={f.name}>{f.label}<input type="number" inputMode="numeric" aria-label={f.label}
       required step={1} min={f.min} max={f.max} value={draft[f.name] || ""}
       onInput={e=>change({...draft,[f.name]:Number(e.currentTarget.value)})}/>
@@ -107,7 +120,7 @@ export function InputLayers({p,open}: {p?:ContextPreview;open:(view:View)=>void}
       </button>;
     })}
     <small>占比按各段文本估算。整轮另计消息格式、图片等开销。静态前缀约 {tokens(p.static_prefix_tokens)}。</small>
-    {p.messages && <details><summary>查看待发送内容 · {p.messages.length} 条</summary>
+    {!p.workbench.redacted && p.messages && <details><summary>查看待发送内容 · {p.messages.length} 条</summary>
       {p.messages.map((m,i)=><div key={i} class="cw-prompt"><strong>{m.role==="user"?"用户":m.role==="assistant"?"角色":"系统"}</strong>
         <p>{m.content}</p></div>)}</details>}
   </div>;
@@ -117,6 +130,8 @@ export function DiagramDetails({view,selected,draft,p,open,change}:{
   view:View;selected:string;draft:ContextDraft;p?:ContextPreview;open:(v:View)=>void;change:(d:ContextDraft)=>void;
 }) {
   const w = p?.workbench, b = p?.context_budget;
+  const capacity = modelCapacity(b);
+  const watermark = draft.window_strategy==="watermark";
   const jump = (to:View,label=views[to])=><button onClick={()=>open(to)}>{label} ›</button>;
   if (view==="overview") {
     const topics:Partial<Record<View,string>> = {
@@ -139,18 +154,36 @@ export function DiagramDetails({view,selected,draft,p,open,change}:{
   if (view==="history"||view==="sleep") return <div class="cw-detail">
     <div><h4>原话窗口 · 全角色共用</h4><BudgetFields draft={draft} change={change} whole={false}/></div>
     <div>{view==="history"?<>
-      <p>{w && !w.window_enabled?"当前对话未启用主陪伴原话窗口，整轮上限仍然生效。":"长度和轮数先到者生效。整理期间可能临时多留一段原话。"}
+      <p>{w && !w.window_enabled?"当前对话未启用主陪伴原话窗口，整轮上限仍然生效。":watermark
+        ?"长度或轮数达到高水位后，分批整理旧问答至低水位。":"长度和轮数先到者生效。整理期间可能临时多留一段原话。"}
         {w?.history_truncated?"只统计本次读取的近期历史。":""}</p>
       {w&&<p>窗口移出 {b?.removed_for_window??0} 轮，整轮预算再移出 {w.removed_for_budget} 轮。</p>}
       <div class="cw-row">{jump("sleep")}{jump("budget")}</div></>:<>
-      <p>启用自动整理的主陪伴对话至少有 12 轮完整问答，达到任一上限后，通常分批整理最旧一半。原始记录保留。</p>
+      <p>主陪伴对话启用自动整理且至少有 12 轮完整问答后，{watermark
+        ?"达到高水位时分批整理至低水位。":"达到任一上限时通常整理最旧一半。"}原始记录保留。</p>
       <p>这里只检查条件，不运行整理。</p>{jump("history")}
     </>}</div>
   </div>;
   if (view==="budget") return <div class="cw-detail">
-    <div><h4>整轮预算 · 全角色共用</h4><BudgetFields draft={draft} change={change} whole/></div>
-    <div><p>取用户上限与模型可用容量的较小值。放不下时依次精简歌单、略过插件、移出最旧的完整问答。仍超限则停止发送。</p>
-      {b && <p>本轮约 {fmt(b.estimated_input)} / {tokens(b.input_limit)}。</p>}{jump("input")}</div>
+    <div><h4>聊天预算 · 全角色共用</h4>
+      <BudgetPresets draft={draft} choose={settings=>change({...draft,...settings})}/>
+      <BudgetFields draft={draft} change={change} whole/>
+      <p role="status">{watermark ? "已开启高低水位分段封窗以保护缓存命中。" : "当前使用常规半窗。"}
+        {draft.max_context_tokens>=262144 && longContextWarning}</p>
+      {jump("history","调整原话窗口")}
+    </div>
+    <div>
+      <dl class="cw-budget">
+        <dt>模型标称容量（{capacity.source}{capacity.inputOnly?" · 仅输入":""}）</dt>
+        <dd>{capacity.value ? tokens(capacity.value) : p?"未知":"待试算"}</dd>
+        <dt>聊天预算目标</dt><dd>{tokens(draft.max_context_tokens)}</dd>
+        <dt>有效输入上限</dt><dd>{tokens(b?.input_limit)}</dd>
+        <dt>本轮预估输入</dt><dd>{tokens(cost(p))}</dd>
+      </dl>
+      <p>有效输入上限受聊天目标和模型容量限制，已考虑回复预留{b?.reserved_output_tokens!=null && " "+tokens(b.reserved_output_tokens)}
+        和安全余量{b?.safety_margin_tokens!=null && " "+tokens(b.safety_margin_tokens)}。</p>
+      <p>超限时依次精简歌单、略过插件、移出最旧的完整问答。仍超限则停止发送。</p>{jump("input")}
+    </div>
   </div>;
   return <div class="cw-explain"><p>{selected==="plugins"?"离线试算不会执行外部插件。正式发送时插件内容可能改变整轮用量。":
     selected==="music"?"歌单按本轮点歌需求提供，超过预算时优先精简。":
@@ -169,15 +202,19 @@ export function Comparison({base,draft,before,after}:{
   return <>
     <p>{delta===null?"原方案不可用，仅显示草稿。":delta===0?"本轮估算用量不变。":"本轮预计"+(delta>0?"增加 ":"减少 ")+tokens(Math.abs(delta))+"。"}</p>
     <table><thead><tr><th>试算项目</th><th>原方案</th><th>草稿</th></tr></thead>
-      <tbody>{row("整轮 token",cost(before),cost(after))}
+      <tbody>{row("本轮预估输入",cost(before),cost(after))}
+        {row("有效输入上限",before?.context_budget?.input_limit,after.context_budget?.input_limit)}
+        {base.window_strategy!==draft.window_strategy && <tr><th scope="row">封窗策略</th>
+          <td>{strategyLabel(base.window_strategy)}</td><td>{strategyLabel(draft.window_strategy)}</td></tr>}
         {row("保留原话",before?.workbench.retained_history_turns,after.workbench.retained_history_turns)}
         {row("入选记忆",before?.workbench.selected_count??before?.retrieval?.selected.length,after.workbench.selected_count??now.length)}
-        {budgetFields.filter(f=>base[f.name]!==draft[f.name]).map(f=>row(f.label,base[f.name],draft[f.name]))}
+        {budgetFields.filter(f=>base[f.name]!==draft[f.name]).map(f=>row(
+          f.name==="max_context_tokens"?"聊天预算目标":f.label,base[f.name],draft[f.name]))}
       </tbody>
     </table>
     {flowChanged(base,draft)&&<p>召回规则已调整，共 {draft.recall_flow.nodes.length-2} 个自定义步骤。</p>}
-    {before && added.map(x=><p key={keyOf(x)}>加入 · {x.text_full}</p>)}
-    {before && removed.map(x=><p key={keyOf(x)}>移出 · {x.text_full}</p>)}
+    {before?.retrieval && after.retrieval && added.map(x=><p key={keyOf(x)}>加入 · {x.text_full}</p>)}
+    {before?.retrieval && after.retrieval && removed.map(x=><p key={keyOf(x)}>移出 · {x.text_full}</p>)}
     <small>应用后影响所有角色的后续对话。不会重写聊天记录，也不会立即调用整理模型。</small>
   </>;
 }

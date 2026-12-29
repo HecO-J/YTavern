@@ -3,6 +3,8 @@ import { UnityFrameDecoder } from "./unityFrameDecoder";
 
 const STREAM_RETRY_MS = 800;
 const RECONNECT_DELAY_MS = 1200;
+const FIRST_FRAME_GRACE_MS = 10_000;
+const WAITING_FOR_FRAME = "正在等待 Unity 舞台输出新画面";
 
 function openSocket(path: string): WebSocket {
   const url = new URL(path, window.location.href);
@@ -84,6 +86,8 @@ export class UnityStream {
   private viewportTimer = 0;
   private lastViewport = "";
   private streamTimer = 0;
+  private firstFrameTimer = 0;
+  private starting = true;
   private epoch = 0;
   private requested = false;
   private supportsPush = false;
@@ -204,6 +208,7 @@ export class UnityStream {
   visibilityChanged(): void {
     this.cancelViewport();
     if (this.paused) {
+      this.cancelFirstFrameTimer();
       this.invalidate();
       this.pushing = false;
       this.sampleTime = undefined;
@@ -239,7 +244,17 @@ export class UnityStream {
     this.requestFrame();
   }
 
+  private cancelFirstFrameTimer(): void {
+    window.clearTimeout(this.firstFrameTimer);
+    this.firstFrameTimer = 0;
+  }
+
   private unavailable(error: string): void {
+    // The adapter already shows its loading portrait. Never report a waiting
+    // packet as a successful draw or restart the deadline on each pull.
+    if (this.firstFrameTimer && (error === WAITING_FOR_FRAME || error === WAITING_FOR_FRAME + "。")) return;
+    this.starting = false;
+    this.cancelFirstFrameTimer();
     this.invalidate();
     this.sampleTime = undefined;
     this.decoder.clear();
@@ -371,6 +386,10 @@ export class UnityStream {
   }
 
   private recordFrame(size: number): void {
+    if (this.starting) {
+      this.starting = false;
+      this.cancelFirstFrameTimer();
+    }
     this.canvas.dataset.frames = String(++this.frames);
     this.canvas.dataset.bytes = String(this.bytes += size);
     if (this.awaitingVisibleFrame) {
@@ -388,6 +407,13 @@ export class UnityStream {
 
   private requestFrame(): void {
     if (this.pushing || this.requested || this.paused || this.streamSocket?.readyState !== WebSocket.OPEN) return;
+    if (this.starting && !this.firstFrameTimer) {
+      this.firstFrameTimer = window.setTimeout(() => {
+        this.firstFrameTimer = 0;
+        if (!this.paused) this.report(WAITING_FOR_FRAME + "。", 0);
+        this.starting = false;
+      }, FIRST_FRAME_GRACE_MS);
+    }
     this.requested = true;
     this.streamSocket.send("frame");
   }
@@ -402,6 +428,7 @@ export class UnityStream {
   }
 
   dispose(): void {
+    this.cancelFirstFrameTimer();
     this.disconnect();
     this.decoder.dispose();
     this.resizeObserver?.disconnect();

@@ -136,3 +136,56 @@ test("epoch 3 cannot abort or play audio over epoch 4, including after snapshot 
   emit({...turn,type:"turn_started",turn_id:13,epoch:4});
   assert.equal(store.isBusySignal.value,false);
 });
+
+test("usage packets merge real counters by swipe and survive a plain same-session history refresh", async t => {
+  const {emit,store,logs} = await subscribe(t);
+  const start = {...turn,epoch:3};
+  const usage = {...start,type:"usage",usage:{cache_write_tokens:75}};
+  assert.deepEqual(decodeSessionEvent(usage),usage);
+  for (const metric of ["cache_write_tokens","reasoning_tokens"]) {
+    for (const value of [-1,"0",Infinity,0.5]) {
+      assert.equal(decodeSessionEvent({...usage,usage:{[metric]:value}}),null);
+      assert.equal(decodeSessionEvent({...usage,type:"turn_completed",usage:{[metric]:value}}),null);
+    }
+  }
+  emit({...start,type:"turn_started"});
+  for (const change of [{epoch:2},{turn_id:11},{turn_id:13},{message_id:"stale"},{swipe_id:"other"},
+      {session_id:"sample-other"},{branch_id:"other"}]) emit({...usage,...change});
+  assert.equal(store.usageReceipts.peek().size,0);
+  emit(usage);
+  emit({...start,type:"usage",reasoning_tokens:0});
+  assert.deepEqual(store.usageReceipts.peek().get(turn.swipe_id),{cache_write_tokens:75,reasoning_tokens:0});
+  emit({...start,type:"turn_completed",display_text:"回答",usage:{reasoning_tokens:48,completion_tokens:125}});
+  const swipe = store.messagesSignal.peek()[0].swipes[0];
+  assert.equal(swipe.cache_write_tokens,75);
+  assert.equal(swipe.reasoning_tokens,48);
+  assert.equal(swipe.completion_tokens,125);
+  const session = {...store.activeSessionSignal.peek(),character_id:"sample"};
+  const row = {id:turn.message_id,session_id:session.id,branch_id:"main",swipes:[{id:turn.swipe_id,segments:[]}]};
+  store.applySessionDetailToStore({session,branches:[],messages:[row]});
+  assert.deepEqual(store.usageReceipts.peek().get(turn.swipe_id),{cache_write_tokens:75,reasoning_tokens:48});
+  emit({...usage,usage:{cache_write_tokens:999}});
+  assert.equal(store.usageReceipts.peek().get(turn.swipe_id).cache_write_tokens,75);
+  assert.deepEqual(logs,[]);
+  for (let i=0;i<70;i++) store.rememberUsage("s"+i,{reasoning_tokens:i});
+  assert.equal(store.usageReceipts.peek().size,64);
+  assert.equal(store.usageReceipts.peek().has(turn.swipe_id),false);
+  assert.deepEqual(store.usageReceipts.peek().get("s69"),{reasoning_tokens:69});
+  store.forgetUsage([{swipes:[{id:"s69"}]}]);
+  assert.equal(store.usageReceipts.peek().has("s69"),false);
+  store.applySessionDetailToStore({session:{...session,id:"another"},branches:[],messages:[]});
+  assert.equal(store.usageReceipts.peek().size,0);
+});
+
+test("completion without text can supply a receipt without inventing missing counters", async t => {
+  const {emit,store} = await subscribe(t);
+  emit({...turn,type:"turn_started"});
+  emit({...turn,type:"turn_completed",usage:{cache_write_tokens:0}});
+  assert.deepEqual(store.usageReceipts.peek().get(turn.swipe_id),{cache_write_tokens:0});
+  const flat = {...turn,turn_id:13,swipe_id:"second",type:"turn_completed",reasoning_tokens:19};
+  assert.equal(decodeSessionEvent({...flat,reasoning_tokens:"19"}),null);
+  emit(flat);
+  assert.deepEqual(store.usageReceipts.peek().get("second"),{reasoning_tokens:19});
+  store.resetPendingTurn();
+  assert.equal(store.usageReceipts.peek().size,0);
+});

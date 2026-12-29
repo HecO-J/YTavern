@@ -1,7 +1,9 @@
 import { batch, computed, signal } from "@preact/signals";
 import { api } from "../services/api";
 import { flushConversationDraft, openConversationDraft, type Draft } from "./conversationDraft";
-import type { ActiveCharacterMeta, CharacterSummary, EmotionLibrary } from "../services/apiAssets";
+import { emptyModelCatalog } from "../utils/modelSetup";
+import { configAccessRevision, invalidateConfigWrites, markModelSelectionWrite,
+  type ActiveCharacterMeta, type CharacterSummary, type EmotionLibrary } from "../services/apiAssets";
 import {
   mergeStageOutfitIntoManifests,
   type AvatarAdapterDescriptor,
@@ -12,6 +14,8 @@ import {
   type EmotionRecipeItem,
   type HealthInfo,
   type MessageItem,
+  type ProviderItem,
+  type ProviderSnapshot,
   type QuickReplyItem,
   type SessionDetailResponse,
   type SessionInfo,
@@ -20,6 +24,8 @@ import {
   type SwipeItem,
   type StageOutfitItem,
   type ThemesManifest,
+  type TurnStatus,
+  type Usage,
   type VoiceChoice,
   type UserConfig,
 } from "../types";
@@ -47,6 +53,30 @@ export const openingSessionSignal = signal<string | null>(null);
 export const reconnectingSignal = signal(false);
 export const branchesSignal = signal<BranchItem[]>([]);
 export const messagesSignal = signal<MessageItem[]>([]);
+type UsageReceipt = Pick<Usage, "cache_write_tokens" | "reasoning_tokens">;
+const receiptLimit = 64;
+export const usageReceipts = signal<ReadonlyMap<string, UsageReceipt>>(new Map());
+
+export function rememberUsage(swipeId: string, packet: UsageReceipt & {usage?: UsageReceipt}) {
+  const written = packet.usage?.cache_write_tokens ?? packet.cache_write_tokens;
+  const reasoning = packet.usage?.reasoning_tokens ?? packet.reasoning_tokens;
+  if (!swipeId || (written == null && reasoning == null)) return;
+  const receipts = new Map(usageReceipts.peek());
+  const receipt = {...receipts.get(swipeId)};
+  if (written != null) receipt.cache_write_tokens = written;
+  if (reasoning != null) receipt.reasoning_tokens = reasoning;
+  receipts.delete(swipeId);
+  receipts.set(swipeId, receipt);
+  if (receipts.size > receiptLimit) receipts.delete(receipts.keys().next().value!);
+  usageReceipts.value = receipts;
+}
+
+export function forgetUsage(rows: MessageItem[]) {
+  const receipts = new Map(usageReceipts.peek());
+  for (const row of rows) for (const swipe of row.swipes) receipts.delete(swipe.id);
+  if (receipts.size !== usageReceipts.peek().size) usageReceipts.value = receipts;
+}
+
 const historyCursors = new WeakMap<SessionInfo, string>();
 
 export function loadedHistory(sessionId: string) {
@@ -73,6 +103,14 @@ export const bgmRequestedSignal = signal(false);
 export const bgmCurrentTrackIdSignal = signal("");
 export const streamingMsgIdSignal = signal<string | null>(null);
 export const streamingTurnIdSignal = signal<number | null>(null);
+export const turnWaitingSignal = signal<{
+  turnId: number; phase: TurnStatus["phase"]; elapsedMs: number;
+} | null>(null);
+
+export function clearTurnWaiting() {
+  turnWaitingSignal.value = null;
+}
+
 export const streamingVoiceExpected = signal(false);
 export const readingHistorySignal = signal(false);
 export const streamingThoughtSignal = signal("");
@@ -96,6 +134,7 @@ export function endStreaming(): void {
     pendingSwipe = undefined;
     isBusySignal.value = false;
     streamingTurnIdSignal.value = null;
+    clearTurnWaiting();
     streamingVoiceExpected.value = false;
     streamingMsgIdSignal.value = null;
     streamingThoughtSignal.value = "";
@@ -109,6 +148,7 @@ export function beginCharacterSwitch(): void {
   flushConversationDraft();
   batch(() => {
     resetPendingTurn();
+    clearTurnWaiting();
     switchingCharacterSignal.value = true;
     openingSessionSignal.value = null;
     characterGeneration.value += 1;
@@ -145,16 +185,101 @@ export function applyOptimisticConfigPatch(patch: SettingsPatch): UserConfig | n
 // on the latest confirmed response, never on another unconfirmed preview.
 interface PendingConfig {
   preview?: SettingsPatch;
+  // Provider responses may arrive independently of a PATCH (e.g. a model fetch).
+  providerChanges?: Partial<UserConfig>;
 }
-let configQueue: { generation: number; confirmed: UserConfig | null; pending: PendingConfig[] } | undefined;
-export let configAccessRevision = 0;
+interface ConfigQueue {
+  generation: number;
+  confirmed: UserConfig | null;
+  pending: PendingConfig[];
+}
+let configQueue: ConfigQueue | undefined;
+export { configAccessRevision };
+export { configAccessSignal } from "../services/apiAssets";
+export const configAccessRefreshing = signal(false);
+export const configAccessUnverified = signal(false);
+let chatOnlyAccess = false;
+const modelSelectionKeys = ["active_provider_id", "active_model_id", "summarizer_provider_id", "summarizer_model_id", "vision_settings"] as const;
+
+function currentConfigQueue() {
+  const generation = characterGeneration.peek();
+  if (!configQueue || configQueue.generation !== generation || !configQueue.pending.length) {
+    configQueue = { generation, confirmed: configSignal.peek(), pending: [] };
+  }
+  return configQueue;
+}
+
+function publishConfig(queue: ConfigQueue) {
+  let next = queue.confirmed;
+  for (const pending of queue.pending) {
+    if (pending.preview && next) next = visualConfig(next, pending.preview);
+  }
+  configSignal.value = next;
+}
+
+function providerOrigin(raw: string) {
+  try {
+    const url = new URL(raw);
+    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) return url.origin;
+  } catch { /* Redacted or incomplete destinations cannot inherit credential state. */ }
+}
+
+function confirmedProviders(incoming: ProviderItem[], previous: ProviderItem[] = []) {
+  const byId = new Map(previous.map(item => [item.id, item]));
+  return incoming.map(item => {
+    const old = byId.get(item.id);
+    // Legacy list and PATCH replies omit the marker even after a confirmed last-model deletion.
+    if (old?.catalog_emptied === true && old.base_url === item.base_url
+        && item.catalog_emptied === undefined && !item.models?.length) {
+      item = {...item, catalog_emptied: true};
+    }
+    if (item.has_api_key !== undefined || old?.has_api_key === undefined) return item;
+    const origin = providerOrigin(item.base_url);
+    return origin && origin === providerOrigin(old.base_url) ? {...item, has_api_key: old.has_api_key} : item;
+  });
+}
+
+export function commitProviderSnapshot(snapshot: ProviderSnapshot, opts: { accessRevision?: number } = {}): void {
+  if (chatOnlyAccess || (opts.accessRevision !== undefined && opts.accessRevision !== configAccessRevision)
+      || !Array.isArray(snapshot.providers) || !configSignal.peek()) return;
+  const queue = currentConfigQueue();
+  if (!queue.confirmed) return;
+  const changes: Partial<UserConfig> = {
+    providers: confirmedProviders(snapshot.providers, queue.confirmed.providers),
+  };
+  for (const key of ["active_provider_id", "active_model_id", "summarizer_provider_id", "summarizer_model_id"] as const) {
+    if (snapshot[key] !== undefined) changes[key] = snapshot[key];
+  }
+  if (snapshot.vision_settings !== undefined) changes.vision_settings = snapshot.vision_settings;
+  if (snapshot.revision !== undefined) changes.providers_revision = snapshot.revision;
+  queue.confirmed = {...queue.confirmed, ...changes};
+  for (const pending of queue.pending) {
+    pending.providerChanges = {...pending.providerChanges, ...changes};
+  }
+  publishConfig(queue);
+}
+
+// While a probe or its config refresh is pending, retain only the IDs and availability needed
+// for sending. No addresses, names, credential hints or capability payloads.
+function chatProvider(provider: ProviderItem): ProviderItem {
+  const safe = {
+    id: provider.id, enabled: provider.enabled !== false, catalog_emptied: emptyModelCatalog(provider),
+    name: "", base_url: "", protocol: "", template: "", requires_key: false,
+    models: (provider.models ?? []).map(m => ({id: m.id, name: "", enabled: m.enabled !== false})),
+  };
+  return safe;
+}
 
 // Discard the previous permission's confirmation baseline, including responses
 // still in flight. Keep chat usable while waiting for the server's new view.
-export function refreshConfigAccess(chatOnly: boolean, verified = true) {
-  const access = ++configAccessRevision;
+export function refreshConfigAccess(chatOnly: boolean, reload: boolean | "unverified" = true) {
+  const access = invalidateConfigWrites();
+  chatOnlyAccess = chatOnly;
+  configAccessUnverified.value = reload === "unverified";
   configQueue = undefined;
+  if (chatOnly) clearTurnWaiting();
   const previous = configSignal.peek();
+  configAccessRefreshing.value = reload === true && !!previous;
   if (!previous) return;
   if (chatOnly) {
     const memory = {...previous.memory_settings};
@@ -164,50 +289,69 @@ export function refreshConfigAccess(chatOnly: boolean, verified = true) {
     delete voice.gsv_root;
     delete voice.cosyvoice_runtime_dir;
     configSignal.value = {...previous, memory_settings: memory, voice_settings: voice,
-      providers: [], vision_settings: undefined, remote_settings: undefined, update_settings: undefined};
+      providers: reload === false ? [] : previous.providers?.map(chatProvider),
+      providers_revision: undefined, vision_settings: undefined, remote_settings: undefined, update_settings: undefined};
+  } else if (previous.providers_revision !== undefined ||
+      previous.providers?.some(p => p.has_api_key !== undefined || p.key_hint !== undefined)) {
+    // A restricted view's revision cannot authorize removal after reauthorization.
+    configSignal.value = {...previous, providers_revision: undefined,
+      providers: previous.providers?.map(({has_api_key, key_hint, ...provider}) => provider)};
   }
-  if (!verified) return;
-  const baseline = configSignal.peek();
+  if (reload !== true) return;
+  const asrAtRead = previous.voice_settings?.asr_enabled;
   const current = captureCharacterContext();
   void api.getConfig().then(cfg => {
-    if (current() && access === configAccessRevision && configSignal.peek() === baseline && !configQueue &&
-        (!cfg.active_character_id || cfg.active_character_id === activeCharacterSignal.peek()?.id)) {
-      configSignal.value = cfg;
-    }
+    if (!current() || access !== configAccessRevision || configQueue ||
+        (cfg.active_character_id && cfg.active_character_id !== activeCharacterSignal.peek()?.id)) return;
+    // An ASR event replaces the config object independently of server writes.
+    const asr = configSignal.peek()?.voice_settings?.asr_enabled;
+    configSignal.value = asr === asrAtRead ? cfg : {...cfg, voice_settings: {...cfg.voice_settings, asr_enabled: asr}};
   }).catch(() => {
-    if (current() && access === configAccessRevision && configSignal.peek() === baseline) {
+    if (current() && access === configAccessRevision && !configQueue) {
       statusNoticeSignal.value = "权限已变更，配置刷新失败，请重新加载。";
     }
+  }).finally(() => {
+    if (access === configAccessRevision) configAccessRefreshing.value = false;
   });
 }
 
-async function writeConfig(patch: SettingsPatch, current: () => boolean, optimistic: boolean) {
+async function writeConfig(patch: SettingsPatch, current: () => boolean, optimistic: boolean, verify?: () => Promise<void>) {
   if (!current()) return;
-  const generation = characterGeneration.peek();
-  if (!configQueue || configQueue.generation !== generation || !configQueue.pending.length) {
-    configQueue = { generation, confirmed: configSignal.peek(), pending: [] };
-  }
-  const queue = configQueue;
+  const selectsModel = modelSelectionKeys.some(key => patch[key] !== undefined);
+  if (configAccessUnverified.peek() || (chatOnlyAccess && selectsModel)) throw new DOMException("配置权限已变更", "AbortError");
+  if (selectsModel) markModelSelectionWrite();
+  const queue = currentConfigQueue();
   const item: PendingConfig = { preview: optimistic ? patch : undefined };
   queue.pending.push(item);
   if (optimistic) applyOptimisticConfigPatch(patch);
   try {
-    const updated = await api.patchConfig(patch, activeCharacterSignal.peek()?.id);
+    const updated = await api.patchConfig(patch, activeCharacterSignal.peek()?.id, () => {
+      if (verify && !current()) throw new DOMException("对话已变更", "AbortError");
+      // A save that completed while this PATCH waited in the queue is older
+      // than its response. Only protect snapshots received after dispatch.
+      item.providerChanges = undefined;
+    }, verify);
     const index = queue.pending.indexOf(item);
     if (index >= 0) {
-      queue.confirmed = updated;
+      if (selectsModel) markModelSelectionWrite();
+      if (item.providerChanges) {
+        // Keep newer provider data while accepting selections explicitly written by this PATCH.
+        const changes = item.providerChanges;
+        for (const key of modelSelectionKeys) {
+          if (patch[key] !== undefined) delete changes[key];
+        }
+        queue.confirmed = {...updated, ...changes};
+      } else if (!chatOnlyAccess && Array.isArray(updated.providers)) {
+        queue.confirmed = {...updated, providers: confirmedProviders(updated.providers, queue.confirmed?.providers)};
+      } else {
+        queue.confirmed = updated;
+      }
       queue.pending.splice(0, index + 1);
     }
   } finally {
     const index = queue.pending.indexOf(item);
     if (index >= 0) queue.pending.splice(index, 1);
-    if (configQueue === queue && generation === characterGeneration.peek() && current()) {
-      let next = queue.confirmed;
-      for (const pending of queue.pending) {
-        if (pending.preview && next) next = visualConfig(next, pending.preview);
-      }
-      configSignal.value = next;
-    }
+    if (configQueue === queue && queue.generation === characterGeneration.peek() && current()) publishConfig(queue);
   }
 }
 
@@ -215,8 +359,8 @@ export function patchVisualConfigOptimistic(patch: SettingsPatch, current = capt
   return writeConfig(patch, current, true);
 }
 
-export function patchCurrentConfig(patch: SettingsPatch, current = captureCharacterContext()) {
-  return writeConfig(patch, current, false);
+export function patchCurrentConfig(patch: SettingsPatch, current = captureCharacterContext(), verify?: () => Promise<void>) {
+  return writeConfig(patch, current, false, verify);
 }
 
 export function normalizeQuickReplies(items: UserConfig["quick_replies"] | undefined): QuickReplyItem[] {
@@ -261,6 +405,7 @@ export function confirmSubmission() {
 }
 
 export function resetPendingTurn() {
+  if (usageReceipts.peek().size) usageReceipts.value = new Map();
   pendingUser = undefined;
   submission = undefined;
   pendingSwipe = undefined;

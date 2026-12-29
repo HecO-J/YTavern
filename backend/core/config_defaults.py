@@ -236,6 +236,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "idle_sleep_minutes": 45,
         "context_policy_version": 1,
         "max_context_tokens": 32000,
+        "summarizer_max_context_tokens": 32000,
+        "window_strategy": "legacy_half",
         "max_window_tokens": 16000,
         "max_window_turns": 80,
         "min_keep_turns_v2": 6,
